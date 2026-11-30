@@ -982,7 +982,14 @@ async fn test_voucher_must_add_credit_above_on_chain_settlement() {
     use crate::protocol::methods::tempo::voucher::sign_voucher;
     use alloy::signers::local::PrivateKeySigner;
 
-    for (amount, accepted) in [(99, false), (100, false), (101, true)] {
+    for (amount, min_delta, accepted) in [
+        (99, 0, false),
+        (100, 0, false),
+        (101, 0, true),
+        (101, 10, false),
+        (109, 10, false),
+        (110, 10, true),
+    ] {
         let signer = PrivateKeySigner::random();
         let store = Arc::new(InMemoryChannelStore::new());
         let channel_id = format!("0x{}", "ab".repeat(32));
@@ -1006,15 +1013,15 @@ async fn test_voucher_must_add_credit_above_on_chain_settlement() {
                 Some(on_chain),
                 amount,
                 &format!("0x{}", alloy::primitives::hex::encode(signature)),
-                0,
+                min_delta,
             )
             .await;
         assert_eq!(result.is_ok(), accepted, "amount {amount}: {result:?}");
         if let Ok(channel) = result {
             assert_eq!(channel.spent, 100);
-            assert_eq!(channel.highest_voucher_amount, 101);
-            assert!(channel.clone().deduct(2).is_err());
-            assert_eq!(channel.deduct(1).unwrap().spent, 101);
+            assert_eq!(channel.highest_voucher_amount, amount);
+            assert!(channel.clone().deduct(amount - 99).is_err());
+            assert_eq!(channel.deduct(amount - 100).unwrap().spent, amount);
         } else {
             let stored = store.get_channel(&channel_id).await.unwrap().unwrap();
             assert_eq!(stored.highest_voucher_amount, 0);

@@ -281,7 +281,7 @@ where
         }
 
         if cumulative_amount <= channel.settled_on_chain {
-            return Err(VerificationError::new(
+            return Err(VerificationError::delta_too_small(
                 "voucher cumulativeAmount must exceed on-chain settled amount",
             ));
         }

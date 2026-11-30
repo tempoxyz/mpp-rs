@@ -129,12 +129,13 @@ impl ChannelState {
         signature: Vec<u8>,
         min_delta: u128,
     ) -> Result<Self, VerificationError> {
-        if cumulative_amount <= self.highest_voucher_amount {
+        let baseline = self.highest_voucher_amount.max(self.settled_on_chain);
+        if cumulative_amount <= baseline {
             return Err(VerificationError::delta_too_small(
                 "voucher does not add new funds",
             ));
         }
-        let delta = cumulative_amount - self.highest_voucher_amount;
+        let delta = cumulative_amount - baseline;
         if delta < min_delta {
             return Err(VerificationError::delta_too_small(format!(
                 "voucher delta {} below minimum {}",
