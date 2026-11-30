@@ -976,3 +976,49 @@ async fn test_rejected_voucher_records_chain_closure_without_refreshing_credit()
         );
     }
 }
+
+#[tokio::test]
+async fn test_voucher_must_add_credit_above_on_chain_settlement() {
+    use crate::protocol::methods::tempo::voucher::sign_voucher;
+    use alloy::signers::local::PrivateKeySigner;
+
+    for (amount, accepted) in [(99, false), (100, false), (101, true)] {
+        let signer = PrivateKeySigner::random();
+        let store = Arc::new(InMemoryChannelStore::new());
+        let channel_id = format!("0x{}", "ab".repeat(32));
+        let mut state = test_channel_state(&channel_id);
+        state.authorized_signer = signer.address();
+        let on_chain = on_chain_channel(&state, 1_000, 100);
+        let signature = sign_voucher(
+            &signer,
+            channel_id.parse().unwrap(),
+            amount,
+            state.escrow_contract,
+            state.chain_id,
+        )
+        .await
+        .unwrap();
+        store.insert(&channel_id, state);
+        let method = test_session_method(store.clone());
+        let result = method
+            .verify_and_accept_voucher(
+                &channel_id,
+                Some(on_chain),
+                amount,
+                &format!("0x{}", alloy::primitives::hex::encode(signature)),
+                0,
+            )
+            .await;
+        assert_eq!(result.is_ok(), accepted, "amount {amount}: {result:?}");
+        if let Ok(channel) = result {
+            assert_eq!(channel.spent, 100);
+            assert_eq!(channel.highest_voucher_amount, 101);
+            assert!(channel.clone().deduct(2).is_err());
+            assert_eq!(channel.deduct(1).unwrap().spent, 101);
+        } else {
+            let stored = store.get_channel(&channel_id).await.unwrap().unwrap();
+            assert_eq!(stored.highest_voucher_amount, 0);
+            assert_eq!(stored.spent, 0);
+        }
+    }
+}

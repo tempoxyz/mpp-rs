@@ -280,9 +280,9 @@ where
             }
         }
 
-        if cumulative_amount < channel.settled_on_chain {
+        if cumulative_amount <= channel.settled_on_chain {
             return Err(VerificationError::new(
-                "voucher cumulativeAmount is below on-chain settled amount",
+                "voucher cumulativeAmount must exceed on-chain settled amount",
             ));
         }
         if cumulative_amount > channel.deposit {
