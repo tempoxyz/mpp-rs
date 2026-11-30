@@ -4,6 +4,7 @@
 //! different payment methods (Tempo, Stripe, etc.) to be used with the
 //! HTTP client extensions.
 
+use crate::client::flow::Waiting;
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::{self, Entry};
 use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
@@ -376,6 +377,8 @@ pub struct PendingPayment<P: PaymentProvider> {
     challenge: PaymentChallenge,
     credential: PaymentCredential,
     active: bool,
+    /// While set, the Credential has not left, so dropping rolls it back.
+    unsent: Option<Waiting>,
 }
 
 impl<P: PaymentProvider> PendingPayment<P> {
@@ -386,7 +389,26 @@ impl<P: PaymentProvider> PendingPayment<P> {
             challenge,
             credential,
             active: true,
+            unsent: None,
         }
+    }
+
+    /// Rolls the payment back instead of abandoning it when dropped while
+    /// `waiting` is set: the exchange is waiting and the Credential has not
+    /// left. `None` restores the default.
+    pub(crate) fn roll_back_if_dropped_while(&mut self, waiting: Option<Waiting>) {
+        self.unsent = waiting;
+    }
+
+    /// Runs the provider's rollback from `Drop`, which cannot wait: a rollback
+    /// that completes without waiting, such as releasing an in-memory
+    /// reservation, takes effect. Returns whether it did.
+    fn roll_back_now(&self) -> bool {
+        let rollback = std::pin::pin!(self
+            .provider
+            .rollback_payment(&self.challenge, &self.credential));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        matches!(rollback.poll(&mut context), std::task::Poll::Ready(Ok(())))
     }
 
     /// Returns the selected challenge.
@@ -443,10 +465,14 @@ impl<P: PaymentProvider> PendingPayment<P> {
 
 impl<P: PaymentProvider> Drop for PendingPayment<P> {
     fn drop(&mut self) {
-        if self.active {
-            self.provider
-                .abandon_payment(&self.challenge, &self.credential);
+        if !self.active {
+            return;
         }
+        if self.unsent.as_ref().is_some_and(Waiting::get) && self.roll_back_now() {
+            return;
+        }
+        self.provider
+            .abandon_payment(&self.challenge, &self.credential);
     }
 }
 

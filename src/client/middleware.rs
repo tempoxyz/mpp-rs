@@ -178,6 +178,7 @@ where
             policy: &self.accept_payment_policy,
             events: &self.events,
             max_payment_retries: self.max_payment_retries,
+            waiting: None,
         };
         flow.run(
             &mut NextExchange {

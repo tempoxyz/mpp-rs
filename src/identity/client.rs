@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Request, Response, StatusCode, Url};
 
 use super::{requirements, BoxFuture, Requirement};
-use crate::client::flow::Exchange;
+use crate::client::flow::{Exchange, Waiting};
 use crate::client::HttpError;
 use crate::error::MppError;
 use crate::protocol::core::headers::{extract_payment_scheme, parse_authorization};
@@ -444,6 +444,9 @@ pub(crate) struct IdentityExchange<'a, X> {
     carried: Vec<(HeaderName, HeaderValue)>,
     /// Whether the last send failed in a prover, before the request left.
     unsent: bool,
+    /// Set while a send waits with nothing in flight: before an attempt
+    /// leaves, and after a paid attempt's resendable 401.
+    waiting: Waiting,
 }
 
 impl<'a, X> IdentityExchange<'a, X> {
@@ -453,7 +456,14 @@ impl<'a, X> IdentityExchange<'a, X> {
             identity,
             carried: Vec::new(),
             unsent: false,
+            waiting: Waiting::default(),
         }
+    }
+
+    /// The signal a payment flow reads to roll back a paid attempt cancelled
+    /// while nothing is in flight.
+    pub(crate) fn waiting(&self) -> Waiting {
+        self.waiting.clone()
     }
 }
 
@@ -479,6 +489,7 @@ where
                 return Ok(None);
             }
             let sent = request.try_clone();
+            self.waiting.set(false);
             return Ok(Some((sent, self.inner.send(request).await?)));
         }
         let challenge = credential_challenge(request.headers());
@@ -520,6 +531,7 @@ where
             return Ok(None);
         }
         let sent = request.try_clone();
+        self.waiting.set(false);
         Ok(Some((sent, self.inner.send(request).await?)))
     }
 }
@@ -600,6 +612,22 @@ where
     }
 
     async fn send(&mut self, request: Request) -> Result<Response, Self::Error> {
+        // Nothing is in flight until an attempt leaves. Cancelled before this
+        // returns, the signal keeps its last value.
+        self.waiting.set(true);
+        let result = self.send_attempts(request).await;
+        self.waiting.set(false);
+        result
+    }
+}
+
+impl<X> IdentityExchange<'_, X>
+where
+    X: Exchange,
+    X::Error: From<HttpError>,
+{
+    /// Sends `request`, and resends it once when a prover asks to.
+    async fn send_attempts(&mut self, request: Request) -> Result<Response, X::Error> {
         self.unsent = false;
         let paid = is_paid(&request);
         // A paid attempt may be resent once, after a 401, only with the
@@ -634,6 +662,11 @@ where
         let (Some(original), Some(sent), true) = (original, sent, rejected) else {
             return Ok(response);
         };
+        // A resendable paid 401 settled nothing: until the resend leaves,
+        // nothing is in flight.
+        if paid_challenge.is_some() {
+            self.waiting.set(true);
+        }
         // A paid 401 is copied, bounded, before the retry hooks run, so its
         // read deadline starts when it arrives and a slow hook (such as one
         // waiting for an email OTP) cannot leave an empty copy. The provers
@@ -1202,6 +1235,179 @@ mod tests {
             .is_err());
         assert!(exchange.unsent());
         assert!(exchange.inner.sent.is_empty());
+    }
+
+    /// Answers unpaid attempts with a 402 for an unexpired charge Challenge
+    /// and paid attempts with a 401. With `hold_resend`, the resent paid
+    /// attempt is never answered. `reached` is notified once a resend leaves.
+    struct ChallengesThenRejects {
+        paid: usize,
+        hold_resend: bool,
+        reached: Arc<tokio::sync::Notify>,
+    }
+
+    impl Exchange for ChallengesThenRejects {
+        type Error = HttpError;
+
+        async fn send(&mut self, request: Request) -> Result<Response, HttpError> {
+            use reqwest::ResponseBuilderExt;
+
+            let response = http_types::Response::builder().url(request.url().clone());
+            let response = if is_paid(&request) {
+                self.paid += 1;
+                if self.paid > 1 {
+                    self.reached.notify_one();
+                    if self.hold_resend {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                response.status(401)
+            } else {
+                let mut challenge = PaymentChallenge::new(
+                    "challenge-1",
+                    "api.example",
+                    "tempo",
+                    "charge",
+                    Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+                );
+                challenge.expires = Some(
+                    (time::OffsetDateTime::now_utc() + time::Duration::seconds(300))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap(),
+                );
+                response.status(402).header(
+                    "www-authenticate",
+                    crate::protocol::core::format_www_authenticate(&challenge).unwrap(),
+                )
+            };
+            Ok(Response::from(response.body("").unwrap()))
+        }
+    }
+
+    /// Asks to resend a 401. With `hang`, its retry hook never finishes, as
+    /// one waiting for an email code; `reached` is notified once it runs.
+    struct Refreshing {
+        hang: bool,
+        reached: Arc<tokio::sync::Notify>,
+    }
+
+    impl Prover for Refreshing {
+        fn scope(&self) -> &Scope {
+            &Scope::Any
+        }
+
+        fn prove<'a>(
+            &'a self,
+            _request: &'a mut Request,
+            _context: &'a ProveContext,
+        ) -> BoxFuture<'a, Result<(), ProverError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn retry<'a>(
+            &'a self,
+            _response: &'a ResponseParts,
+            _context: RetryContext<'a>,
+        ) -> BoxFuture<'a, Option<HeaderMap>> {
+            Box::pin(async move {
+                if self.hang {
+                    self.reached.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Some(HeaderMap::new())
+            })
+        }
+    }
+
+    /// Pays charge Challenges, counting rollbacks and abandons.
+    #[derive(Clone, Default)]
+    struct Counting {
+        rolled_back: Arc<std::sync::atomic::AtomicUsize>,
+        abandoned: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::client::PaymentProvider for Counting {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            method == "tempo" && intent == "charge"
+        }
+
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            Ok(PaymentCredential::new(
+                challenge.to_echo(),
+                PaymentPayload::transaction("0xsigned"),
+            ))
+        }
+
+        async fn rollback_payment(
+            &self,
+            _: &PaymentChallenge,
+            _: &PaymentCredential,
+        ) -> Result<(), MppError> {
+            self.rolled_back
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn abandon_payment(&self, _: &PaymentChallenge, _: &PaymentCredential) {
+            self.abandoned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Runs a paid request through the payment flow until `reached` is
+    /// notified, then drops it, as a caller cancelling the request.
+    /// Returns (rollbacks, abandons, paid attempts sent).
+    async fn cancel_paid_request(hang_retry: bool) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering;
+
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let identity = IdentityClient::new(vec![Arc::new(Refreshing {
+            hang: hang_retry,
+            reached: reached.clone(),
+        }) as Arc<dyn Prover>])
+        .unwrap();
+        let mut exchange = IdentityExchange::new(
+            ChallengesThenRejects {
+                paid: 0,
+                hold_resend: !hang_retry,
+                reached: reached.clone(),
+            },
+            &identity,
+        );
+        let provider = Counting::default();
+        let events = crate::client::ClientEvents::default();
+        let flow = crate::client::flow::PaymentFlow {
+            provider: &provider,
+            policy: &crate::client::AcceptPaymentPolicy::Always,
+            events: &events,
+            max_payment_retries: 1,
+            waiting: Some(exchange.waiting()),
+        };
+        tokio::select! {
+            result = flow.run(&mut exchange, get("https://api.example/paid"), None) => {
+                panic!("the request finished: {:?}", result.map(|response| response.status()));
+            }
+            () = reached.notified() => {}
+        }
+        (
+            provider.rolled_back.load(Ordering::SeqCst),
+            provider.abandoned.load(Ordering::SeqCst),
+            exchange.inner.paid,
+        )
+    }
+
+    #[tokio::test]
+    async fn paid_attempt_cancelled_before_its_resend_leaves_is_rolled_back() {
+        // Cancelled while a retry hook refreshes identity after a 401, which
+        // settled nothing: the Credential never left again, so it is released.
+        assert_eq!(cancel_paid_request(true).await, (1, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn paid_resend_cancelled_in_flight_is_kept() {
+        // Cancelled while the resend is in flight, the server may settle it:
+        // the Credential is abandoned, not released.
+        assert_eq!(cancel_paid_request(false).await, (0, 1, 2));
     }
 
     #[tokio::test]
