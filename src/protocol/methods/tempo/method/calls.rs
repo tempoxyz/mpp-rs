@@ -48,7 +48,8 @@ fn decode_swap(call: &Call) -> Option<IStablecoinDEX::swapExactAmountOutCall> {
         return None;
     }
 
-    IStablecoinDEX::swapExactAmountOutCall::abi_decode_raw(&call.input[4..]).ok()
+    let swap = IStablecoinDEX::swapExactAmountOutCall::abi_decode_raw(&call.input[4..]).ok()?;
+    (swap.abi_encode().as_slice() == call.input.as_ref()).then_some(swap)
 }
 
 /// The calls of a charge transaction: an optional `approve` +
