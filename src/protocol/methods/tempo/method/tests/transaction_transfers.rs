@@ -154,6 +154,77 @@ fn test_validate_transaction_transfers_accepts_fee_payer_approve_swap_prefix() {
 }
 
 #[test]
+fn test_validate_transaction_transfers_rejects_noncanonical_sponsored_swap() {
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let token_in = Address::repeat_byte(0x11);
+    let expected = vec![Transfer {
+        amount: U256::from(100u64),
+        recipient,
+        memo: None,
+    }];
+    let canonical = make_swap_input(token_in, currency, 100).to_vec();
+    let mut padded_address = canonical.clone();
+    padded_address[4] = 1;
+    let mut padded_amount = canonical.clone();
+    padded_amount[68] = 1;
+    let cases = [
+        ("canonical", canonical.clone(), true),
+        (
+            "truncated",
+            canonical[..canonical.len() - 1].to_vec(),
+            false,
+        ),
+        (
+            "one trailing byte",
+            [canonical.clone(), vec![0]].concat(),
+            false,
+        ),
+        (
+            "trailing word",
+            [canonical.clone(), vec![0xff; 32]].concat(),
+            false,
+        ),
+        (
+            "large trailing data",
+            [canonical, vec![0xff; 16_384]].concat(),
+            false,
+        ),
+        ("noncanonical address", padded_address, false),
+        ("noncanonical amount", padded_amount, false),
+    ];
+    for (name, input, accepted) in cases {
+        let tx_bytes = encode_signed_tx(
+            vec![
+                tempo_alloy::primitives::transaction::Call {
+                    to: TxKind::Call(token_in),
+                    value: U256::ZERO,
+                    input: make_approve_input(STABLECOIN_DEX_ADDRESS, U256::from(100u64)),
+                },
+                tempo_alloy::primitives::transaction::Call {
+                    to: TxKind::Call(STABLECOIN_DEX_ADDRESS),
+                    value: U256::ZERO,
+                    input: Bytes::from(input),
+                },
+                tempo_alloy::primitives::transaction::Call {
+                    to: TxKind::Call(currency),
+                    value: U256::ZERO,
+                    input: make_transfer_input(recipient, U256::from(100u64)),
+                },
+            ],
+            MAX_FEE_PAYER_GAS_LIMIT,
+        );
+        let result =
+            method.validate_transaction_transfers(&tx_bytes, currency, &expected, CHAIN_ID, true);
+        assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
+    }
+}
+
+#[test]
 fn test_validate_transaction_transfers_accepts_exact_machine_token_route() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
