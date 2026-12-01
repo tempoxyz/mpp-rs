@@ -825,8 +825,10 @@ impl PaymentProvider for TempoProvider {
         self.trusted_tempo_proof_realms.push((origin, realm));
     }
 
-    /// Skip offers that violate the currency or amount policy so an acceptable
-    /// offer can be chosen.
+    /// Skip offers that violate the currency or amount policy, or that only a
+    /// hash credential could pay when servers refuse one (a `methodDetails.memo`
+    /// with only `push` in `supportedModes`), so an acceptable offer can be
+    /// chosen.
     fn select_challenge<'a>(
         &self,
         challenges: &[&'a PaymentChallenge],
@@ -838,10 +840,9 @@ impl PaymentProvider for TempoProvider {
         {
             return challenges.first().copied();
         }
-        challenges
-            .iter()
-            .copied()
-            .find(|challenge| self.check_policy(challenge).is_ok())
+        challenges.iter().copied().find(|challenge| {
+            super::charge::can_pay_offer(challenge) && self.check_policy(challenge).is_ok()
+        })
     }
 
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
@@ -1936,6 +1937,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(credential.payload["type"], "transaction");
+    }
+
+    /// A challenge that sets `methodDetails.memo` is never paid with a hash,
+    /// which servers refuse for it: it is paid by pull when offered, and one
+    /// offering only push fails before anything is broadcast and is skipped
+    /// when another offer is acceptable (as mppx).
+    #[tokio::test]
+    async fn test_server_memo_challenge_is_never_paid_with_a_hash() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let (rpc_url, sent) = push_rpc("0x1").await;
+        let provider = TempoProvider::new(signer, &rpc_url)
+            .unwrap()
+            .with_expected_chain_id(42431);
+        let memo_challenge = |id: &str, modes: serde_json::Value| {
+            let mut request = modes_challenge(modes).request.decode_value().unwrap();
+            request["methodDetails"]["memo"] = serde_json::json!(format!("0x{}", "ab".repeat(32)));
+            PaymentChallenge::new(
+                id,
+                "api.example.com",
+                "tempo",
+                "charge",
+                crate::protocol::core::Base64UrlJson::from_value(&request).unwrap(),
+            )
+        };
+
+        let push_only = memo_challenge("memo-push", serde_json::json!(["push"]));
+        let error = provider.pay(&push_only).await.unwrap_err();
+        assert!(
+            error.to_string().contains("does not support pull mode"),
+            "{error}"
+        );
+        assert!(sent.lock().unwrap().is_empty());
+
+        let both = memo_challenge("memo-both", serde_json::json!(["push", "pull"]));
+        let credential = provider.pay(&both).await.unwrap();
+        assert_eq!(credential.payload["type"], "transaction");
+        assert!(sent.lock().unwrap().is_empty());
+
+        let pull = memo_challenge("memo-pull", serde_json::json!(["pull"]));
+        assert_eq!(
+            provider
+                .select_challenge(&[&push_only, &pull])
+                .map(|c| c.id.as_str()),
+            Some("memo-pull")
+        );
+        assert!(provider.select_challenge(&[&push_only]).is_none());
+        // Without a memo, a push-only offer stays payable.
+        let plain = modes_challenge(serde_json::json!(["push"]));
+        assert_eq!(
+            provider
+                .select_challenge(&[&plain, &pull])
+                .map(|c| c.id.as_str()),
+            Some("push-challenge")
+        );
     }
 
     /// As mppx's `feeToken`, a configured fee token pays an unsponsored

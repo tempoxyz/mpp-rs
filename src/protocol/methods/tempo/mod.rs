@@ -267,6 +267,49 @@ fn ensure_sponsored_expiry_floor(
     Ok(())
 }
 
+/// Advertise `supportedModes` without `push` on a non-zero charge whose
+/// request sets `methodDetails.memo`.
+///
+/// A server memo is shared by every payer of a route, so it can't bind a
+/// transfer the client broadcast to the client that claims it: verification
+/// refuses hash credentials for such a challenge, and the charge spec has the
+/// server leave `push` out of `supportedModes` so no client pays one. An
+/// omitted `supportedModes` becomes `["pull"]`. A request that lists only
+/// `push` is a configuration error, since no credential could pay it.
+fn exclude_push_for_server_memo(
+    request: &mut crate::protocol::intents::ChargeRequest,
+) -> crate::error::Result<()> {
+    if request
+        .amount_u256()
+        .map_or(true, |amount| amount.is_zero())
+    {
+        return Ok(());
+    }
+    let Some(serde_json::Value::Object(details)) = request.method_details.as_mut() else {
+        return Ok(());
+    };
+    if details.get("memo").is_none_or(serde_json::Value::is_null) {
+        return Ok(());
+    }
+    let modes = match details.get("supportedModes") {
+        None | Some(serde_json::Value::Null) => vec![serde_json::json!("pull")],
+        Some(serde_json::Value::Array(modes)) => modes
+            .iter()
+            .filter(|mode| mode.as_str() != Some("push"))
+            .cloned()
+            .collect(),
+        // Not a list: left for verification to reject, as without a memo.
+        Some(_) => return Ok(()),
+    };
+    if modes.is_empty() {
+        return Err(crate::error::MppError::InvalidConfig(
+            "a charge with methodDetails.memo cannot be paid in push mode: supportedModes must include \"pull\"".into(),
+        ));
+    }
+    details.insert("supportedModes".into(), serde_json::Value::Array(modes));
+    Ok(())
+}
+
 /// Payment method name for Tempo.
 pub const METHOD_NAME: &str = "tempo";
 
@@ -379,8 +422,9 @@ pub fn charge_challenge_with_options(
     use time::{Duration, OffsetDateTime};
 
     // Apply decimals transform if present (matches TS SDK's parseUnits behavior).
-    let request = request.clone().with_base_units()?;
+    let mut request = request.clone().with_base_units()?;
     get_request_transfers(&request)?;
+    exclude_push_for_server_memo(&mut request)?;
 
     let encoded_request = Base64UrlJson::from_typed(&request)?;
 

@@ -794,17 +794,24 @@ impl PaymentProvider for TempoAccountsProvider {
         self.trusted_tempo_proof_realms.push((origin, realm));
     }
 
+    /// Skip offers that only a hash credential could pay when servers refuse
+    /// one (a `methodDetails.memo` with only `push` in `supportedModes`),
+    /// then prefer one funded by the preferred currency.
     fn select_challenge<'a>(
         &self,
         challenges: &[&'a PaymentChallenge],
     ) -> Option<&'a PaymentChallenge> {
-        let first = challenges.first().copied()?;
+        let payable = || {
+            challenges
+                .iter()
+                .copied()
+                .filter(|challenge| super::charge::can_pay_offer(challenge))
+        };
+        let first = payable().next()?;
         let Some(preferred_currency) = self.preferred_currency else {
             return Some(first);
         };
-        challenges
-            .iter()
-            .copied()
+        payable()
             .find(|challenge| funded_by(challenge, preferred_currency))
             .or(Some(first))
     }

@@ -880,6 +880,65 @@ async fn test_verify_hash_checks_sender_of_only_the_split_it_uses() {
     assert_eq!(checked.load(Ordering::Relaxed), 2);
 }
 
+/// A split with a memo takes the transfer carrying it even when that memo is
+/// bound to this challenge and the primary could take the same transfer, in
+/// either log order.
+#[tokio::test]
+async fn test_verify_hash_assigns_split_memo_before_primary() {
+    let challenge_id = "challenge-exact-split";
+    let split_memo = attribution::encode(challenge_id, PUSH_REALM, Some("split"));
+    let request = push_request(serde_json::json!({
+        "splits": [{
+            "amount": "500",
+            "memo": format!("0x{}", hex::encode(split_memo)),
+            "recipient": format!("{:#x}", push_merchant()),
+        }],
+    }));
+    let challenge = push_challenge(challenge_id, &request);
+    let split = (push_merchant(), 500, Some(split_memo));
+    let primary = (push_merchant(), 500, Some(memo_for(&challenge.id)));
+
+    for (name, transfers) in [
+        ("split first", [split, primary]),
+        ("primary first", [primary, split]),
+    ] {
+        verify_push(&challenge, &request, &push_receipt(&transfers))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
+/// A split with a configured memo that is not an attribution memo counts
+/// when a transfer carries exactly that memo.
+#[tokio::test]
+async fn test_verify_hash_counts_split_with_configured_memo() {
+    let split_memo = [0xcd; 32];
+    let request = push_request(serde_json::json!({
+        "splits": [{
+            "amount": "200",
+            "memo": format!("0x{}", hex::encode(split_memo)),
+            "recipient": format!("{:#x}", push_split_recipient()),
+        }],
+    }));
+    let challenge = push_challenge("challenge-partner-memo", &request);
+    let receipt = push_receipt(&[
+        (push_merchant(), 800, Some(memo_for(&challenge.id))),
+        (push_split_recipient(), 200, Some(split_memo)),
+    ]);
+    verify_push(&challenge, &request, &receipt)
+        .await
+        .expect("split with its configured memo");
+
+    // A transfer without the configured memo doesn't pay the split.
+    let receipt = push_receipt(&[
+        (push_merchant(), 800, Some(memo_for(&challenge.id))),
+        (push_split_recipient(), 200, None),
+    ]);
+    verify_push(&challenge, &request, &receipt)
+        .await
+        .expect_err("split without its configured memo");
+}
+
 /// A challenge's binding matches exactly the memos
 /// `is_challenge_bound_memo` accepts.
 #[test]

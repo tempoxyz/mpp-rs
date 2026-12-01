@@ -142,14 +142,20 @@ pub(super) fn match_bound_transfers(
     expected: &[Transfer],
     binding: &ChallengeBinding,
 ) -> Result<Vec<TransferEffect>, VerificationError> {
-    // The primary and transfers with a memo are assigned first, so that a
-    // split cannot take the transfer one of them needs.
+    // Splits with a memo are assigned first, then the primary, then splits
+    // without a memo, so that none takes the transfer another needs. A split
+    // with a memo takes only a transfer carrying exactly that memo, which the
+    // primary could also take when the memo is bound to this challenge.
     let mut sorted_expected: Vec<(bool, &Transfer)> = expected
         .iter()
         .enumerate()
         .map(|(index, transfer)| (index == 0, transfer))
         .collect();
-    sorted_expected.sort_by_key(|(primary, t)| if *primary || t.memo.is_some() { 0 } else { 1 });
+    sorted_expected.sort_by_key(|(primary, t)| match (*primary, t.memo.is_some()) {
+        (false, true) => 0,
+        (true, _) => 1,
+        (false, false) => 2,
+    });
 
     let mut used = vec![false; transfers.len()];
     let mut matched = Vec::with_capacity(expected.len());
