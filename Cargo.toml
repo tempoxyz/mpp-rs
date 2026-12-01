@@ -4,10 +4,11 @@ version = "0.22.0"
 edition = "2021"
 description = "Rust SDK for the Machine Payments Protocol (MPP)"
 license = "MIT OR Apache-2.0"
+homepage = "https://mpp.dev/sdk/rust"
 repository = "https://github.com/tempoxyz/mpp-rs"
 documentation = "https://tempoxyz.github.io/mpp-rs"
 readme = "README.md"
-keywords = ["http", "payments", "402", "authentication"]
+keywords = ["mpp", "http", "payments", "402", "authentication"]
 categories = ["web-programming", "authentication", "cryptography"]
 
 [workspace]
