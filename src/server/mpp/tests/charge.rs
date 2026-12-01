@@ -886,6 +886,19 @@ fn test_server_memo_charges_never_offer_push() {
         modes("1000", serde_json::json!({ "memo": null })).unwrap(),
         None
     );
+    // A charge that accepts Zones keeps push, which its Zone Credentials use.
+    assert_eq!(
+        modes(
+            "1000",
+            serde_json::json!({ "memo": memo, "supportedModes": ["push"], "zones": [3] })
+        )
+        .unwrap(),
+        Some(serde_json::json!(["push"]))
+    );
+    assert_eq!(
+        modes("1000", serde_json::json!({ "memo": memo, "zones": true })).unwrap(),
+        None
+    );
     assert_eq!(
         modes("0", serde_json::json!({ "memo": memo })).unwrap(),
         None

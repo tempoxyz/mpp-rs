@@ -276,6 +276,10 @@ fn ensure_sponsored_expiry_floor(
 /// server leave `push` out of `supportedModes` so no client pays one. An
 /// omitted `supportedModes` becomes `["pull"]`. A request that lists only
 /// `push` is a configuration error, since no credential could pay it.
+///
+/// A charge that accepts Zones keeps its modes: a Zone withdrawal pays in
+/// `push` mode with a `zone` Credential, which a memo doesn't rule out, and
+/// clients never pay such a charge with a hash.
 fn exclude_push_for_server_memo(
     request: &mut crate::protocol::intents::ChargeRequest,
 ) -> crate::error::Result<()> {
@@ -288,7 +292,8 @@ fn exclude_push_for_server_memo(
     let Some(serde_json::Value::Object(details)) = request.method_details.as_mut() else {
         return Ok(());
     };
-    if details.get("memo").is_none_or(serde_json::Value::is_null) {
+    let set = |key: &str| details.get(key).is_some_and(|value| !value.is_null());
+    if !set("memo") || set("zones") {
         return Ok(());
     }
     let modes = match details.get("supportedModes") {

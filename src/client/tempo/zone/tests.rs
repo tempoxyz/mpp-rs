@@ -126,6 +126,35 @@ async fn test_pays_from_zone_on_challenge_chain() {
     }
 }
 
+/// A push-only challenge with a server memo can't be paid with a hash, but
+/// a Zone that accepts it still pays it with a `zone` Credential.
+#[tokio::test]
+async fn test_zone_pays_push_only_challenge_with_server_memo() {
+    let (zone_url, zone_calls) = unused_zone_rpc().await;
+    let (provider, _) =
+        provider_with_zone(TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap()).await;
+    let memo = format!("0x{}", "ab".repeat(32));
+    let challenge = challenge_with(json!({ "memo": memo, "supportedModes": ["push"] }), None);
+
+    assert_eq!(
+        provider.select_challenge(&[&challenge]).map(|c| &c.id),
+        Some(&challenge.id)
+    );
+    let error = provider.pay(&challenge).await.unwrap_err();
+    assert!(error.to_string().contains("zone used"), "{error}");
+    assert!(!zone_calls.lock().unwrap().is_empty());
+
+    // Without a Zone that accepts it, the offer is skipped.
+    let elsewhere = challenge_with(
+        json!({ "memo": memo, "supportedModes": ["push"], "zones": [4] }),
+        None,
+    );
+    assert!(provider.select_challenge(&[&elsewhere]).is_none());
+    let (tempo_url, _) = tempo_rpc(Arc::new(Mutex::new(json!([])))).await;
+    let plain = TempoProvider::new(payer(), tempo_url).unwrap();
+    assert!(plain.select_challenge(&[&challenge]).is_none());
+}
+
 #[tokio::test]
 async fn test_pays_from_zone_for_challenge_with_line_breaks_in_description() {
     let (zone_url, _) = unused_zone_rpc().await;

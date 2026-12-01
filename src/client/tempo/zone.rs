@@ -364,6 +364,22 @@ impl TempoZone {
         self.chain_id
     }
 
+    /// Whether this Zone could pay `challenge`, as far as its request alone
+    /// tells: a non-zero charge without splits that accepts this Zone.
+    /// [`pays`](Self::pays) decides, once the chain is known.
+    pub(crate) fn may_pay(&self, challenge: &PaymentChallenge) -> bool {
+        let Some(zone_id) = self.zone_id else {
+            return false;
+        };
+        let Ok(request) = challenge.request.decode::<ChargeRequest>() else {
+            return false;
+        };
+        request.amount_u256().is_ok_and(|amount| !amount.is_zero())
+            && request.tempo_method_details().is_ok_and(|details| {
+                details.splits.is_none() && zone::is_accepted(details.zones.as_ref(), zone_id)
+            })
+    }
+
     /// Whether to pay `challenge` (on Tempo chain `chain_id`) from this Zone: a
     /// non-zero charge on the chain the Zone settles on, in a mode that allows
     /// `push`, without splits, that accepts this Zone, and that leaves time to
