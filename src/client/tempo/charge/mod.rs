@@ -188,13 +188,13 @@ fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
         Ok(true)
     } else {
         Err(MppError::UnsupportedPaymentMethod(
-            "challenge supports neither pull nor push mode".into(),
+            "challenge supports no payment mode".into(),
         ))
     }
 }
 
 /// Whether a charge request's `methodDetails` sets a server `memo`.
-fn sets_server_memo(charge: &ChargeRequest) -> bool {
+pub(crate) fn sets_server_memo(charge: &ChargeRequest) -> bool {
     charge
         .method_details
         .as_ref()

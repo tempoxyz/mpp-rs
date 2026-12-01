@@ -390,8 +390,8 @@ impl TempoZone {
 
     /// Whether to pay `challenge` (on Tempo chain `chain_id`) from this Zone: a
     /// non-zero charge on the chain the Zone settles on, in a mode that allows
-    /// `push`, without splits, that accepts this Zone, and that leaves time to
-    /// settle before it expires.
+    /// `push`, without a server `memo` or splits, that accepts this Zone, and
+    /// that leaves time to settle before it expires.
     pub(crate) fn pays(
         &self,
         challenge: &PaymentChallenge,
@@ -429,7 +429,11 @@ impl TempoZone {
                     .as_array()
                     .is_some_and(|modes| modes.iter().any(|mode| mode.as_str() == Some("push")))
             });
+        // A Zone withdrawal is a push payment. A memo the server sets is shared
+        // by every payer of the route, so it can't bind a withdrawal to this
+        // challenge: never pay such a challenge from a Zone, as mppx does.
         if !supports_push
+            || super::charge::sets_server_memo(request)
             || !zone::is_accepted(details.zones.as_ref(), zone_id)
             || details.splits.is_some()
         {
