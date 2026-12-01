@@ -555,3 +555,410 @@ async fn test_instances_sharing_a_store_reject_a_replayed_hash() {
     first.verify(&credential, &request).await.unwrap();
     second.verify(&credential, &request).await.unwrap();
 }
+
+// ==================== Push payments and attribution ====================
+
+const PUSH_REALM: &str = "api.example.com";
+
+fn push_currency() -> Address {
+    Address::repeat_byte(0x20)
+}
+
+fn push_payer() -> Address {
+    Address::repeat_byte(0x11)
+}
+
+fn push_merchant() -> Address {
+    Address::repeat_byte(0x33)
+}
+
+fn push_split_recipient() -> Address {
+    Address::repeat_byte(0x44)
+}
+
+/// A 1000-unit charge to the merchant with `details` added to its
+/// `methodDetails`.
+fn push_request(details: serde_json::Value) -> ChargeRequest {
+    let mut method_details = serde_json::json!({ "chainId": MODERATO_CHAIN_ID });
+    method_details
+        .as_object_mut()
+        .unwrap()
+        .extend(details.as_object().unwrap().clone());
+    ChargeRequest {
+        amount: "1000".to_string(),
+        currency: format!("{:#x}", push_currency()),
+        recipient: Some(format!("{:#x}", push_merchant())),
+        method_details: Some(method_details),
+        ..Default::default()
+    }
+}
+
+/// A 1000-unit charge paying 200 of it to the split recipient.
+fn push_split_request() -> ChargeRequest {
+    push_request(serde_json::json!({
+        "splits": [{ "amount": "200", "recipient": format!("{:#x}", push_split_recipient()) }],
+    }))
+}
+
+fn push_challenge(id: &str, request: &ChargeRequest) -> PaymentChallenge {
+    PaymentChallenge::new(
+        id,
+        PUSH_REALM,
+        "tempo",
+        "charge",
+        Base64UrlJson::from_typed(request).unwrap(),
+    )
+}
+
+fn memo_for(challenge_id: &str) -> [u8; 32] {
+    attribution::encode(challenge_id, PUSH_REALM, None)
+}
+
+/// The receipt of a transaction making `transfers` (recipient, amount,
+/// memo) from the payer. A transfer with a memo emits `Transfer` and then
+/// `TransferWithMemo`, as TIP-20 does.
+fn push_receipt(transfers: &[(Address, u64, Option<[u8; 32]>)]) -> serde_json::Value {
+    let tx_hash = B256::repeat_byte(0xab);
+    let block_hash = B256::repeat_byte(0x22);
+    let (currency, payer) = (push_currency(), push_payer());
+    let logs: Vec<_> = transfers
+        .iter()
+        .flat_map(|&(to, amount, memo)| {
+            let amount = U256::from(amount);
+            let mut logs = vec![make_transfer_log(currency, payer, to, amount)];
+            if let Some(memo) = memo {
+                logs.push(make_transfer_with_memo_log(
+                    currency, payer, to, amount, memo,
+                ));
+            }
+            logs
+        })
+        .enumerate()
+        .map(|(index, mut log)| {
+            log.as_object_mut().unwrap().extend(
+                serde_json::json!({
+                    "blockHash": format!("{block_hash:#x}"),
+                    "blockNumber": "0x1",
+                    "transactionHash": format!("{tx_hash:#x}"),
+                    "transactionIndex": "0x0",
+                    "logIndex": format!("{index:#x}"),
+                    "removed": false,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            log
+        })
+        .collect();
+    serde_json::json!({
+        "type": "0x76",
+        "status": "0x1",
+        "cumulativeGasUsed": "0x5208",
+        "logs": logs,
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "transactionHash": format!("{tx_hash:#x}"),
+        "transactionIndex": "0x0",
+        "blockHash": format!("{block_hash:#x}"),
+        "blockNumber": "0x1",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x1",
+        "from": format!("{payer:#x}"),
+        "to": format!("{currency:#x}"),
+        "contractAddress": null,
+        "feePayer": format!("{payer:#x}"),
+        "feeToken": format!("{currency:#x}"),
+    })
+}
+
+fn push_credential(challenge: &PaymentChallenge) -> PaymentCredential {
+    PaymentCredential::new(
+        challenge.to_echo(),
+        crate::protocol::core::PaymentPayload::hash(format!("{:#x}", B256::repeat_byte(0xab))),
+    )
+}
+
+/// Verify a hash credential for `challenge` against `receipt` with a fresh
+/// method and store.
+async fn verify_push(
+    challenge: &PaymentChallenge,
+    request: &ChargeRequest,
+    receipt: &serde_json::Value,
+) -> Result<Receipt, VerificationError> {
+    mocked_hash_method(receipt, 1)
+        .verify(&push_credential(challenge), request)
+        .await
+}
+
+fn assert_not_bound(result: Result<Receipt, VerificationError>, name: &str) {
+    let error = result.expect_err(name);
+    assert!(
+        error
+            .message
+            .contains("memo is not bound to this challenge"),
+        "{name}: {error}"
+    );
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "{name}"
+    );
+}
+
+/// A hash credential can't pay a challenge whose request sets
+/// `methodDetails.memo`, whatever its `supportedModes`, even when the
+/// primary transfer carries this challenge's attribution memo.
+#[tokio::test]
+async fn test_verify_hash_rejects_challenge_with_server_memo() {
+    let server_memo = format!("0x{}", "ab".repeat(32));
+    let memo_request = push_request(serde_json::json!({
+        "memo": server_memo,
+        "supportedModes": ["pull", "push"],
+    }));
+    let plain_request = push_request(serde_json::json!({}));
+    let challenge = push_challenge("challenge-memo", &memo_request);
+    let bound = push_receipt(&[(push_merchant(), 1000, Some(memo_for(&challenge.id)))]);
+
+    // Read from the request being verified and from the signed Challenge.
+    for (name, request) in [("request", &memo_request), ("signed", &plain_request)] {
+        let error = verify_push(&challenge, request, &bound)
+            .await
+            .expect_err(name);
+        assert!(
+            error
+                .message
+                .contains("Hash credentials are not supported for a challenge with a memo."),
+            "{name}: {error}"
+        );
+    }
+}
+
+/// The primary transfer must carry this challenge's attribution memo: one on
+/// a split alone doesn't count.
+#[tokio::test]
+async fn test_verify_hash_requires_attribution_memo_on_primary() {
+    let request = push_split_request();
+    let challenge = push_challenge("challenge-split", &request);
+    let memo = memo_for(&challenge.id);
+
+    let on_split = push_receipt(&[
+        (push_merchant(), 800, None),
+        (push_split_recipient(), 200, Some(memo)),
+    ]);
+    assert_not_bound(
+        verify_push(&challenge, &request, &on_split).await,
+        "memo only on split",
+    );
+
+    let on_primary = push_receipt(&[
+        (push_merchant(), 800, Some(memo)),
+        (push_split_recipient(), 200, None),
+    ]);
+    verify_push(&challenge, &request, &on_primary)
+        .await
+        .expect("memo on primary");
+}
+
+/// In a batched transaction, a transfer paying another challenge is skipped,
+/// in any order and from any realm.
+#[tokio::test]
+async fn test_verify_hash_ignores_transfers_for_other_challenges() {
+    let request = push_request(serde_json::json!({}));
+    let challenge = push_challenge("challenge-batched", &request);
+    let bound = (push_merchant(), 1000, Some(memo_for(&challenge.id)));
+    let other = (push_merchant(), 1000, Some(memo_for("other-challenge")));
+    let other_realm = (
+        push_merchant(),
+        1000,
+        Some(attribution::encode(
+            "other-challenge",
+            "other.example.com",
+            None,
+        )),
+    );
+
+    for (name, transfers) in [
+        ("other first", [other, bound]),
+        ("other last", [bound, other]),
+        ("other realm first", [other_realm, bound]),
+    ] {
+        verify_push(&challenge, &request, &push_receipt(&transfers))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+
+    // Without this challenge's transfer, another challenge's doesn't count.
+    assert_not_bound(
+        verify_push(&challenge, &request, &push_receipt(&[other])).await,
+        "only other",
+    );
+}
+
+/// A plain split isn't tied to a challenge, so it counts only when the
+/// transaction pays no other challenge.
+#[tokio::test]
+async fn test_verify_hash_rejects_plain_split_in_batch_for_other_challenge() {
+    let request = push_split_request();
+    let challenge = push_challenge("challenge-shared", &request);
+    let primary = (push_merchant(), 800, Some(memo_for(&challenge.id)));
+    let split = (push_split_recipient(), 200, None);
+
+    for (name, other) in [
+        ("same realm", memo_for("other-challenge")),
+        (
+            "other realm",
+            attribution::encode("other-challenge", "other.example.com", None),
+        ),
+    ] {
+        let shared = push_receipt(&[primary, (push_merchant(), 800, Some(other)), split]);
+        assert_not_bound(verify_push(&challenge, &request, &shared).await, name);
+    }
+
+    verify_push(&challenge, &request, &push_receipt(&[primary, split]))
+        .await
+        .expect("plain split without another challenge");
+}
+
+/// Each challenge of a batch whose splits carry their own challenge's memo
+/// matches its own split, not an earlier one with the same amount.
+#[tokio::test]
+async fn test_verify_hash_matches_splits_to_their_own_challenge() {
+    let request = push_split_request();
+    let challenges = [
+        push_challenge("challenge-first", &request),
+        push_challenge("challenge-second", &request),
+    ];
+    let transfers: Vec<_> = challenges
+        .iter()
+        .flat_map(|challenge| {
+            let memo = Some(memo_for(&challenge.id));
+            [
+                (push_merchant(), 800, memo),
+                (push_split_recipient(), 200, memo),
+            ]
+        })
+        .collect();
+    let receipt = push_receipt(&transfers);
+
+    for challenge in &challenges {
+        verify_push(challenge, &request, &receipt)
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", challenge.id));
+    }
+}
+
+/// A split without this challenge's memo checks the sender of the first
+/// usable transfer only, not of every transfer that fits.
+#[tokio::test]
+async fn test_verify_hash_checks_sender_of_only_the_split_it_uses() {
+    let request = push_split_request();
+    let challenge = push_challenge("challenge-sender", &request);
+    let split = (push_split_recipient(), 200, None);
+    let receipt = push_receipt(&[
+        (push_merchant(), 800, Some(memo_for(&challenge.id))),
+        split,
+        split,
+        split,
+    ]);
+    let checked = Arc::new(AtomicUsize::new(0));
+    let method = mocked_hash_method(&receipt, 1).with_validate_sender({
+        let checked = checked.clone();
+        move |_| {
+            checked.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    });
+    // A source other than the debited account, so every sender is checked.
+    let mut credential = push_credential(&challenge);
+    credential.source = Some(format!(
+        "did:pkh:eip155:{MODERATO_CHAIN_ID}:{:#x}",
+        Address::repeat_byte(0x55)
+    ));
+
+    method.verify(&credential, &request).await.unwrap();
+    // The primary and the one split used.
+    assert_eq!(checked.load(Ordering::Relaxed), 2);
+}
+
+/// A split with a memo takes the transfer carrying it even when that memo is
+/// bound to this challenge and the primary could take the same transfer, in
+/// either log order.
+#[tokio::test]
+async fn test_verify_hash_assigns_split_memo_before_primary() {
+    let challenge_id = "challenge-exact-split";
+    let split_memo = attribution::encode(challenge_id, PUSH_REALM, Some("split"));
+    let request = push_request(serde_json::json!({
+        "splits": [{
+            "amount": "500",
+            "memo": format!("0x{}", hex::encode(split_memo)),
+            "recipient": format!("{:#x}", push_merchant()),
+        }],
+    }));
+    let challenge = push_challenge(challenge_id, &request);
+    let split = (push_merchant(), 500, Some(split_memo));
+    let primary = (push_merchant(), 500, Some(memo_for(&challenge.id)));
+
+    for (name, transfers) in [
+        ("split first", [split, primary]),
+        ("primary first", [primary, split]),
+    ] {
+        verify_push(&challenge, &request, &push_receipt(&transfers))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
+/// A split with a configured memo that is not an attribution memo counts
+/// when a transfer carries exactly that memo.
+#[tokio::test]
+async fn test_verify_hash_counts_split_with_configured_memo() {
+    let split_memo = [0xcd; 32];
+    let request = push_request(serde_json::json!({
+        "splits": [{
+            "amount": "200",
+            "memo": format!("0x{}", hex::encode(split_memo)),
+            "recipient": format!("{:#x}", push_split_recipient()),
+        }],
+    }));
+    let challenge = push_challenge("challenge-partner-memo", &request);
+    let receipt = push_receipt(&[
+        (push_merchant(), 800, Some(memo_for(&challenge.id))),
+        (push_split_recipient(), 200, Some(split_memo)),
+    ]);
+    verify_push(&challenge, &request, &receipt)
+        .await
+        .expect("split with its configured memo");
+
+    // A transfer without the configured memo doesn't pay the split.
+    let receipt = push_receipt(&[
+        (push_merchant(), 800, Some(memo_for(&challenge.id))),
+        (push_split_recipient(), 200, None),
+    ]);
+    verify_push(&challenge, &request, &receipt)
+        .await
+        .expect_err("split without its configured memo");
+}
+
+/// A challenge's binding matches exactly the memos
+/// `is_challenge_bound_memo` accepts.
+#[test]
+fn test_challenge_binding_matches_bound_memos() {
+    let binding = super::super::memo::ChallengeBinding::new("challenge-123", PUSH_REALM);
+    let memos = [
+        attribution::encode("challenge-123", PUSH_REALM, None),
+        attribution::encode("challenge-123", PUSH_REALM, Some("client")),
+        attribution::encode("challenge-456", PUSH_REALM, None),
+        attribution::encode("challenge-123", "other.example.com", None),
+        [0xab; 32],
+    ];
+    for memo in memos {
+        assert_eq!(
+            binding.is_bound(&memo),
+            super::super::memo::is_challenge_bound_memo(&memo, "challenge-123", PUSH_REALM),
+            "{}",
+            hex::encode(memo)
+        );
+    }
+    assert!(binding.is_bound(&memos[1]));
+    assert!(!binding.is_bound(&memos[2]));
+}

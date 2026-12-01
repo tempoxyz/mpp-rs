@@ -6,9 +6,11 @@ use alloy::sol_types::SolEvent;
 use tempo_alloy::contracts::precompiles::ITIP20;
 
 use crate::protocol::traits::VerificationError;
+use crate::tempo::attribution;
 
 use super::super::transfers::Transfer;
-use super::matching::{match_transfers, TransferEffect, TransferSource};
+use super::matching::{match_bound_transfers, match_transfers, TransferEffect, TransferSource};
+use super::memo::{assert_memos_bound_to, challenge_bound_memo_error, ChallengeBinding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MatchedTransferLog {
@@ -116,6 +118,52 @@ pub(super) fn match_receipt_transfers(
         currency,
         expected,
     )
+}
+
+/// Match the receipt logs of a push payment (hash credential) for the
+/// challenge `binding` names, and return the matched transfers.
+///
+/// Matching follows [`match_bound_transfers`]: transfers paying other
+/// challenges in a batched transaction are skipped. The matched transfers
+/// must carry this challenge's attribution memo and no other's. A matched
+/// transfer without this challenge's attribution memo (a plain split) is not
+/// tied to it, so another challenge paid in the same transaction could count
+/// it again once this hash's replay record expires: such a transfer counts
+/// only when the transaction pays no other challenge.
+///
+/// The receipt is settled, so a memo bound to another challenge fails as a
+/// replayed credential.
+pub(super) fn match_push_receipt_transfers(
+    logs: &[Log],
+    currency: Address,
+    expected: &[Transfer],
+    sender_policy: ReceiptSenderPolicy<'_>,
+    binding: &ChallengeBinding,
+) -> Result<Vec<TransferEffect>, VerificationError> {
+    let effects = receipt_transfer_effects(logs);
+    let matched = match_bound_transfers(&effects, &sender_policy, currency, expected, binding)?;
+    let replayed = |error: VerificationError| VerificationError::credential_replayed(error.message);
+
+    assert_memos_bound_to(
+        matched.iter().filter_map(|transfer| transfer.memo.as_ref()),
+        binding,
+    )
+    .map_err(replayed)?;
+
+    let unbound_match = matched
+        .iter()
+        .any(|transfer| !transfer.memo.is_some_and(|memo| binding.is_bound(&memo)));
+    let pays_other_challenge = effects.iter().any(|effect| {
+        effect.token == currency
+            && effect
+                .memo
+                .is_some_and(|memo| attribution::is_mpp_memo(&memo) && !binding.is_bound(&memo))
+    });
+    if unbound_match && pays_other_challenge {
+        return Err(replayed(challenge_bound_memo_error()));
+    }
+
+    Ok(matched)
 }
 
 /// Verify that all expected transfers are present in the receipt logs.

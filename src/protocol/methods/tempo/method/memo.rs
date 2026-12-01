@@ -5,6 +5,31 @@ use crate::tempo::attribution;
 
 use super::receipt_logs::MatchedTransferLog;
 
+/// The attribution memos bound to one challenge: its realm and challenge ID,
+/// whatever the client. The expected fingerprints are hashed once, so a
+/// verification compares every memo against them without hashing again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChallengeBinding {
+    server: [u8; 10],
+    nonce: [u8; 7],
+}
+
+impl ChallengeBinding {
+    pub(super) fn new(challenge_id: &str, realm: &str) -> Self {
+        let expected = attribution::encode(challenge_id, realm, None);
+        let mut server = [0u8; 10];
+        server.copy_from_slice(&expected[5..15]);
+        let mut nonce = [0u8; 7];
+        nonce.copy_from_slice(&expected[25..32]);
+        Self { server, nonce }
+    }
+
+    /// Whether `memo` is an attribution memo bound to this challenge.
+    pub(super) fn is_bound(&self, memo: &[u8; 32]) -> bool {
+        attribution::is_mpp_memo(memo) && memo[5..15] == self.server && memo[25..32] == self.nonce
+    }
+}
+
 /// Require challenge-bound attribution on the matched transfers of a settled
 /// receipt.
 ///
@@ -34,12 +59,35 @@ pub(super) fn assert_challenge_bound_memos<'a>(
     challenge_id: &str,
     realm: &str,
 ) -> Result<(), VerificationError> {
+    // Hashes the expected realm and challenge ID once, on the first
+    // attribution memo.
+    let mut binding = None;
+    assert_bound_memos(memos, |memo| {
+        binding
+            .get_or_insert_with(|| ChallengeBinding::new(challenge_id, realm))
+            .is_bound(memo)
+    })
+}
+
+/// [`assert_challenge_bound_memos`] with the challenge's binding already
+/// built.
+pub(super) fn assert_memos_bound_to<'a>(
+    memos: impl IntoIterator<Item = &'a [u8; 32]>,
+    binding: &ChallengeBinding,
+) -> Result<(), VerificationError> {
+    assert_bound_memos(memos, |memo| binding.is_bound(memo))
+}
+
+fn assert_bound_memos<'a>(
+    memos: impl IntoIterator<Item = &'a [u8; 32]>,
+    mut is_bound: impl FnMut(&[u8; 32]) -> bool,
+) -> Result<(), VerificationError> {
     let mut bound = false;
     for memo in memos {
         if !attribution::is_mpp_memo(memo) {
             continue;
         }
-        if !is_challenge_bound_memo(memo, challenge_id, realm) {
+        if !is_bound(memo) {
             return Err(challenge_bound_memo_error());
         }
         bound = true;

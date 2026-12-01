@@ -158,6 +158,11 @@ async fn resolve_fee_token(
 /// (`type="hash"`: the client broadcasts) when the challenge's
 /// `supportedModes` lists only `push`. An omitted `supportedModes` allows
 /// every mode.
+///
+/// A challenge whose request sets `methodDetails.memo` is never paid in
+/// `push` mode: servers refuse hash credentials for it, after the transfer
+/// has settled. Such a challenge that lists only `push` is an error, raised
+/// before anything is broadcast (as mppx does).
 fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
     let supported_modes = charge
         .method_details
@@ -175,12 +180,47 @@ fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
     if supports("pull") {
         Ok(false)
     } else if supports("push") {
+        if sets_server_memo(charge) {
+            return Err(MppError::UnsupportedPaymentMethod(
+                "challenge has a memo but does not support pull mode".into(),
+            ));
+        }
         Ok(true)
     } else {
         Err(MppError::UnsupportedPaymentMethod(
             "challenge supports neither pull nor push mode".into(),
         ))
     }
+}
+
+/// Whether a charge request's `methodDetails` sets a server `memo`.
+fn sets_server_memo(charge: &ChargeRequest) -> bool {
+    charge
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("memo"))
+        .is_some_and(|memo| !memo.is_null())
+}
+
+/// Whether this client can pay `challenge` in a mode it supports: false for a
+/// non-zero Tempo charge that sets `methodDetails.memo` and lists only
+/// `push` in `supportedModes`, which only a hash credential could pay and
+/// servers refuse one for (mppx `canHandleChallenge`). Providers skip such an
+/// offer so another can be chosen. Other challenges, and requests that don't
+/// decode, are left to [`TempoCharge::from_challenge`] to report.
+pub(crate) fn can_pay_offer(challenge: &PaymentChallenge) -> bool {
+    if challenge.method.as_str() != crate::protocol::methods::tempo::METHOD_NAME
+        || challenge.intent.as_str() != crate::protocol::methods::tempo::INTENT_CHARGE
+    {
+        return true;
+    }
+    let Ok(charge) = challenge.request.decode::<ChargeRequest>() else {
+        return true;
+    };
+    if charge.amount_u256().map_or(true, |amount| amount.is_zero()) || !sets_server_memo(&charge) {
+        return true;
+    }
+    resolve_push_mode(&charge).is_ok()
 }
 
 /// Resolve the transaction's `validBefore`: the requested timestamp, or
@@ -1807,6 +1847,51 @@ mod tests {
                 result.is_ok(),
                 payable,
                 "amount {amount}, supportedModes {supported_modes}: {result:?}"
+            );
+        }
+    }
+
+    /// A challenge that sets `methodDetails.memo` is paid by pull, and one
+    /// that offers only push can't be paid (as mppx).
+    #[test]
+    fn test_from_challenge_never_pushes_a_server_memo_challenge() {
+        use serde_json::json;
+
+        let memo = format!("0x{}", "ab".repeat(32));
+        let cases = [
+            ("1000000", json!(null), Some(false)),
+            ("1000000", json!(["pull"]), Some(false)),
+            ("1000000", json!(["push", "pull"]), Some(false)),
+            ("1000000", json!(["push"]), None),
+            // Zero-amount charges are answered with a proof, which has no mode.
+            ("0", json!(["push"]), Some(false)),
+        ];
+
+        for (amount, supported_modes, push) in cases {
+            let request = Base64UrlJson::from_value(&json!({
+                "amount": amount,
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+                "methodDetails": {
+                    "chainId": 42431,
+                    "memo": memo,
+                    "supportedModes": supported_modes,
+                },
+            }))
+            .unwrap();
+            let challenge =
+                PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+
+            let result = TempoCharge::from_challenge(&challenge);
+            assert_eq!(
+                result.as_ref().ok().map(TempoCharge::is_push),
+                push,
+                "amount {amount}, supportedModes {supported_modes}: {result:?}"
+            );
+            assert_eq!(
+                can_pay_offer(&challenge),
+                push.is_some(),
+                "amount {amount}, supportedModes {supported_modes}"
             );
         }
     }
