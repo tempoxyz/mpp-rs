@@ -847,7 +847,7 @@ impl PaymentProvider for TempoProvider {
                 || self
                     .zone
                     .as_ref()
-                    .is_some_and(|zone| zone.may_pay(challenge)))
+                    .is_some_and(|zone| zone.may_pay(challenge, &self.signer, &self.signing_mode)))
                 && self.check_policy(challenge).is_ok()
         })
     }

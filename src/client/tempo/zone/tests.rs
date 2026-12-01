@@ -153,6 +153,22 @@ async fn test_zone_pays_push_only_challenge_with_server_memo() {
     let (tempo_url, _) = tempo_rpc(Arc::new(Mutex::new(json!([])))).await;
     let plain = TempoProvider::new(payer(), tempo_url).unwrap();
     assert!(plain.select_challenge(&[&challenge]).is_none());
+
+    // When the Zone would decline it (here, too close to its expiry to
+    // settle), a later pull offer is chosen instead.
+    let mut expiring = challenge_with(
+        json!({ "memo": memo, "supportedModes": ["push"] }),
+        expires_in(5),
+    );
+    expiring.id = "expiring".into();
+    let mut pull = challenge_with(json!({ "memo": memo, "supportedModes": ["pull"] }), None);
+    pull.id = "pull".into();
+    assert_eq!(
+        provider
+            .select_challenge(&[&expiring, &pull])
+            .map(|c| c.id.as_str()),
+        Some("pull")
+    );
 }
 
 #[tokio::test]

@@ -364,20 +364,23 @@ impl TempoZone {
         self.chain_id
     }
 
-    /// Whether this Zone could pay `challenge`, as far as its request alone
-    /// tells: a non-zero charge without splits that accepts this Zone.
-    /// [`pays`](Self::pays) decides, once the chain is known.
-    pub(crate) fn may_pay(&self, challenge: &PaymentChallenge) -> bool {
-        let Some(zone_id) = self.zone_id else {
-            return false;
-        };
+    /// [`pays`](Self::pays), before the chain the client signs on is known:
+    /// on the chain the challenge names, else the Zone's parent chain. Lets
+    /// challenge selection keep an offer only this Zone can pay.
+    pub(crate) fn may_pay(
+        &self,
+        challenge: &PaymentChallenge,
+        signer: &TempoPrimitiveSigner,
+        signing_mode: &TempoSigningMode,
+    ) -> bool {
         let Ok(request) = challenge.request.decode::<ChargeRequest>() else {
             return false;
         };
-        request.amount_u256().is_ok_and(|amount| !amount.is_zero())
-            && request.tempo_method_details().is_ok_and(|details| {
-                details.splits.is_none() && zone::is_accepted(details.zones.as_ref(), zone_id)
-            })
+        let Some(chain_id) = request.chain_id().or(self.parent_chain_id) else {
+            return false;
+        };
+        self.pays(challenge, &request, chain_id, signer, signing_mode)
+            .unwrap_or(false)
     }
 
     /// Whether to pay `challenge` (on Tempo chain `chain_id`) from this Zone: a
