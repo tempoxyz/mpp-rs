@@ -367,6 +367,11 @@ impl TempoZone {
     /// [`pays`](Self::pays), before the chain the client signs on is known:
     /// on the chain the challenge names, else the Zone's parent chain. Lets
     /// challenge selection keep an offer only this Zone can pay.
+    ///
+    /// An error from `pays` keeps the offer, so paying it reports the error:
+    /// a withdrawal for these terms may be outstanding
+    /// ([`MppError::ZoneSettlementPending`]), and paying another offer could
+    /// pay the route twice.
     pub(crate) fn may_pay(
         &self,
         challenge: &PaymentChallenge,
@@ -380,7 +385,7 @@ impl TempoZone {
             return false;
         };
         self.pays(challenge, &request, chain_id, signer, signing_mode)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Whether to pay `challenge` (on Tempo chain `chain_id`) from this Zone: a

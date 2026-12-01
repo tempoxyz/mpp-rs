@@ -171,6 +171,32 @@ async fn test_zone_pays_push_only_challenge_with_server_memo() {
     );
 }
 
+/// When deciding whether this Zone pays an offer fails, the offer is kept, so
+/// that paying it reports the failure instead of paying another offer: an
+/// outstanding withdrawal fails closed that way.
+#[tokio::test]
+async fn test_zone_may_pay_keeps_an_offer_it_cannot_decide() {
+    let (zone_url, _) = unused_zone_rpc().await;
+    let zone = TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap();
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    let memo = format!("0x{}", "ab".repeat(32));
+    let details = json!({ "memo": memo, "supportedModes": ["push"] });
+
+    // An expired challenge with no withdrawal outstanding: `pays` errors.
+    let expired = challenge_with(details.clone(), expires_in(-60));
+    let request: ChargeRequest = expired.request.decode().unwrap();
+    assert!(zone
+        .pays(&expired, &request, 42431, &signer, &signing_mode)
+        .is_err());
+    assert!(zone.may_pay(&expired, &signer, &signing_mode));
+
+    // One this Zone isn't accepted for is declined.
+    let mut elsewhere = details;
+    elsewhere["zones"] = json!([4]);
+    assert!(!zone.may_pay(&challenge_with(elsewhere, None), &signer, &signing_mode));
+}
+
 #[tokio::test]
 async fn test_pays_from_zone_for_challenge_with_line_breaks_in_description() {
     let (zone_url, _) = unused_zone_rpc().await;
