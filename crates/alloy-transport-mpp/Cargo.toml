@@ -7,8 +7,9 @@ rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 homepage = "https://mpp.dev/sdk/rust"
 repository = "https://github.com/tempoxyz/mpp-rs"
+documentation = "https://docs.rs/alloy-transport-mpp"
 keywords = ["mpp", "machine-payments", "402", "alloy", "websocket"]
-categories = ["web-programming", "authentication", "cryptography"]
+categories = ["web-programming::http-client", "web-programming::websocket", "authentication", "cryptography::cryptocurrencies", "network-programming"]
 readme = "README.md"
 publish = false
 
