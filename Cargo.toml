@@ -8,7 +8,7 @@ homepage = "https://mpp.dev/sdk/rust"
 repository = "https://github.com/tempoxyz/mpp-rs"
 documentation = "https://tempoxyz.github.io/mpp-rs"
 readme = "README.md"
-keywords = ["mpp", "http", "payments", "402", "authentication"]
+keywords = ["mpp", "machine-payments", "http", "402", "payments"]
 categories = ["web-programming", "authentication", "cryptography"]
 
 [workspace]
