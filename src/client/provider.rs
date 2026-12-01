@@ -12,6 +12,13 @@ use reqwest::header::HeaderMap;
 use reqwest::Url;
 use std::future::Future;
 
+pub(crate) mod sealed {
+    /// Seals [`PaymentProvider::release_unsent_payment`](super::PaymentProvider::release_unsent_payment):
+    /// only this crate can name it, so only this crate can call or implement it.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Token(pub(crate) ());
+}
+
 /// Whether a realm pin set for `pinned` applies to `url`: the same tuple
 /// origin, or for URLs with an opaque origin (such as `mcp://host/tool`) the
 /// same scheme, host and port. An opaque URL without a host never matches.
@@ -287,6 +294,25 @@ pub trait PaymentProvider: Clone + Send + Sync {
         let _ = (challenge, credential);
     }
 
+    /// Releases a Credential that never left, as
+    /// [`rollback_payment`](Self::rollback_payment) does, without waiting,
+    /// and returns whether it did. A paid request dropped before its
+    /// Credential leaves calls this from `Drop`, and abandons the payment
+    /// when it returns `false`.
+    ///
+    /// Only this crate's providers can implement it: `sealed::Token` cannot
+    /// be named outside the crate. Defaults to `false`.
+    #[doc(hidden)]
+    fn release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool {
+        let _ = (challenge, credential, token);
+        false
+    }
+
     /// Credential to send with a request before the server asks for payment.
     ///
     /// A session provider holding a reusable challenge for the request's URL
@@ -400,15 +426,11 @@ impl<P: PaymentProvider> PendingPayment<P> {
         self.unsent = waiting;
     }
 
-    /// Runs the provider's rollback from `Drop`, which cannot wait: a rollback
-    /// that completes without waiting, such as releasing an in-memory
-    /// reservation, takes effect. Returns whether it did.
+    /// Releases the unsent Credential from `Drop`, which cannot wait, through
+    /// the provider's synchronous release. Returns whether it did.
     fn roll_back_now(&self) -> bool {
-        let rollback = std::pin::pin!(self
-            .provider
-            .rollback_payment(&self.challenge, &self.credential));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        matches!(rollback.poll(&mut context), std::task::Poll::Ready(Ok(())))
+        self.provider
+            .release_unsent_payment(&self.challenge, &self.credential, sealed::Token(()))
     }
 
     /// Returns the selected challenge.
@@ -787,6 +809,22 @@ impl PaymentProvider for MultiProvider {
         }
     }
 
+    fn release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool {
+        let method = challenge.method.as_str();
+        let intent = challenge.intent.as_str();
+        self.providers
+            .iter()
+            .find(|provider| provider.dyn_supports(method, intent))
+            .is_some_and(|provider| {
+                provider.dyn_release_unsent_payment(challenge, credential, token)
+            })
+    }
+
     async fn prepaid_credential(
         &self,
         context: PaymentContext,
@@ -926,6 +964,12 @@ trait DynPaymentProvider: Send + Sync {
         credential: &'a PaymentCredential,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), MppError>> + Send + 'a>>;
     fn dyn_abandon_payment(&self, challenge: &PaymentChallenge, credential: &PaymentCredential);
+    fn dyn_release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool;
     fn dyn_prepaid_credential<'a>(&'a self, context: PaymentContext) -> PrepaidFuture<'a>;
     fn dyn_observe_receipt(
         &self,
@@ -1053,6 +1097,15 @@ impl<P: PaymentProvider + 'static> DynPaymentProvider for P {
 
     fn dyn_abandon_payment(&self, challenge: &PaymentChallenge, credential: &PaymentCredential) {
         PaymentProvider::abandon_payment(self, challenge, credential);
+    }
+
+    fn dyn_release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool {
+        PaymentProvider::release_unsent_payment(self, challenge, credential, token)
     }
 
     fn dyn_prepaid_credential<'a>(&'a self, context: PaymentContext) -> PrepaidFuture<'a> {
@@ -1422,5 +1475,119 @@ mod tests {
 
         let cloned = multi.clone();
         assert!(cloned.has_support("tempo", "charge"));
+    }
+
+    /// Counts rollbacks, which never finish, abandons and synchronous releases.
+    #[derive(Clone, Default)]
+    struct Lifecycle {
+        release: bool,
+        rolled_back: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        abandoned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Lifecycle {
+        fn counts(&self) -> (usize, usize, usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            (
+                self.rolled_back.load(SeqCst),
+                self.abandoned.load(SeqCst),
+                self.released.load(SeqCst),
+            )
+        }
+    }
+
+    impl PaymentProvider for Lifecycle {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            method == "tempo" && intent == "charge"
+        }
+
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            use crate::protocol::core::PaymentPayload;
+            Ok(PaymentCredential::new(
+                challenge.to_echo(),
+                PaymentPayload::hash("0x1"),
+            ))
+        }
+
+        async fn rollback_payment(
+            &self,
+            _: &PaymentChallenge,
+            _: &PaymentCredential,
+        ) -> Result<(), MppError> {
+            self.rolled_back
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        fn abandon_payment(&self, _: &PaymentChallenge, _: &PaymentCredential) {
+            self.abandoned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn release_unsent_payment(
+            &self,
+            _: &PaymentChallenge,
+            _: &PaymentCredential,
+            _: sealed::Token,
+        ) -> bool {
+            self.released
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.release
+        }
+    }
+
+    /// Drops a payment for `provider` while its exchange waits with nothing
+    /// in flight, outside any async runtime.
+    fn drop_unsent<P: PaymentProvider + 'static>(provider: P) {
+        let challenge = PaymentChallenge::new(
+            "challenge-1",
+            "api.example",
+            "tempo",
+            "charge",
+            crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({})).unwrap(),
+        );
+        let credential = PaymentCredential::new(
+            challenge.to_echo(),
+            crate::protocol::core::PaymentPayload::hash("0x1"),
+        );
+        let waiting = Waiting::default();
+        let mut pending = PendingPayment::new(provider, challenge, credential);
+        pending.roll_back_if_dropped_while(Some(waiting.clone()));
+        waiting.set(true);
+        std::thread::spawn(move || drop(pending)).join().unwrap();
+    }
+
+    #[test]
+    fn unsent_payment_dropped_releases_it_without_polling_its_rollback() {
+        let provider = Lifecycle {
+            release: true,
+            ..Default::default()
+        };
+        drop_unsent(provider.clone());
+        assert_eq!(provider.counts(), (0, 0, 1));
+
+        // Through a MultiProvider, the provider that pays it releases it.
+        drop_unsent(MultiProvider::new().with(provider.clone()));
+        assert_eq!(provider.counts(), (0, 0, 2));
+    }
+
+    #[test]
+    fn unsent_payment_dropped_without_a_release_is_abandoned() {
+        let provider = Lifecycle::default();
+        drop_unsent(provider.clone());
+        assert_eq!(provider.counts(), (0, 1, 1));
+
+        // A provider with only an async rollback is abandoned, never polled.
+        drop_unsent(MockProvider {
+            method: "tempo",
+            intent: "charge",
+        });
+        drop_unsent(
+            MultiProvider::new()
+                .with(Lifecycle::default())
+                .with(provider.clone()),
+        );
+        assert_eq!(provider.counts(), (0, 1, 1));
     }
 }

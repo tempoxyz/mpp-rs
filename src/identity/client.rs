@@ -1343,9 +1343,19 @@ mod tests {
             _: &PaymentChallenge,
             _: &PaymentCredential,
         ) -> Result<(), MppError> {
+            // Never finishes: a cancelled request must not depend on it.
+            std::future::pending().await
+        }
+
+        fn release_unsent_payment(
+            &self,
+            _: &PaymentChallenge,
+            _: &PaymentCredential,
+            _: crate::client::sealed::Token,
+        ) -> bool {
             self.rolled_back
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
+            true
         }
 
         fn abandon_payment(&self, _: &PaymentChallenge, _: &PaymentCredential) {

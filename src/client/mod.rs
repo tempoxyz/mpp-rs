@@ -52,6 +52,8 @@ pub use flow::{
     is_cross_realm_proof, is_cross_realm_proof_with_trust, send_with_exchange, Exchange, FlowError,
 };
 pub(crate) use provider::resume_pending_settlement;
+#[cfg(any(feature = "tempo", test))]
+pub(crate) use provider::sealed;
 pub use provider::{
     ManagementFuture, ManagementTransport, MultiProvider, PaymentContext, PaymentEventFuture,
     PaymentProvider, PendingPayment,

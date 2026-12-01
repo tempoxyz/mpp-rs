@@ -752,6 +752,22 @@ impl TempoAccountsProvider {
         Ok(())
     }
 
+    /// Rolls back a charge Credential: forgets its funding and releases its
+    /// key authorization reservation. Never waits, so `Drop` can call it.
+    fn release_charge(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+    ) -> Result<(), MppError> {
+        self.forget_funding(challenge);
+        if let Some(reservation) = self.take_authorization(challenge, credential)? {
+            self.wallet
+                .release_authorization(reservation)
+                .mpp_config("failed to release Tempo key authorization")?;
+        }
+        Ok(())
+    }
+
     fn take_authorization(
         &self,
         challenge: &PaymentChallenge,
@@ -924,13 +940,7 @@ impl PaymentProvider for TempoAccountsProvider {
                 .rollback_payment(challenge, credential)
                 .await;
         }
-        self.forget_funding(challenge);
-        if let Some(reservation) = self.take_authorization(challenge, credential)? {
-            self.wallet
-                .release_authorization(reservation)
-                .mpp_config("failed to release Tempo key authorization")?;
-        }
-        Ok(())
+        self.release_charge(challenge, credential)
     }
 
     async fn invalidate_payment(
@@ -945,6 +955,17 @@ impl PaymentProvider for TempoAccountsProvider {
                 .await;
         }
         self.rollback_payment(challenge, credential).await
+    }
+
+    fn release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        _: crate::client::sealed::Token,
+    ) -> bool {
+        // A session rollback waits on its channel store; abandoning keeps it.
+        challenge.intent.as_str() != INTENT_SESSION
+            && self.release_charge(challenge, credential).is_ok()
     }
 
     fn abandon_payment(&self, challenge: &PaymentChallenge, credential: &PaymentCredential) {
@@ -2087,6 +2108,76 @@ mod tests {
             .await
             .unwrap();
         wallet.sign_request(request).await.unwrap();
+        wallet.release_authorization(reservation).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsent_payment_dropped_while_waiting_releases_its_authorization() {
+        let root = PrivateKeySigner::random();
+        let signer = PrivateKeySigner::random();
+        let authorization =
+            KeyAuthorization::unrestricted(4217, SignatureType::Secp256k1, signer.address());
+        let signature = root
+            .sign_hash(&authorization.signature_hash())
+            .await
+            .unwrap();
+        let authorization = authorization.into_signed(PrimitiveSignature::Secp256k1(signature));
+        let wallet =
+            TempoAccountsWallet::from_secp256k1(root.address(), signer, Some(authorization))
+                .with_chain_id(4217);
+        let provider = TempoAccountsProvider::new(wallet.clone());
+        let request = TempoTransactionRequest {
+            inner: TransactionRequest {
+                to: Some(Address::repeat_byte(0x22).into()),
+                nonce: Some(0),
+                gas: Some(100_000),
+                max_fee_per_gas: Some(1),
+                max_priority_fee_per_gas: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let challenge = challenge("100", false);
+        let credential =
+            PaymentCredential::new(challenge.to_echo(), serde_json::json!({"test": true}));
+        let waiting = crate::client::flow::Waiting::default();
+
+        // Dropped outside any runtime, as from a plain thread, while the
+        // exchange waits with nothing in flight: released without waiting.
+        wallet.sign_request(request.clone()).await.unwrap();
+        let reservation = wallet.authorization_reservation().unwrap();
+        provider
+            .remember_authorization(&challenge.id, reservation)
+            .unwrap();
+        let mut pending = crate::client::PendingPayment::new(
+            provider.clone(),
+            challenge.clone(),
+            credential.clone(),
+        );
+        pending.roll_back_if_dropped_while(Some(waiting.clone()));
+        waiting.set(true);
+        std::thread::spawn(move || drop(pending)).join().unwrap();
+        assert!(wallet
+            .in_flight_authorization_reservations()
+            .unwrap()
+            .is_empty());
+
+        // Dropped after the Credential left: abandoned, so the reservation
+        // stays held.
+        wallet.sign_request(request).await.unwrap();
+        let reservation = wallet.authorization_reservation().unwrap();
+        provider
+            .remember_authorization(&challenge.id, reservation)
+            .unwrap();
+        let mut pending =
+            crate::client::PendingPayment::new(provider.clone(), challenge, credential);
+        pending.roll_back_if_dropped_while(Some(waiting.clone()));
+        waiting.set(false);
+        drop(pending);
+        assert_eq!(
+            wallet.in_flight_authorization_reservations().unwrap().len(),
+            1
+        );
         wallet.release_authorization(reservation).unwrap();
     }
 
