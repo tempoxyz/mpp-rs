@@ -33,6 +33,7 @@ pub use server::{
     any_of, from_fn, from_fn_with_challenge, AnyOf, AnyOfMatch, ErasedCheck, ErasedVerifier,
     Handle, IdentityContext, IdentityRejection, IdentityRequest, IdentityResults, MemoKey,
     PaymentCheck, PaymentCheckInput, PaymentGate, RejectionStage, RouteIdentity, Verifier,
+    ACCESS_DENIED_TYPE,
 };
 pub use types::{Rejection, RejectionStatus, Requirement, Verification};
 

@@ -889,6 +889,10 @@ pub(crate) fn transition(state: State, event: Event) -> Result<State, IllegalTra
 
 // ==================== Rejections and results ====================
 
+/// RFC 9457 Problem Details type of a 403 identity rejection: access denied,
+/// no payment settled. mppx's `Identity.Server.accessDeniedType`.
+pub const ACCESS_DENIED_TYPE: &str = "https://paymentauth.org/problems/access-denied";
+
 /// Why a route rejected a request's identity, as mppx's `Rejection` result:
 /// the stage, and the deciding rejection whose reason is the response body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -905,19 +909,41 @@ impl IdentityRejection {
         self.rejection.status.code()
     }
 
-    /// The rejection response: its status code, the rejection's headers,
-    /// `Cache-Control: no-store` and the reason as a plain-text body.
+    /// The rejection response: its status code, the rejection's headers and
+    /// `Cache-Control: no-store`.
+    ///
+    /// A 403 can follow a paid request, so its body is an RFC 9457 Problem
+    /// Details object of type [`ACCESS_DENIED_TYPE`] whose `detail` says
+    /// that identity denied access and no payment was settled, as mppx's
+    /// `Identity.Server.toResponse` does. Other codes keep the reason as a
+    /// plain-text body.
     pub fn into_response(self) -> http_types::Response<String> {
-        let mut response = http_types::Response::new(self.rejection.reason);
-        *response.status_mut() = self.rejection.status.code();
+        let code = self.rejection.status.code();
+        let reason = self.rejection.reason;
+        let (body, content_type) = if code == StatusCode::FORBIDDEN {
+            let ends_sentence = reason.ends_with(['.', '!', '?']);
+            let problem = serde_json::json!({
+                "type": ACCESS_DENIED_TYPE,
+                "title": "Access Denied",
+                "status": code.as_u16(),
+                "detail": format!(
+                    "{reason}{} No payment was settled.",
+                    if ends_sentence { "" } else { "." }
+                ),
+            });
+            (problem.to_string(), "application/problem+json")
+        } else {
+            (reason, "text/plain; charset=utf-8")
+        };
+        let mut response = http_types::Response::new(body);
+        *response.status_mut() = code;
         *response.headers_mut() = self.rejection.headers;
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
         response
     }
 }
