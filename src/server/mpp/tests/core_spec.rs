@@ -279,3 +279,66 @@ async fn test_any_route_opaque_verifies_its_own_challenges() {
     let err = mpp.verify_charge(&credential, "0.10").await.unwrap_err();
     assert_eq!(err.code, Some(ErrorCode::InvalidChallenge), "{err}");
 }
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_issue_challenge_gives_a_custom_challenge_a_fresh_nonce_and_id() {
+    let mpp = spec_mpp().with_opaque(route_opaque());
+    let request = Base64UrlJson::from_value(&serde_json::json!({
+        "amount": "100000",
+        "currency": "0x20c0000000000000000000000000000000000000",
+        "recipient": TEST_RECIPIENT,
+    }))
+    .unwrap();
+    let mut built =
+        PaymentChallenge::new("unsigned", "api.example.com", "tempo", "charge", request);
+    built.expires = Some("2099-01-01T00:00:00Z".into());
+    let first = mpp.issue_challenge(built.clone()).unwrap();
+    let second = mpp.issue_challenge(built.clone()).unwrap();
+    assert_ne!(first.id, second.id);
+    assert_ne!(nonce_of(&first), nonce_of(&second));
+    assert_eq!(
+        first.opaque.as_ref().unwrap().decode_value().unwrap()["route"],
+        "a"
+    );
+    assert!(first.verify(TEST_SECRET));
+    let credential = PaymentCredential::new(first.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+    assert!(mpp.verify_charge(&credential, "0.10").await.is_ok());
+
+    let plain = spec_mpp().with_nonce(false);
+    assert_eq!(
+        plain.issue_challenge(built.clone()).unwrap().id,
+        plain.issue_challenge(built).unwrap().id
+    );
+}
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_issue_challenge_with_body_binds_the_body_digest() {
+    let mpp = spec_mpp();
+    let request = Base64UrlJson::from_value(&serde_json::json!({
+        "amount": "100000",
+        "currency": "0x20c0000000000000000000000000000000000000",
+        "recipient": TEST_RECIPIENT,
+    }))
+    .unwrap();
+    let mut built =
+        PaymentChallenge::new("unsigned", "api.example.com", "tempo", "charge", request);
+    built.expires = Some("2099-01-01T00:00:00Z".into());
+    let challenge = mpp.issue_challenge_with_body(built, b"hello").unwrap();
+    assert!(crate::body_digest::verify(
+        challenge.digest.as_deref().unwrap(),
+        b"hello"
+    ));
+    assert!(challenge.verify(TEST_SECRET));
+    let credential =
+        PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+    assert!(mpp
+        .verify_credential_with_body(&credential, b"tampered")
+        .await
+        .is_err());
+    assert!(mpp
+        .verify_credential_with_body(&credential, b"hello")
+        .await
+        .is_ok());
+}

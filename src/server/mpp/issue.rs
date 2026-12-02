@@ -126,6 +126,53 @@ where
         Ok(challenge)
     }
 
+    /// Issue a Challenge built for this handler's method as this handler
+    /// does its own: stamp its route `opaque` (with a fresh `_mpp_nonce` unless
+    /// [`with_nonce(false)`](Mpp::with_nonce)) and credential `header` onto
+    /// `challenge`, and sign its id with the handler's secret key.
+    ///
+    /// Use it for a custom [`ChargeMethod`] whose request the charge helpers
+    /// cannot build, so each `402` still carries a fresh Challenge, as mppx's
+    /// `challengeNonce` does. The challenge's realm, method, intent, request,
+    /// expiry, description and digest are kept; a route `opaque` set with
+    /// [`with_opaque`](Mpp::with_opaque) replaces the challenge's own.
+    #[cfg(any(feature = "tempo", feature = "stripe"))]
+    pub fn issue_challenge(&self, mut challenge: PaymentChallenge) -> Result<PaymentChallenge> {
+        self.check_secret_key()?;
+        let opaque = self.config.opaque.clone().or(challenge.opaque.take());
+        challenge.opaque = if self.config.nonce {
+            with_nonce(opaque)?
+        } else {
+            opaque
+        };
+        challenge.header = self.config.credential_header.clone();
+        challenge.id = crate::protocol::core::compute_challenge_id_with_header(
+            &self.config.secret_key,
+            &challenge.realm,
+            challenge.method.as_str(),
+            challenge.intent.as_str(),
+            challenge.request.raw(),
+            challenge.expires.as_deref(),
+            challenge.digest.as_deref(),
+            challenge.opaque.as_ref().map(|o| o.raw()),
+            challenge.header.as_deref(),
+        );
+        Ok(challenge)
+    }
+
+    /// [`issue_challenge`](Self::issue_challenge) bound to the request body: the
+    /// Challenge's `digest` becomes the body's SHA-256 digest, so a credential
+    /// for it verifies only with the same body.
+    #[cfg(any(feature = "tempo", feature = "stripe"))]
+    pub fn issue_challenge_with_body(
+        &self,
+        mut challenge: PaymentChallenge,
+        body: &[u8],
+    ) -> Result<PaymentChallenge> {
+        challenge.digest = Some(crate::body_digest::compute(body));
+        self.issue_challenge(challenge)
+    }
+
     /// Refuse a charge when [`Mpp::create()`] found the default in-memory
     /// replay store in production or on a multi-instance platform.
     #[cfg(feature = "tempo")]
