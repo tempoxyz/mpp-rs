@@ -329,7 +329,9 @@ async fn rejected_payment_check_rejects_the_paid_retry() {
             "type": crate::identity::ACCESS_DENIED_TYPE,
             "title": "Access Denied",
             "status": 403,
-            "detail": "Not this payer. No payment was settled.",
+            // A payment-stage rejection answers a paid retry, whose client may
+            // have pushed the payment, so it claims nothing about settlement.
+            "detail": "Not this payer.",
         })
     );
 }

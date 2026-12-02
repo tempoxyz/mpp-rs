@@ -889,8 +889,8 @@ pub(crate) fn transition(state: State, event: Event) -> Result<State, IllegalTra
 
 // ==================== Rejections and results ====================
 
-/// RFC 9457 Problem Details type of a 403 identity rejection: access denied,
-/// no payment settled. mppx's `Identity.Server.accessDeniedType`.
+/// RFC 9457 Problem Details type of a 403 identity rejection: identity
+/// denied access. mppx's `Identity.Server.accessDeniedType`.
 pub const ACCESS_DENIED_TYPE: &str = "https://paymentauth.org/problems/access-denied";
 
 /// Why a route rejected a request's identity, as mppx's `Rejection` result:
@@ -912,11 +912,13 @@ impl IdentityRejection {
     /// The rejection response: its status code, the rejection's headers and
     /// `Cache-Control: no-store`.
     ///
-    /// A 403 can follow a paid request, so its body is an RFC 9457 Problem
-    /// Details object of type [`ACCESS_DENIED_TYPE`] whose `detail` says
-    /// that identity denied access and no payment was settled, as mppx's
-    /// `Identity.Server.toResponse` does. Other codes keep the reason as a
-    /// plain-text body.
+    /// A 403's body is an RFC 9457 Problem Details object of type
+    /// [`ACCESS_DENIED_TYPE`] whose `detail` is the reason, as mppx's
+    /// `Identity.Server.toResponse` does. A request-stage rejection's `detail`
+    /// adds that no payment was settled. A payment-stage rejection always
+    /// answers a paid retry, whose client may have pushed the payment before
+    /// sending its Credential, so it claims nothing about settlement. Other
+    /// codes keep the reason as a plain-text body.
     pub fn into_response(self) -> http_types::Response<String> {
         let code = self.rejection.status.code();
         let reason = self.rejection.reason;
@@ -927,8 +929,13 @@ impl IdentityRejection {
                 "title": "Access Denied",
                 "status": code.as_u16(),
                 "detail": format!(
-                    "{reason}{} No payment was settled.",
-                    if ends_sentence { "" } else { "." }
+                    "{reason}{}{}",
+                    if ends_sentence { "" } else { "." },
+                    if self.stage == RejectionStage::Request {
+                        " No payment was settled."
+                    } else {
+                        ""
+                    },
                 ),
             });
             (problem.to_string(), "application/problem+json")
