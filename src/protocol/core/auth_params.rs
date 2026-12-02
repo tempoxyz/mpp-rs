@@ -104,6 +104,15 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// Whether a token follows the one returned last with no comma before
+    /// it, such as text after a closing quote. Reads nothing.
+    pub(super) fn followed_without_comma(&mut self) -> bool {
+        let (pos, after_comma) = (self.pos, self.after_comma);
+        let followed = self.next().is_some() && !self.after_comma;
+        (self.pos, self.after_comma) = (pos, after_comma);
+        followed
+    }
+
     /// The credentials that the scheme just returned starts: the scheme and
     /// the text up to the next comma. `None` if nothing follows the scheme.
     ///
