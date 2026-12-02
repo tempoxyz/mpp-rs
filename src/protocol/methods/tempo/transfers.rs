@@ -26,11 +26,25 @@ pub struct Transfer {
 }
 
 /// Compute the validated transfer plan for a charge request.
+///
+/// When the request sets `methodDetails.memo`, the primary transfer carries
+/// exactly that memo (the charge spec's expected memo); otherwise it names
+/// none, and attribution is checked separately.
 pub fn get_request_transfers(charge: &ChargeRequest) -> Result<Vec<Transfer>, MppError> {
     let recipient = charge.recipient_address()?;
     let amount = charge.amount_u256()?;
     let details = charge.tempo_method_details()?;
-    get_transfers(amount, recipient, None, details.splits.as_deref())
+    let memo = super::charge::parse_memo_bytes_checked(server_memo(charge))?;
+    get_transfers(amount, recipient, memo, details.splits.as_deref())
+}
+
+/// The memo a charge request sets in `methodDetails.memo`, if any.
+pub(crate) fn server_memo(charge: &ChargeRequest) -> Option<&str> {
+    charge
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("memo"))
+        .and_then(serde_json::Value::as_str)
 }
 
 /// Compute the ordered list of transfers for a charge.
@@ -332,20 +346,20 @@ mod tests {
     }
 
     #[test]
-    fn test_get_request_transfers_ignores_legacy_top_level_memo() {
-        let request = ChargeRequest {
+    fn test_get_request_transfers_puts_the_server_memo_on_the_primary() {
+        let memo = format!("0x{}", "ab".repeat(32));
+        let request = |memo: &str| ChargeRequest {
             amount: "1000000".to_string(),
             currency: format!("{:#x}", addr(0x20)),
             recipient: Some(format!("{:#x}", addr(0x01))),
-            method_details: Some(serde_json::json!({
-                "memo": "0x1234",
-            })),
+            method_details: Some(serde_json::json!({ "memo": memo })),
             ..Default::default()
         };
 
-        let transfers = get_request_transfers(&request).unwrap();
+        let transfers = get_request_transfers(&request(&memo)).unwrap();
         assert_eq!(transfers.len(), 1);
-        assert_eq!(transfers[0].memo, None);
+        assert_eq!(transfers[0].memo, Some([0xab; 32]));
+        assert!(get_request_transfers(&request("0x1234")).is_err());
     }
 
     #[test]

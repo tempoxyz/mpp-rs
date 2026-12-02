@@ -503,8 +503,11 @@ fn test_machine_token_route_checks_challenge_binding() {
     }
 }
 
+/// A request that sets `methodDetails.memo` is paid by a primary transfer
+/// carrying exactly that memo; attribution does not apply (charge spec,
+/// "Expected Memo"), so the challenge's attribution memo does not pay it.
 #[test]
-fn test_legacy_primary_memo_does_not_disable_challenge_binding() {
+fn test_server_memo_is_the_expected_primary_memo() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
@@ -515,9 +518,9 @@ fn test_legacy_primary_memo_does_not_disable_challenge_binding() {
     for (memo, should_accept) in [
         (
             attribution::encode("challenge-123", "api.example.com", None),
-            true,
+            false,
         ),
-        ([0xab; 32], false),
+        ([0xab; 32], true),
     ] {
         let tx_bytes = encode_signed_tx(
             vec![tempo_alloy::primitives::transaction::Call {

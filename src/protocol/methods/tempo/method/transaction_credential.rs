@@ -289,7 +289,7 @@ where
                 TransactionValidationOptions {
                     require_exact_calls: true,
                     machine_token_enabled: charge.machine_token_enabled(),
-                    challenge_binding: Some((challenge_id, realm)),
+                    challenge_binding: attribution_binding(charge, challenge_id, realm),
                 },
             )?;
             return Ok(sender);
@@ -302,7 +302,7 @@ where
             expected_chain_id,
             TransactionValidationOptions {
                 machine_token_enabled: charge.machine_token_enabled(),
-                challenge_binding: Some((challenge_id, realm)),
+                challenge_binding: attribution_binding(charge, challenge_id, realm),
                 ..Default::default()
             },
         )?;
@@ -441,7 +441,7 @@ where
             TransactionValidationOptions {
                 require_exact_calls: charge.fee_payer(),
                 machine_token_enabled: charge.machine_token_enabled(),
-                challenge_binding: Some((challenge_id, realm)),
+                challenge_binding: attribution_binding(charge, challenge_id, realm),
             },
         )?;
 
@@ -579,7 +579,9 @@ where
                     settlement_senders: &settlement_senders,
                 },
             )?;
-            assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            if let Some((challenge_id, realm)) = attribution_binding(charge, challenge_id, realm) {
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the
             // atomic claim so a concurrent hash credential for the same tx cannot
@@ -637,4 +639,17 @@ fn parse_hosted_record(
         .and_then(|address| address.parse::<Address>().ok())
         .ok_or_else(invalid)?;
     Ok((transaction.to_vec(), fee_payer))
+}
+
+/// The challenge whose attribution memo a transaction's transfers must
+/// carry, or none when the request sets `methodDetails.memo`: the primary
+/// transfer then carries exactly that memo and attribution does not apply.
+fn attribution_binding<'a>(
+    charge: &ChargeRequest,
+    challenge_id: &'a str,
+    realm: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    super::super::transfers::server_memo(charge)
+        .is_none()
+        .then_some((challenge_id, realm))
 }

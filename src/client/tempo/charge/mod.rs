@@ -385,11 +385,18 @@ impl TempoCharge {
         let currency = charge_req.currency_address()?;
         let amount = charge_req.amount_u256()?;
         let push = !amount.is_zero() && resolve_push_mode(&charge_req)?;
-        let memo = Some(crate::tempo::attribution::encode(
-            &challenge.id,
-            &challenge.realm,
-            None,
-        ));
+        // A memo the server sets goes on the primary transfer as is;
+        // otherwise the challenge's attribution memo does, as in mppx.
+        let memo = match crate::protocol::methods::tempo::charge::parse_memo_bytes_checked(
+            crate::protocol::methods::tempo::transfers::server_memo(&charge_req),
+        )? {
+            Some(memo) => Some(memo),
+            None => Some(crate::tempo::attribution::encode(
+                &challenge.id,
+                &challenge.realm,
+                None,
+            )),
+        };
         let chain_id = details.chain_id.unwrap_or(CHAIN_ID);
         // The client broadcasts a push payment itself and pays its own fees.
         let fee_payer = details.fee_payer() && !push;
@@ -1631,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn test_from_challenge_generates_bound_memo() {
+    fn test_from_challenge_uses_the_server_memo() {
         let request_json = serde_json::json!({
             "amount": "1000000",
             "currency": "0x20c0000000000000000000000000000000000000",
@@ -1648,11 +1655,14 @@ mod tests {
 
         assert_eq!(
             charge.memo(),
-            Some(crate::tempo::attribution::encode(
-                "test-id",
-                "api.example.com",
-                None
-            ))
+            Some(
+                alloy::hex::decode(
+                    "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+                )
+                .unwrap()
+                .try_into()
+                .unwrap()
+            )
         );
     }
 
