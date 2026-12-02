@@ -8,19 +8,25 @@ on:
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
-# The changelog-release version PR, branch, tags, and GitHub releases are
-# created with a short-lived GitHub App token minted via the github-sts
-# action (authorized by .github/sts/release-pr.sts.yaml); the built-in
-# GITHUB_TOKEN is not allowed to create pull requests. id-token feeds the
-# STS exchange and crates.io trusted publishing.
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  # The changelog-release version PR, branch, tags, and GitHub releases are
+  # created with a short-lived GitHub App token minted via the github-sts
+  # action (authorized by .github/sts/release-pr.sts.yaml); the built-in
+  # GITHUB_TOKEN is not allowed to create pull requests. Crates are uploaded
+  # by the verify and publish jobs below, not here.
   release:
     name: Version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # secure-runner and the STS exchange
+    outputs:
+      release-tags: ${{ steps.changelogs.outputs.releaseTags }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -35,15 +41,58 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
 
-      - name: Authenticate with crates.io
-        uses: tempoxyz/gh-actions/vendor/rust-lang/crates-io-auth-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-        id: auth
-
       - name: Changelogs
+        id: changelogs
         uses: tempoxyz/changelogs@35288d5b399317c9412f9dd4bfaf8cccf2d22215 # v0.11.0 # zizmor: ignore[artipacked]
         with:
           ecosystem: rust
           conventional-commit: true
-          crate-token: ${{ steps.auth.outputs.token }}
+          publish-mode: tags-only
           github-token: ${{ steps.app-token.outputs.token }}
           auto-merge: ${{ github.event_name == 'schedule' }}
+
+  # Builds every crate with a dry run outside the crates-io environment, so no
+  # build script runs in a job crates.io trusts.
+  verify:
+    needs: release
+    if: needs.release.outputs.release-tags != '' && needs.release.outputs.release-tags != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # secure-runner only: crates.io trusts only the crates-io environment.
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          toolchain: 1.99.1
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          dry-run: true
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          toolchain: 1.99.1
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          verify: false

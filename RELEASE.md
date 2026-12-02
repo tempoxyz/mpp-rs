@@ -114,10 +114,9 @@ See [config.toml](./.changelog/config.toml) for changelog settings:
 | Workflow | Trigger | Action |
 |----------|---------|--------|
 | `changelog.yml` | PR opened/updated | Comments on PR with changelog status and AI-generated add link |
-| `release.yml` | Push to main, weekly schedule | Creates RC PR or publishes packages; scheduled runs enable auto-merge on the RC PR |
+| `release.yml` | Push to main, weekly schedule | Creates RC PR, or tags and releases it; scheduled runs enable auto-merge on the RC PR. The `verify` and `publish` jobs then upload the crates to crates.io with trusted publishing from the `crates-io` environment |
 
 ## Required Secrets
 
 - `ANTHROPIC_API_KEY` - For AI-generated changelogs
 - `GITHUB_TOKEN` - For creating PRs (provided automatically)
-- `CARGO_REGISTRY_TOKEN` - For publishing to crates.io (add when ready to publish)
