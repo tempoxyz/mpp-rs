@@ -58,7 +58,6 @@ pub(crate) async fn resolve_key_authorization<P: alloy::providers::Provider<Temp
 
     let now_secs = unix_time_secs();
     if key_authorization
-        .authorization
         .expiry
         .is_some_and(|expiry| expiry.get() <= now_secs)
     {
@@ -86,7 +85,6 @@ fn should_attach_key_authorization(
     now_secs: u64,
 ) -> bool {
     if key_authorization
-        .authorization
         .expiry
         .is_some_and(|expiry| expiry.get() <= now_secs)
     {
@@ -150,7 +148,7 @@ pub async fn query_key_spending_limit<P: alloy::providers::Provider>(
 /// `Some(limit)` if the token has a specific limit, or
 /// `Some(U256::ZERO)` if limits are enforced but the token is not listed.
 pub fn local_key_spending_limit(auth: &SignedKeyAuthorization, token: Address) -> Option<U256> {
-    match &auth.authorization.limits {
+    match &auth.limits {
         None => None,
         Some(limits) => {
             let token_limit = limits.iter().find(|tl| tl.token == token);
