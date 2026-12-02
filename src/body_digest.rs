@@ -1,9 +1,10 @@
 //! Body digest computation and verification.
 //!
 //! Provides SHA-256 body digest computation for request body integrity
-//! binding in payment challenges. Generation matches the `BodyDigest` module
-//! in the TypeScript SDK; verification also accepts the RFC 9530 SHA-256
-//! byte-sequence form.
+//! binding in payment challenges. Digests are formatted as an RFC 9530
+//! `Content-Digest` member (`sha-256=:{base64}:`), as the core spec's
+//! `digest` parameter is; verification also accepts the bare
+//! `sha-256={base64}` form that mppx and earlier releases issue.
 //!
 //! # Examples
 //!
@@ -17,14 +18,14 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 
-/// A body digest string in the format `"sha-256={base64}"`.
+/// A body digest string in the RFC 9530 format `"sha-256=:{base64}:"`.
 pub type BodyDigest = String;
 
 /// Computes a SHA-256 digest of the given body bytes.
 ///
-/// Returns a digest string in the format `"sha-256={base64}"`.
+/// Returns a digest string in the RFC 9530 format `"sha-256=:{base64}:"`.
 pub fn compute(body: &[u8]) -> BodyDigest {
-    format!("sha-256={}", compute_hash(body))
+    format!("sha-256=:{}:", compute_hash(body))
 }
 
 fn compute_hash(body: &[u8]) -> String {
@@ -66,8 +67,22 @@ mod tests {
 
     #[test]
     fn test_compute() {
-        let digest = compute(b"hello");
-        assert!(digest.starts_with("sha-256="));
+        assert_eq!(
+            compute(b"hello"),
+            "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"
+        );
+    }
+
+    #[test]
+    fn test_verify_bare_form() {
+        assert!(verify(
+            "sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+            b"hello"
+        ));
+        assert!(!verify(
+            "sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+            b"changed body"
+        ));
     }
 
     #[test]
