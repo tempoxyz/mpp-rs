@@ -159,10 +159,11 @@ async fn resolve_fee_token(
 /// `supportedModes` lists only `push`. An omitted `supportedModes` allows
 /// every mode.
 ///
-/// A challenge whose request sets `methodDetails.memo` is never paid in
-/// `push` mode: servers refuse hash credentials for it, after the transfer
-/// has settled. Such a challenge that lists only `push` is an error, raised
-/// before anything is broadcast (as mppx does).
+/// A challenge whose request sets `methodDetails.memo` or
+/// `methodDetails.feePayer: true` is never paid in `push` mode: servers
+/// refuse hash credentials for it (req-tempo-charge-053, req-tempo-charge-031),
+/// after the transfer has settled. Such a challenge that lists only `push` is
+/// an error, raised before anything is broadcast.
 fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
     let supported_modes = charge
         .method_details
@@ -185,12 +186,29 @@ fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
                 "challenge has a memo but does not support pull mode".into(),
             ));
         }
+        if is_fee_sponsored(charge) {
+            return Err(MppError::UnsupportedPaymentMethod(
+                "challenge sponsors fees but does not support pull mode".into(),
+            ));
+        }
         Ok(true)
     } else {
         Err(MppError::UnsupportedPaymentMethod(
             "challenge supports neither pull nor push mode".into(),
         ))
     }
+}
+
+/// Whether a charge request's `methodDetails` sets `feePayer: true`: the
+/// server sponsors fees, so the charge is paid only with a transaction
+/// credential.
+fn is_fee_sponsored(charge: &ChargeRequest) -> bool {
+    charge
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("feePayer"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Whether a charge request's `methodDetails` sets a server `memo`.
@@ -203,9 +221,10 @@ fn sets_server_memo(charge: &ChargeRequest) -> bool {
 }
 
 /// Whether this client can pay `challenge` in a mode it supports: false for a
-/// non-zero Tempo charge that sets `methodDetails.memo` and lists only
-/// `push` in `supportedModes`, which only a hash credential could pay and
-/// servers refuse one for (mppx `canHandleChallenge`). Providers skip such an
+/// non-zero Tempo charge that sets `methodDetails.memo` or
+/// `methodDetails.feePayer: true` and lists only `push` in `supportedModes`,
+/// which only a hash credential could pay and servers refuse one for (mppx
+/// `canHandleChallenge`). Providers skip such an
 /// offer so another can be chosen. Other challenges, and requests that don't
 /// decode, are left to [`TempoCharge::from_challenge`] to report.
 pub(crate) fn can_pay_offer(challenge: &PaymentChallenge) -> bool {
@@ -217,7 +236,9 @@ pub(crate) fn can_pay_offer(challenge: &PaymentChallenge) -> bool {
     let Ok(charge) = challenge.request.decode::<ChargeRequest>() else {
         return true;
     };
-    if charge.amount_u256().map_or(true, |amount| amount.is_zero()) || !sets_server_memo(&charge) {
+    if charge.amount_u256().map_or(true, |amount| amount.is_zero())
+        || !(sets_server_memo(&charge) || is_fee_sponsored(&charge))
+    {
         return true;
     }
     resolve_push_mode(&charge).is_ok()

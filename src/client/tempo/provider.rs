@@ -1891,7 +1891,12 @@ mod tests {
         (url, sent)
     }
 
+    /// A charge offering `modes`, fee-sponsored whenever it offers `pull`: a
+    /// sponsored charge is never paid with a hash (req-tempo-charge-031).
     fn modes_challenge(modes: serde_json::Value) -> PaymentChallenge {
+        let sponsored = modes
+            .as_array()
+            .is_some_and(|modes| modes.iter().any(|mode| mode == "pull"));
         PaymentChallenge::new(
             "push-challenge",
             "api.example.com",
@@ -1901,10 +1906,28 @@ mod tests {
                 "amount": "1000",
                 "currency": "0x20c0000000000000000000000000000000000000",
                 "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-                "methodDetails": { "chainId": 42431, "supportedModes": modes, "feePayer": true },
+                "methodDetails": { "chainId": 42431, "supportedModes": modes, "feePayer": sponsored },
             }))
             .unwrap(),
         )
+    }
+
+    /// A fee-sponsored charge is never paid with a hash (req-tempo-charge-031):
+    /// a push-only one is refused before anything is broadcast.
+    #[tokio::test]
+    async fn test_fee_sponsored_push_only_challenge_is_refused() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let (rpc_url, sent) = push_rpc("0x1").await;
+        let provider = TempoProvider::new(signer, &rpc_url)
+            .unwrap()
+            .with_expected_chain_id(42431);
+        let mut challenge = modes_challenge(serde_json::json!(["push"]));
+        let mut request: serde_json::Value = challenge.request.decode_value().unwrap();
+        request["methodDetails"]["feePayer"] = serde_json::json!(true);
+        challenge.request = crate::protocol::core::Base64UrlJson::from_value(&request).unwrap();
+        let error = provider.pay(&challenge).await.unwrap_err();
+        assert!(error.to_string().contains("sponsors fees"), "{error}");
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     /// As mppx's client with a local account, a push-only challenge is paid by
