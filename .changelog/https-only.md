@@ -1,0 +1,5 @@
+---
+mpp: patch
+---
+
+Added HTTPS-only mode, as mppx 0.22.4 does: with `MPP_REQUIRE_HTTPS=1` (or `Mpp::with_require_https(true)`), the Axum extractors and Tower layers answer a request that did not arrive over HTTPS (by `X-Forwarded-Proto` when set) with `400` `bad-request` and no Challenge, and clients (or `PaymentMiddleware::with_require_https(true)`) refuse to pay a `402` from a plain `http:` URL. Loopback hosts stay allowed.

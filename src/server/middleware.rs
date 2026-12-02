@@ -118,6 +118,14 @@ pub trait PaymentVerifier: Send + Sync + 'static {
     fn credential_header(&self) -> &str {
         header::AUTHORIZATION.as_str()
     }
+
+    /// Whether the layers answer a request that did not arrive over HTTPS
+    /// with `400` instead of a Challenge or a verification; see
+    /// [`crate::https`]. Defaults to the `MPP_REQUIRE_HTTPS` environment
+    /// variable; [`ChargeVerifier`] follows its `Mpp`.
+    fn require_https(&self) -> bool {
+        crate::https::required()
+    }
 }
 
 // ==================== FnVerifier ====================
@@ -306,6 +314,11 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         Box::pin(async move {
+            if verifier.require_https()
+                && !crate::https::allows_http_request(req.uri(), req.headers())
+            {
+                return Ok(https_refusal());
+            }
             // Extract the Payment credential from the header selected by the challenge.
             let auth_header =
                 crate::server::credential_from_headers(req.headers(), verifier.credential_header());
@@ -462,6 +475,11 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         Box::pin(async move {
+            if verifier.require_https()
+                && !crate::https::allows_http_request(req.uri(), req.headers())
+            {
+                return Ok(https_refusal());
+            }
             let (parts, body) = req.into_parts();
             let body =
                 http_body_util::Limited::new(body.map_err(|e| e.to_string()), max_body_bytes);
@@ -604,6 +622,14 @@ fn internal_error_response<B: Default>() -> Response<B> {
 /// from `challenge` so the client can retry. A server-side failure is
 /// answered with `500`, and a `403` or a `bad-request` (more than one
 /// credential) with its status, all without a challenge.
+/// The `400` `bad-request` HTTPS-only mode answers, with no Challenge.
+fn https_refusal<B: Default>() -> Response<B> {
+    rejection_response(
+        &MppError::BadRequest(Some(crate::https::HTTPS_REQUIRED_REASON.to_string())),
+        || Err(String::new()),
+    )
+}
+
 fn rejection_response<B: Default>(
     error: &MppError,
     challenge: impl FnOnce() -> Result<String, String>,
@@ -647,6 +673,8 @@ pub struct ChargeVerifier {
     challenge_with_body_fn: Box<dyn Fn(&[u8]) -> Result<String, String> + Send + Sync>,
     /// HTTP field containing the Payment credential.
     credential_header: String,
+    /// Whether HTTPS-only mode is on for the `Mpp` it wraps.
+    require_https: bool,
     /// Shared mpp instance for verification (type-erased).
     verify_fn: Box<
         dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<String, MppError>> + Send>>
@@ -700,6 +728,10 @@ impl PaymentVerifier for ChargeVerifier {
 
     fn credential_header(&self) -> &str {
         &self.credential_header
+    }
+
+    fn require_https(&self) -> bool {
+        self.require_https
     }
 }
 
@@ -802,6 +834,7 @@ impl PaymentLayer<ChargeVerifier> {
             challenge_fn,
             challenge_with_body_fn,
             credential_header: mpp.credential_header().to_string(),
+            require_https: mpp.require_https(),
             verify_fn,
             verify_with_body_fn,
         }))

@@ -643,6 +643,16 @@ pub trait ChargeChallenger: Send + Sync + 'static {
         header::AUTHORIZATION.as_str()
     }
 
+    /// Whether the extractors answer a request that did not arrive over
+    /// HTTPS with `400` instead of a Challenge or a verification; see
+    /// [`crate::https`].
+    ///
+    /// Defaults to the `MPP_REQUIRE_HTTPS` environment variable. `Mpp`
+    /// returns [`Mpp::require_https`](super::Mpp::require_https).
+    fn require_https(&self) -> bool {
+        crate::https::required()
+    }
+
     /// Generate every equivalent charge challenge, in preference order.
     ///
     /// The extractors return all of them in the 402 response. Defaults to the
@@ -958,6 +968,10 @@ where
         super::Mpp::credential_header(self)
     }
 
+    fn require_https(&self) -> bool {
+        super::Mpp::require_https(self)
+    }
+
     fn challenges(
         &self,
         amount: &str,
@@ -1217,6 +1231,10 @@ where
     fn credential_header(&self) -> &str {
         super::Mpp::credential_header(self)
     }
+
+    fn require_https(&self) -> bool {
+        super::Mpp::require_https(self)
+    }
 }
 
 /// The identity a route runs, from its [`RouteIdentity`](crate::identity::RouteIdentity) extension.
@@ -1457,8 +1475,12 @@ where
         let credential =
             super::credential_from_headers(&parts.headers, challenger.credential_header());
         let identity = route_identity(parts);
+        let insecure = insecure_request(challenger.as_ref(), parts);
 
         async move {
+            if insecure {
+                return Err(https_refusal());
+            }
             let options = ChallengeOptions {
                 description: C::description(),
                 mppx_scope,
@@ -1498,9 +1520,13 @@ where
         let credential =
             super::credential_from_headers(&parts.headers, challenger.credential_header());
         let identity = route_identity(&parts);
+        let insecure = insecure_request(challenger.as_ref(), &parts);
         let req = Request::from_parts(parts, body);
 
         async move {
+            if insecure {
+                return Err(https_refusal());
+            }
             // Buffer through axum's `Bytes` extractor so `DefaultBodyLimit` applies.
             let body = Bytes::from_request(req, state)
                 .await
@@ -1531,6 +1557,20 @@ where
             })
         }
     }
+}
+
+/// Whether HTTPS-only mode refuses this request: it is on and the request
+/// did not arrive over HTTPS.
+fn insecure_request(challenger: &dyn ChargeChallenger, parts: &http_types::request::Parts) -> bool {
+    challenger.require_https() && !crate::https::allows_http_request(&parts.uri, &parts.headers)
+}
+
+/// The `400` `bad-request` HTTPS-only mode answers, with no Challenge.
+fn https_refusal() -> MppChargeRejection {
+    MppChargeRejection::Problem(PaymentProblem::new(
+        &MppError::BadRequest(Some(crate::https::HTTPS_REQUIRED_REASON.to_string())),
+        Vec::new(),
+    ))
 }
 
 fn request_realm_from_parts(parts: &http_types::request::Parts) -> Option<String> {

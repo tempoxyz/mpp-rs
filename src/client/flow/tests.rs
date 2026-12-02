@@ -2634,3 +2634,77 @@ mod new_challenge_rounds {
         }
     }
 }
+
+/// Sends every request to `target`, so the flow sees a non-loopback URL
+/// while a local server answers.
+struct Rewrites {
+    client: reqwest::Client,
+    target: String,
+    sent_credential: bool,
+}
+
+impl Exchange for Rewrites {
+    type Error = HttpError;
+
+    async fn send(
+        &mut self,
+        mut request: reqwest::Request,
+    ) -> Result<reqwest::Response, HttpError> {
+        self.sent_credential |= request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION);
+        let path = request.url().path().to_string();
+        *request.url_mut() = reqwest::Url::parse(&format!("{}{path}", self.target)).unwrap();
+        self.client
+            .execute(request)
+            .await
+            .map_err(HttpError::request)
+    }
+}
+
+/// In HTTPS-only mode a 402 from a plain HTTP URL outside loopback is
+/// refused before anything is signed; loopback is still paid.
+#[tokio::test]
+async fn https_only_refuses_plain_http_outside_loopback() {
+    let app = Router::new().route(
+        "/paid",
+        get(|| async { payment_required("challenge-1", "charge") }),
+    );
+    let url = spawn_server(app).await;
+    let provider = TestProvider::default();
+    let flow = super::PaymentFlow {
+        provider: &provider,
+        policy: &AcceptPaymentPolicy::Always,
+        events: &ClientEvents::default(),
+        max_payment_retries: 1,
+        require_https: true,
+    };
+    let mut exchange = Rewrites {
+        client: reqwest::Client::new(),
+        target: url.clone(),
+        sent_credential: false,
+    };
+    let request = reqwest::Client::new()
+        .get("http://api.example.com/paid")
+        .build()
+        .unwrap();
+    let error = match flow.run(&mut exchange, request, None).await {
+        Err(super::FlowError::Payment(error)) => error,
+        other => panic!(
+            "expected a payment error, got {:?}",
+            other.map(|r| r.status())
+        ),
+    };
+    assert!(error.to_string().contains("HTTPS is required"), "{error}");
+    assert!(provider.paid().is_empty());
+    assert!(!exchange.sent_credential);
+
+    let request = reqwest::Client::new()
+        .get(format!("{url}/paid"))
+        .build()
+        .unwrap();
+    let mut client = reqwest::Client::new();
+    let response = flow.run(&mut client, request, None).await;
+    assert!(response.is_ok());
+    assert_eq!(provider.paid().len(), 1);
+}
