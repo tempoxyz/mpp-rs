@@ -43,22 +43,32 @@ pub fn compute_json<T: serde::Serialize>(body: &T) -> BodyDigest {
 /// Accepts both `sha-256={base64}` and the RFC 9530 SHA-256 byte-sequence
 /// form `sha-256=:{base64}:`.
 pub fn verify(digest: &str, body: &[u8]) -> bool {
-    let Some(hash) = digest.strip_prefix("sha-256=") else {
-        return false;
-    };
-    let Some(inner) = hash
+    normalize(digest).is_some_and(|digest| {
+        crate::protocol::core::challenge::constant_time_eq(&compute(body), &digest)
+    })
+}
+
+/// Returns `digest` in the form [`compute`] issues (`sha-256=:{base64}:`,
+/// padded), so the bare `sha-256={base64}` form and a byte sequence without
+/// padding compare equal to the digest of the same body. `None` when
+/// `digest` is in neither form.
+pub fn normalize(digest: &str) -> Option<BodyDigest> {
+    let hash = digest.strip_prefix("sha-256=")?;
+    let hash = match hash
         .strip_prefix(':')
         .and_then(|hash| hash.strip_suffix(':'))
-    else {
-        return crate::protocol::core::challenge::constant_time_eq(&compute_hash(body), hash);
+    {
+        Some(inner) => {
+            // A byte sequence may omit its padding (RFC 8941 section 4.2.7).
+            let unpadded = inner.trim_end_matches('=');
+            format!("{unpadded}{}", "=".repeat((4 - unpadded.len() % 4) % 4))
+        }
+        None => hash.to_owned(),
     };
-    // A byte sequence may omit its padding (RFC 8941 section 4.2.7).
-    let unpadded = inner.trim_end_matches('=');
-    if unpadded.is_empty() || unpadded.contains(':') {
-        return false;
+    if hash.is_empty() || hash.contains(':') {
+        return None;
     }
-    let padded = format!("{unpadded}{}", "=".repeat((4 - unpadded.len() % 4) % 4));
-    crate::protocol::core::challenge::constant_time_eq(&compute_hash(body), &padded)
+    Some(format!("sha-256=:{hash}:"))
 }
 
 #[cfg(test)]
@@ -71,6 +81,23 @@ mod tests {
             compute(b"hello"),
             "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"
         );
+    }
+
+    #[test]
+    fn test_normalize() {
+        let digest = compute(b"hello");
+        assert_eq!(normalize(&digest).as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            normalize("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=").as_deref(),
+            Some(digest.as_str())
+        );
+        assert_eq!(
+            normalize("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ:").as_deref(),
+            Some(digest.as_str())
+        );
+        assert_eq!(normalize("sha-256=:=:"), None);
+        assert_eq!(normalize("sha-256=:abc"), None);
+        assert_eq!(normalize("sha-512=abc"), None);
     }
 
     #[test]

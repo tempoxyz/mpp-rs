@@ -1587,7 +1587,10 @@ fn check_route_binding(
     if echo.method != expected.method
         || echo.intent != expected.intent
         || pinned_request_binding(&request) != pinned_request_binding(&expected_request)
-        || echo.digest != expected.digest
+        // A Challenge issued before an upgrade may spell the same digest in
+        // the bare form.
+        || echo.digest.as_deref().map(crate::body_digest::normalize)
+            != expected.digest.as_deref().map(crate::body_digest::normalize)
     {
         return Err("credential request does not match this route's requirements".into());
     }
