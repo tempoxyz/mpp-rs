@@ -80,18 +80,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full commit history without file contents, for the ancestry check.
+          fetch-depth: 0
+          filter: blob:none
           sparse-checkout: Cargo.toml
           sparse-checkout-cone-mode: false
       - name: Find an unpublished release
         id: check
+        env:
+          RELEASE_BRANCH: main
         run: |
           set -euo pipefail
-          read -r name version < <(python3 -c '
-          import tomllib
-          with open("Cargo.toml", "rb") as f:
-              pkg = tomllib.load(f)["package"]
+          # Prints "name version" of the Cargo.toml read from stdin.
+          read_package() {
+            python3 -c '
+          import sys, tomllib
+          pkg = tomllib.loads(sys.stdin.read())["package"]
           print(pkg["name"], pkg["version"])
-          ')
+          '
+          }
+          read -r name version < <(read_package < Cargo.toml)
           # changelogs tags root-format releases v{version}.
           tag="v$version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -112,17 +120,37 @@ jobs:
               ;;
           esac
 
-          # The tag may not be fetched, so ask the remote. An annotated tag
-          # lists the commit it points to on its peeled ^{} line.
-          refs=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
-          sha=$(awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }' <<< "$refs")
-          if [[ -z "$sha" ]]; then
-            sha=$(awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' <<< "$refs")
+          # The tag may have been created after checkout, so ask the remote.
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null || rc=$?
+          case "$rc" in
+            0) ;;
+            2)
+              echo "$name $version is not on crates.io and $tag does not exist yet"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            *)
+              echo "::error::git ls-remote failed for $tag"
+              exit 1
+              ;;
+          esac
+
+          # Publish the tag only if it points to a commit on the release
+          # branch whose Cargo.toml has this package name and version.
+          git fetch --no-tags --force origin \
+            "+refs/heads/$RELEASE_BRANCH:refs/remotes/origin/$RELEASE_BRANCH" \
+            "+refs/tags/$tag:refs/tags/$tag"
+          sha=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+          if ! git merge-base --is-ancestor "$sha" "refs/remotes/origin/$RELEASE_BRANCH"; then
+            echo "::error::$tag ($sha) is not on $RELEASE_BRANCH"
+            exit 1
           fi
-          if [[ -z "$sha" ]]; then
-            echo "$name $version is not on crates.io and $tag does not exist yet"
-            echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          tag_name="" tag_version=""
+          read -r tag_name tag_version < <(git show "$sha:Cargo.toml" | read_package) || true
+          if [[ "$tag_name" != "$name" || "$tag_version" != "$version" ]]; then
+            echo "::error::$tag ($sha) has '$tag_name $tag_version' in Cargo.toml, expected '$name $version'"
+            exit 1
           fi
           echo "$name $version is not on crates.io: publishing $tag ($sha)"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
