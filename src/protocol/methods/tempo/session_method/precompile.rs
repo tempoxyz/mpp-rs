@@ -677,7 +677,13 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
     let TempoSignature::Keychain(keychain) = signed.signature() else {
         return Ok(false);
     };
-    if keychain.user_address != payer {
+    // The same holds for a configurable account approval nested in a Keychain
+    // envelope (from T14): `key_id` checks its quorum only against the config
+    // the signature carries.
+    if !crate::protocol::methods::tempo::proof::is_primitive_signature_type(
+        keychain.signature.signature_type(),
+    ) || keychain.user_address != payer
+    {
         return Ok(false);
     }
     let Ok(access_key) = keychain.key_id(&sig_hash) else {
