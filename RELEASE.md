@@ -114,7 +114,7 @@ See [config.toml](./.changelog/config.toml) for changelog settings:
 | Workflow | Trigger | Action |
 |----------|---------|--------|
 | `changelog.yml` | PR opened/updated | Comments on PR with changelog status and AI-generated add link |
-| `release.yml` | Push to main, weekly schedule | Creates RC PR, or tags and releases it; scheduled runs enable auto-merge on the RC PR. The `verify` and `publish` jobs then upload the crates to crates.io with trusted publishing from the `crates-io` environment |
+| `release.yml` | Push to main, weekly schedule | Creates RC PR, or tags and releases it; scheduled runs enable auto-merge on the RC PR. When the current version is tagged but not on crates.io yet, the `verify` (dry run in `crates-verify.yml`) and `publish` jobs upload it from the tagged commit with trusted publishing from the `crates-io` environment, so a later run retries a failed upload |
 
 ## Required Secrets
 
