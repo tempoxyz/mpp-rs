@@ -938,6 +938,9 @@ impl IdentityRejection {
         let mut response = http_types::Response::new(body);
         *response.status_mut() = code;
         *response.headers_mut() = self.rejection.headers;
+        // The body is built here, so a verifier's Content-Length no longer
+        // describes it.
+        response.headers_mut().remove(header::CONTENT_LENGTH);
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

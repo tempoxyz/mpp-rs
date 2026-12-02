@@ -349,13 +349,19 @@ fn only_a_403_rejection_gets_a_problem_details_body() {
     );
     assert_eq!(invalid.body(), "invalid proof");
 
-    let forbidden = reject(Rejection::forbidden("forbidden proof").with_header(
-        HeaderName::from_static("x-why"),
-        HeaderValue::from_static("nope"),
-    ))
+    let forbidden = reject(
+        Rejection::forbidden("forbidden proof")
+            .with_header(
+                HeaderName::from_static("x-why"),
+                HeaderValue::from_static("nope"),
+            )
+            .with_header(header::CONTENT_LENGTH, HeaderValue::from_static("15")),
+    )
     .into_response();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
     assert_eq!(forbidden.headers().get("x-why").unwrap(), "nope");
+    // The verifier's Content-Length described its own body, not this one.
+    assert!(forbidden.headers().get(header::CONTENT_LENGTH).is_none());
     assert_eq!(
         forbidden.headers().get(header::CACHE_CONTROL).unwrap(),
         "no-store"
