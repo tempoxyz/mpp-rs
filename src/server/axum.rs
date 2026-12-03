@@ -1589,12 +1589,19 @@ fn check_route_binding(
         || pinned_request_binding(&request) != pinned_request_binding(&expected_request)
         // A Challenge issued before an upgrade may spell the same digest in
         // the bare form.
-        || echo.digest.as_deref().map(crate::body_digest::normalize)
-            != expected.digest.as_deref().map(crate::body_digest::normalize)
+        || echo.digest.as_deref().map(comparable_digest)
+            != expected.digest.as_deref().map(comparable_digest)
     {
         return Err("credential request does not match this route's requirements".into());
     }
     Ok(())
+}
+
+/// A body digest in the form route binding compares: normalized when
+/// [`body_digest::normalize`](crate::body_digest::normalize) reads it, else
+/// as written, so two digests it cannot read match only when equal.
+fn comparable_digest(digest: &str) -> String {
+    crate::body_digest::normalize(digest).unwrap_or_else(|| digest.to_owned())
 }
 
 /// The request fields a credential must share with the route's challenge.

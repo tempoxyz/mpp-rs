@@ -2026,3 +2026,36 @@ fn test_route_binding_accepts_either_spelling_of_the_same_digest() {
     )
     .is_err());
 }
+
+#[test]
+fn test_route_binding_compares_unrecognized_digests_as_written() {
+    use crate::protocol::core::headers::format_authorization;
+    use crate::protocol::core::{PaymentCredential, PaymentPayload};
+
+    let scope = serde_json::json!("GET /paid");
+    let challenge_with = |digest: &str| {
+        let mut challenge = PaymentChallenge::new(
+            "mock-id",
+            "mock-realm",
+            "tempo",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "10000",
+                "_mppx_scope": scope,
+            }))
+            .unwrap(),
+        );
+        challenge.digest = Some(digest.to_string());
+        challenge
+    };
+    let credential = PaymentCredential::new(
+        challenge_with("sha-256=:=:").to_echo(),
+        PaymentPayload::hash("0xabc"),
+    );
+    let auth = format_authorization(&credential).unwrap();
+    assert_eq!(
+        check_route_binding(&auth, &scope, Ok(challenge_with("sha-256=:=:"))),
+        Ok(())
+    );
+    assert!(check_route_binding(&auth, &scope, Ok(challenge_with("sha-256=:==:"))).is_err());
+}
