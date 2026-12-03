@@ -169,6 +169,10 @@ struct PendingWithdrawal {
     /// Set before its transaction is sent: from then on its outcome is kept
     /// for a retry to reconcile, so it is never forgotten as abandoned.
     sending: std::sync::atomic::AtomicBool,
+    /// Set once its last abandonment check passed, so its transaction is
+    /// being or was sent: only then may a payment that only resumes join it.
+    /// `sending` is set before that check, which may still drop it.
+    sent: std::sync::atomic::AtomicBool,
     /// The first Tempo block the first wait for its settlement searched: a
     /// resumed wait searches from there again, so a settlement older than
     /// the lookback window is still found.
@@ -544,8 +548,7 @@ impl TempoZone {
         match self.find_pending(challenge, signer, signing_mode) {
             Ok(None) => false,
             Ok(Some((_, entry))) => {
-                entry.request.initialized()
-                    || entry.sending.load(std::sync::atomic::Ordering::SeqCst)
+                entry.request.initialized() || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
             }
             Err(_) => true,
         }
@@ -718,7 +721,7 @@ impl TempoZone {
                     // was sent: the one checked earlier may have been replaced
                     // by one that is not sent yet, which is a new payment.
                     if !entry.request.initialized()
-                        && !entry.sending.load(std::sync::atomic::Ordering::SeqCst)
+                        && !entry.sent.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         ensure_not_resume_only(challenge)?;
                     }
@@ -744,6 +747,7 @@ impl TempoZone {
                                 redeemed_late: Mutex::default(),
                                 waiters: Default::default(),
                                 sending: Default::default(),
+                                sent: Default::default(),
                                 settlement_cursor: Mutex::default(),
                             })
                         })
@@ -826,6 +830,9 @@ impl TempoZone {
                             .store(false, std::sync::atomic::Ordering::SeqCst);
                         return false;
                     }
+                    withdrawal
+                        .sent
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     true
                 };
                 let mut own_error = None;

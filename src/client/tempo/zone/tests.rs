@@ -2283,6 +2283,7 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
             redeemed_late: Mutex::default(),
             waiters: Default::default(),
             sending: Default::default(),
+            sent: Default::default(),
             settlement_cursor: Mutex::default(),
         }),
     );
@@ -2336,6 +2337,7 @@ fn insert_withdrawal(
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: Default::default(),
+        sent: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2529,6 +2531,7 @@ async fn test_unsent_withdrawal_is_not_resumed() {
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: Default::default(),
+        sent: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2537,7 +2540,10 @@ async fn test_unsent_withdrawal_is_not_resumed() {
     );
     // Its payment may still drop it before it is sent.
     assert!(!provider.resumes_payment(&challenge));
+    // Marked as sending, before its last abandonment check.
     entry.sending.store(true, Ordering::SeqCst);
+    assert!(!provider.resumes_payment(&challenge));
+    entry.sent.store(true, Ordering::SeqCst);
     assert!(provider.resumes_payment(&challenge));
 }
 
@@ -2559,12 +2565,16 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: Default::default(),
+        sent: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
         zone.pending_key(&challenge, &signer, &signing_mode),
         entry.clone(),
     );
+    // Marked as sending, so its payment no longer forgets it, but its last
+    // abandonment check has not passed.
+    entry.sending.store(true, Ordering::SeqCst);
     let error = resume_only(
         provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
     )
@@ -2843,6 +2853,7 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: Default::default(),
+        sent: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2881,6 +2892,7 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
+        sent: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending
