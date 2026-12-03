@@ -362,8 +362,8 @@ pub(crate) fn exclude_push_for_server_memo(
 }
 
 /// Refuse a non-zero charge that sets `methodDetails.memo` unless the memo
-/// is 32 bytes of hex, the charge sets `methodDetails.feePayer: true` and its
-/// Challenge has no body `digest`.
+/// is 32 bytes of hex outside the MPP attribution format, the charge sets
+/// `methodDetails.feePayer: true` and its Challenge has no body `digest`.
 ///
 /// Clients (mppx's and this crate's) pay a server memo on the primary
 /// transfer in place of the Challenge's attribution memo. Verification
@@ -384,12 +384,16 @@ pub(crate) fn refuse_unpayable_server_memo(
     {
         return Ok(());
     }
-    if !matches!(
-        charge::parse_memo_bytes_checked(transfers::server_memo(request)),
-        Ok(Some(_))
-    ) {
+    let Ok(Some(memo)) = charge::parse_memo_bytes_checked(transfers::server_memo(request)) else {
         return Err(MppError::InvalidConfig(
             "methodDetails.memo must be 32 bytes of hex".into(),
+        ));
+    };
+    // The client pays the memo as is, and verification refuses an
+    // attribution memo that isn't bound to the Challenge it pays.
+    if crate::tempo::attribution::is_mpp_memo(&memo) {
+        return Err(MppError::InvalidConfig(
+            "methodDetails.memo cannot use the MPP attribution memo format".into(),
         ));
     }
     if !request.fee_payer() {

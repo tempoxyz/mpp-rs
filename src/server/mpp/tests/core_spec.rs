@@ -642,8 +642,15 @@ fn test_issue_challenge_refuses_charges_the_builtin_issuance_refuses() {
     // Clients pay a server memo in place of the attribution memo, which
     // verification (as in the mppx server) needs unless the server co-signs
     // a transaction for a Challenge without a body digest: any other
-    // server-memo offer is refused, as is a memo that is not 32 bytes.
+    // server-memo offer is refused, as is a memo that is not 32 bytes or
+    // that is in the attribution format, which verification refuses unless
+    // it is bound to the Challenge.
+    let attribution = format!(
+        "0x{}",
+        crate::tempo::attribution::encode_hex("challenge-123", "api.example.com", None)
+    );
     for details in [
+        serde_json::json!({ "feePayer": true, "memo": attribution }),
         serde_json::json!({ "memo": memo }),
         serde_json::json!({ "feePayer": false, "memo": memo }),
         serde_json::json!({ "memo": memo, "zones": [3] }),
