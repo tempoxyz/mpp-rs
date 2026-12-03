@@ -2283,6 +2283,8 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
             redeemed_late: Mutex::default(),
             waiters: Default::default(),
             sending: Default::default(),
+            sent: Default::default(),
+            sent_transaction: Default::default(),
             settlement_cursor: Mutex::default(),
         }),
     );
@@ -2336,6 +2338,8 @@ fn insert_withdrawal(
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: Default::default(),
+        sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2395,6 +2399,248 @@ async fn test_late_credential_is_reused_only_for_its_own_challenge() {
             assert_eq!(pending_tag, format!("{sender_tag:#x}"));
         }
         error => panic!("expected ZoneSettlementPending, got {error}"),
+    }
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+fn counting_limits() -> (
+    crate::client::spend::SpendingLimits,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use crate::client::spend::{AssetLimit, SpendingLimits};
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let limits = SpendingLimits::new()
+        .max_payment([AssetLimit::new(
+            "eip155:42431",
+            format!("{CURRENCY:#x}"),
+            1_000_000,
+        )])
+        .authorize(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    (limits, calls)
+}
+
+#[tokio::test]
+async fn test_limited_provider_resumes_a_withdrawal_under_a_new_challenge_without_authorizing() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let (limits, calls) = counting_limits();
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let origin = "https://api.example.com/paid";
+    let first = challenge_with(json!({}), expires_in(600));
+    let error = limited
+        .pay_with_context(&first, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), first.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let sender_tag = sent_sender_tag(&sent);
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, true, B256::repeat_byte(0x33))]);
+    let second = same_terms(json!({}), "zone-challenge-2");
+    let credential = limited
+        .pay_with_context(&second, context_for(origin))
+        .await
+        .unwrap();
+    assert_eq!(credential.challenge.id, first.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_limited_provider_redeems_a_withdrawal_after_its_challenge_expires() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let expired = challenge_with(
+        json!({}),
+        Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::seconds(10))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    );
+    let sender_tag = B256::repeat_byte(0x77);
+    insert_withdrawal(&provider, &expired, "https://api.example.com", sender_tag);
+    let settlement = B256::repeat_byte(0x33);
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, true, settlement)]);
+    let (limits, calls) = counting_limits();
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let credential = limited
+        .pay_with_context(&expired, context_for("https://api.example.com/paid"))
+        .await
+        .unwrap();
+    assert_eq!(credential.challenge.id, expired.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_resume_only_payment_never_starts_a_withdrawal() {
+    let (provider, sent, _) = resumable_provider().await;
+    let challenge = challenge_with(json!({}), expires_in(600));
+    assert!(!provider.resumes_payment(&challenge));
+    let error = resume_only(
+        provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MppError::InvalidChallenge { .. }),
+        "{error}"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_resume_only_payment_never_pays_on_tempo() {
+    let (zone_url, zone_calls) = unused_zone_rpc().await;
+    let (provider, tempo_calls) =
+        provider_with_zone(TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap()).await;
+    // A pull-only challenge, which the Zone does not pay.
+    let challenge = challenge_with(json!({ "supportedModes": ["pull"] }), expires_in(600));
+    let error = resume_only(
+        provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MppError::InvalidChallenge { .. }),
+        "{error}"
+    );
+    assert!(zone_calls.lock().unwrap().is_empty());
+    let calls = tempo_calls.lock().unwrap().clone();
+    // Only the chain was read: nothing was signed or sent.
+    assert!(
+        calls.iter().all(|method| method == "eth_chainId"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_unsent_withdrawal_is_not_resumed() {
+    let (provider, _, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    let challenge = challenge_with(json!({}), expires_in(600));
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    let entry = Arc::new(PendingWithdrawal {
+        challenge: challenge.clone(),
+        origin: Some("https://api.example.com".into()),
+        terms: zone.terms_key(&challenge, &signer, &signing_mode),
+        request: OnceCell::new(),
+        derived: Mutex::default(),
+        redeemed_late: Mutex::default(),
+        waiters: Default::default(),
+        sending: Default::default(),
+        sent: Default::default(),
+        sent_transaction: Default::default(),
+        settlement_cursor: Mutex::default(),
+    });
+    zone.pending.lock().unwrap().insert(
+        zone.pending_key(&challenge, &signer, &signing_mode),
+        entry.clone(),
+    );
+    // Its payment may still drop it before it is sent.
+    assert!(!provider.resumes_payment(&challenge));
+    // Marked as sending, before its last abandonment check.
+    entry.sending.store(true, Ordering::SeqCst);
+    assert!(!provider.resumes_payment(&challenge));
+    entry.sent.store(true, Ordering::SeqCst);
+    assert!(provider.resumes_payment(&challenge));
+}
+
+#[tokio::test]
+async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
+    let (provider, sent, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    let challenge = challenge_with(json!({}), expires_in(600));
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    // A replacement withdrawal stored, and not yet sent, after a retry found a
+    // sent one and skipped its spending checks.
+    let entry = Arc::new(PendingWithdrawal {
+        challenge: challenge.clone(),
+        origin: Some("https://api.example.com".into()),
+        terms: zone.terms_key(&challenge, &signer, &signing_mode),
+        request: OnceCell::new(),
+        derived: Mutex::default(),
+        redeemed_late: Mutex::default(),
+        waiters: Default::default(),
+        sending: Default::default(),
+        sent: Default::default(),
+        sent_transaction: Default::default(),
+        settlement_cursor: Mutex::default(),
+    });
+    zone.pending.lock().unwrap().insert(
+        zone.pending_key(&challenge, &signer, &signing_mode),
+        entry.clone(),
+    );
+    // Marked as sending, so its payment no longer forgets it, but its last
+    // abandonment check has not passed.
+    entry.sending.store(true, Ordering::SeqCst);
+    let error = resume_only(
+        provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MppError::InvalidChallenge { .. }),
+        "{error}"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+    // The payment that stored it still owns it.
+    assert!(Arc::ptr_eq(
+        zone.pending
+            .lock()
+            .unwrap()
+            .get(&zone.pending_key(&challenge, &signer, &signing_mode))
+            .unwrap(),
+        &entry
+    ));
+    assert_eq!(entry.waiters.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
+    let (provider, sent, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    let challenge = challenge_with(json!({}), expires_in(600));
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    // A withdrawal whose request sent its transaction, then stopped (its task
+    // panicked or was aborted) before storing the outcome.
+    let hash = B256::repeat_byte(0x42);
+    let entry = Arc::new(PendingWithdrawal {
+        challenge: challenge.clone(),
+        origin: Some("https://api.example.com".into()),
+        terms: zone.terms_key(&challenge, &signer, &signing_mode),
+        request: OnceCell::new(),
+        derived: Mutex::default(),
+        redeemed_late: Mutex::default(),
+        waiters: Default::default(),
+        sending: std::sync::atomic::AtomicBool::new(true),
+        sent: std::sync::atomic::AtomicBool::new(true),
+        sent_transaction: std::sync::OnceLock::from(hash),
+        settlement_cursor: Mutex::default(),
+    });
+    zone.pending.lock().unwrap().insert(
+        zone.pending_key(&challenge, &signer, &signing_mode),
+        entry.clone(),
+    );
+    assert!(provider.resumes_payment(&challenge));
+    for _ in 0..2 {
+        let error = resume_only(
+            provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+        )
+        .await
+        .unwrap_err();
+        match error {
+            MppError::PaymentOutcomeUnknown { transaction_hash } => {
+                assert_eq!(transaction_hash, format!("{hash:#x}"));
+            }
+            error => panic!("expected PaymentOutcomeUnknown, got {error}"),
+        }
     }
     assert!(sent.lock().unwrap().is_empty());
 }
@@ -2655,6 +2901,8 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: Default::default(),
+        sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2693,6 +2941,8 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
+        sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending

@@ -719,6 +719,9 @@ impl TempoProvider {
                     .await;
             }
         }
+        // Paid only to resume a Zone withdrawal, whose spending checks were
+        // skipped: never fall through to a new payment on Tempo.
+        super::zone::ensure_not_resume_only(challenge)?;
         let charge = prepare_charge_request(challenge, Some(chain_id), self.client_id.as_deref())?;
         let machine_token = machine_token_payment(&charge);
         let paid = async {
@@ -870,6 +873,12 @@ impl PaymentProvider for TempoProvider {
             .filter(|origin| origin.is_tuple())
             .map(|origin| origin.ascii_serialization());
         self.pay_from(challenge, origin).await
+    }
+
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        self.zone
+            .as_ref()
+            .is_some_and(|zone| zone.resumes(challenge, &self.signer, &self.signing_mode))
     }
 
     fn accept_payment_header(&self) -> Option<String> {

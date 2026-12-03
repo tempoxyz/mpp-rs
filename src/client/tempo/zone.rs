@@ -169,6 +169,14 @@ struct PendingWithdrawal {
     /// Set before its transaction is sent: from then on its outcome is kept
     /// for a retry to reconcile, so it is never forgotten as abandoned.
     sending: std::sync::atomic::AtomicBool,
+    /// Set once its last abandonment check passed, so its transaction is
+    /// being or was sent: only then may a payment that only resumes join it.
+    /// `sending` is set before that check, which may still drop it.
+    sent: std::sync::atomic::AtomicBool,
+    /// The hash of the transaction being or last sent, stored before `sent`
+    /// is set: a request whose outcome was never stored (its task panicked or
+    /// was aborted) fails closed under it rather than signing another.
+    sent_transaction: std::sync::OnceLock<B256>,
     /// The first Tempo block the first wait for its settlement searched: a
     /// resumed wait searches from there again, so a settlement older than
     /// the lookback window is still found.
@@ -445,6 +453,9 @@ impl TempoZone {
         {
             return Ok(true);
         }
+        // Paid only to resume a withdrawal, whose spending checks were
+        // skipped: never start one, or pay on Tempo instead.
+        ensure_not_resume_only(challenge)?;
         // With nothing outstanding, an expired challenge can't be paid: its
         // server refuses any Credential for it, so a payment on Tempo would
         // be lost.
@@ -521,6 +532,33 @@ impl TempoZone {
             "{}:{terms}",
             self.signer_scope(signer, signing_mode)
         ))
+    }
+
+    /// Whether paying `challenge` resumes an outstanding withdrawal rather
+    /// than starting one: one [`find_pending`](Self::find_pending) finds, or
+    /// one it refuses to share because its Credential may still be redeemed,
+    /// as mppx's `hasZoneWithdrawal`. Either way the payment withdraws
+    /// nothing new.
+    ///
+    /// A withdrawal found before its transaction is sent is not resumed: the
+    /// payment that started it may still drop it, so a payment that joins it
+    /// is checked as a new one.
+    pub(crate) fn resumes(
+        &self,
+        challenge: &PaymentChallenge,
+        signer: &TempoPrimitiveSigner,
+        signing_mode: &TempoSigningMode,
+    ) -> bool {
+        if self.zone_id.is_none() {
+            return false;
+        }
+        match self.find_pending(challenge, signer, signing_mode) {
+            Ok(None) => false,
+            Ok(Some((_, entry))) => {
+                entry.request.initialized() || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            Err(_) => true,
+        }
     }
 
     /// The outstanding withdrawal that pays `challenge`, with its key: its
@@ -686,10 +724,19 @@ impl TempoZone {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match self.find_pending_in(&mut pending, challenge, signer, signing_mode)? {
                 Some((key, entry)) => {
+                    // A payment that may only resume joins a withdrawal that
+                    // was sent: the one checked earlier may have been replaced
+                    // by one that is not sent yet, which is a new payment.
+                    if !entry.request.initialized()
+                        && !entry.sent.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        ensure_not_resume_only(challenge)?;
+                    }
                     let waiting = Waiting::new(&entry);
                     (key, entry, waiting, false)
                 }
                 None => {
+                    ensure_not_resume_only(challenge)?;
                     // With nothing outstanding, an expired challenge can't be
                     // paid: its server refuses any Credential for it.
                     ensure_unexpired(challenge)?;
@@ -707,6 +754,8 @@ impl TempoZone {
                                 redeemed_late: Mutex::default(),
                                 waiters: Default::default(),
                                 sending: Default::default(),
+                                sent: Default::default(),
+                                sent_transaction: Default::default(),
                                 settlement_cursor: Mutex::default(),
                             })
                         })
@@ -779,7 +828,7 @@ impl TempoZone {
                     || withdrawal.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0;
                 // Marks the withdrawal as sending before the last abandonment
                 // check, so no payment forgets it once the send may start.
-                let begin_send = || {
+                let begin_send = |hash: B256| {
                     withdrawal
                         .sending
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -789,6 +838,12 @@ impl TempoZone {
                             .store(false, std::sync::atomic::Ordering::SeqCst);
                         return false;
                     }
+                    // Only one request is ever sent per withdrawal: an earlier
+                    // one that sent keeps its hash.
+                    let _ = withdrawal.sent_transaction.set(hash);
+                    withdrawal
+                        .sent
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     true
                 };
                 let mut own_error = None;
@@ -799,6 +854,20 @@ impl TempoZone {
                         // starts nothing.
                         if abandoned() {
                             return Err(());
+                        }
+                        // An earlier request sent its transaction but never
+                        // stored the outcome: it may have gone through, so
+                        // reconcile its hash rather than withdrawing again.
+                        if withdrawal.sent.load(std::sync::atomic::Ordering::SeqCst) {
+                            let transaction_hash = withdrawal
+                                .sent_transaction
+                                .get()
+                                .map(|hash| format!("{hash:#x}"))
+                                .unwrap_or_default();
+                            own_error = Some(MppError::PaymentOutcomeUnknown {
+                                transaction_hash: transaction_hash.clone(),
+                            });
+                            return Ok(Err(WithdrawalFailure::OutcomeUnknown(transaction_hash)));
                         }
                         match zone
                             .request_withdrawal(
@@ -1007,7 +1076,7 @@ impl TempoZone {
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
         abandoned: &(dyn Fn() -> bool + Sync),
-        begin_send: &(dyn Fn() -> bool + Sync),
+        begin_send: &(dyn Fn(B256) -> bool + Sync),
     ) -> Result<SentWithdrawal, (WithdrawalFailure, MppError)> {
         let abandon = || (WithdrawalFailure::Abandoned, abandoned_error());
         let retryable = |error: MppError| (WithdrawalFailure::Retryable(error.to_string()), error);
@@ -1148,7 +1217,7 @@ impl TempoZone {
         }
         // The last point a dropped payment can stop the withdrawal: once the
         // send starts, its outcome is kept for a retry to reconcile.
-        if !begin_send() {
+        if !begin_send(hash) {
             return Err(abandon());
         }
         // A send that never answers may still have been admitted: its outcome
@@ -1735,6 +1804,35 @@ fn settles_before_expiry(challenge: &PaymentChallenge, timeout: Duration) -> boo
             .checked_add(SUBMISSION_MARGIN)
             .is_some_and(|needed| expires_at - time::OffsetDateTime::now_utc() > needed)
     })
+}
+
+tokio::task_local! {
+    /// Set while a payment may only resume an outstanding withdrawal, as
+    /// mppx's `resume` spending constraint: `LimitedProvider` skipped its
+    /// checks because [`TempoZone::resumes`] found one.
+    static RESUME_ONLY: ();
+}
+
+/// Run `payment` so that it only resumes an outstanding Zone withdrawal and
+/// never starts a payment: one that would fails with
+/// [`MppError::InvalidChallenge`].
+pub(crate) async fn resume_only<F: std::future::Future>(payment: F) -> F::Output {
+    RESUME_ONLY.scope((), payment).await
+}
+
+/// Refuses a payment that may only resume a withdrawal when none is
+/// outstanding: it was resumed or abandoned since it was checked.
+pub(crate) fn ensure_not_resume_only(challenge: &PaymentChallenge) -> Result<(), MppError> {
+    if RESUME_ONLY.try_with(|_| ()).is_ok() {
+        return Err(MppError::InvalidChallenge {
+            id: Some(challenge.id.clone()),
+            reason: Some(
+                "the Zone withdrawal this Challenge resumes is no longer outstanding: retry the request to pay it"
+                    .into(),
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Refuse an expired `challenge` before paying it, as mppx's
