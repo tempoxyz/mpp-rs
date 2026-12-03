@@ -2284,6 +2284,7 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
             waiters: Default::default(),
             sending: Default::default(),
             sent: Default::default(),
+            sent_transaction: Default::default(),
             settlement_cursor: Mutex::default(),
         }),
     );
@@ -2338,6 +2339,7 @@ fn insert_withdrawal(
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2532,6 +2534,7 @@ async fn test_unsent_withdrawal_is_not_resumed() {
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2566,6 +2569,7 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2595,6 +2599,50 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
         &entry
     ));
     assert_eq!(entry.waiters.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
+    let (provider, sent, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    let challenge = challenge_with(json!({}), expires_in(600));
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    // A withdrawal whose request sent its transaction, then stopped (its task
+    // panicked or was aborted) before storing the outcome.
+    let hash = B256::repeat_byte(0x42);
+    let entry = Arc::new(PendingWithdrawal {
+        challenge: challenge.clone(),
+        origin: Some("https://api.example.com".into()),
+        terms: zone.terms_key(&challenge, &signer, &signing_mode),
+        request: OnceCell::new(),
+        derived: Mutex::default(),
+        redeemed_late: Mutex::default(),
+        waiters: Default::default(),
+        sending: std::sync::atomic::AtomicBool::new(true),
+        sent: std::sync::atomic::AtomicBool::new(true),
+        sent_transaction: std::sync::OnceLock::from(hash),
+        settlement_cursor: Mutex::default(),
+    });
+    zone.pending.lock().unwrap().insert(
+        zone.pending_key(&challenge, &signer, &signing_mode),
+        entry.clone(),
+    );
+    assert!(provider.resumes_payment(&challenge));
+    for _ in 0..2 {
+        let error = resume_only(
+            provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+        )
+        .await
+        .unwrap_err();
+        match error {
+            MppError::PaymentOutcomeUnknown { transaction_hash } => {
+                assert_eq!(transaction_hash, format!("{hash:#x}"));
+            }
+            error => panic!("expected PaymentOutcomeUnknown, got {error}"),
+        }
+    }
+    assert!(sent.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2854,6 +2902,7 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending.lock().unwrap().insert(
@@ -2893,6 +2942,7 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
         waiters: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: Default::default(),
+        sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
     });
     zone.pending

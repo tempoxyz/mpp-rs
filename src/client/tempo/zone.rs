@@ -173,6 +173,10 @@ struct PendingWithdrawal {
     /// being or was sent: only then may a payment that only resumes join it.
     /// `sending` is set before that check, which may still drop it.
     sent: std::sync::atomic::AtomicBool,
+    /// The hash of the transaction being or last sent, stored before `sent`
+    /// is set: a request whose outcome was never stored (its task panicked or
+    /// was aborted) fails closed under it rather than signing another.
+    sent_transaction: std::sync::OnceLock<B256>,
     /// The first Tempo block the first wait for its settlement searched: a
     /// resumed wait searches from there again, so a settlement older than
     /// the lookback window is still found.
@@ -748,6 +752,7 @@ impl TempoZone {
                                 waiters: Default::default(),
                                 sending: Default::default(),
                                 sent: Default::default(),
+                                sent_transaction: Default::default(),
                                 settlement_cursor: Mutex::default(),
                             })
                         })
@@ -820,7 +825,7 @@ impl TempoZone {
                     || withdrawal.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0;
                 // Marks the withdrawal as sending before the last abandonment
                 // check, so no payment forgets it once the send may start.
-                let begin_send = || {
+                let begin_send = |hash: B256| {
                     withdrawal
                         .sending
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -830,6 +835,9 @@ impl TempoZone {
                             .store(false, std::sync::atomic::Ordering::SeqCst);
                         return false;
                     }
+                    // Only one request is ever sent per withdrawal: an earlier
+                    // one that sent keeps its hash.
+                    let _ = withdrawal.sent_transaction.set(hash);
                     withdrawal
                         .sent
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -843,6 +851,20 @@ impl TempoZone {
                         // starts nothing.
                         if abandoned() {
                             return Err(());
+                        }
+                        // An earlier request sent its transaction but never
+                        // stored the outcome: it may have gone through, so
+                        // reconcile its hash rather than withdrawing again.
+                        if withdrawal.sent.load(std::sync::atomic::Ordering::SeqCst) {
+                            let transaction_hash = withdrawal
+                                .sent_transaction
+                                .get()
+                                .map(|hash| format!("{hash:#x}"))
+                                .unwrap_or_default();
+                            own_error = Some(MppError::PaymentOutcomeUnknown {
+                                transaction_hash: transaction_hash.clone(),
+                            });
+                            return Ok(Err(WithdrawalFailure::OutcomeUnknown(transaction_hash)));
                         }
                         match zone
                             .request_withdrawal(
@@ -1051,7 +1073,7 @@ impl TempoZone {
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
         abandoned: &(dyn Fn() -> bool + Sync),
-        begin_send: &(dyn Fn() -> bool + Sync),
+        begin_send: &(dyn Fn(B256) -> bool + Sync),
     ) -> Result<SentWithdrawal, (WithdrawalFailure, MppError)> {
         let abandon = || (WithdrawalFailure::Abandoned, abandoned_error());
         let retryable = |error: MppError| (WithdrawalFailure::Retryable(error.to_string()), error);
@@ -1192,7 +1214,7 @@ impl TempoZone {
         }
         // The last point a dropped payment can stop the withdrawal: once the
         // send starts, its outcome is kept for a retry to reconcile.
-        if !begin_send() {
+        if !begin_send(hash) {
             return Err(abandon());
         }
         // A send that never answers may still have been admitted: its outcome
