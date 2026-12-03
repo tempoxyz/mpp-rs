@@ -11,6 +11,7 @@ use crate::protocol::core::{ChallengeEcho, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ErrorCode, VerificationError};
 
+use super::super::transfers::sets_server_memo;
 use super::super::zone::IZonePortal;
 use super::super::{proof, TempoChargeExt, METHOD_NAME};
 use super::memo::ChallengeBinding;
@@ -43,13 +44,6 @@ pub(super) fn parse_hash_credential_source(
     Ok(Some(parsed.address))
 }
 
-/// Whether a charge request's `methodDetails` sets a server `memo`.
-fn sets_server_memo(method_details: Option<&serde_json::Value>) -> bool {
-    method_details
-        .and_then(|details| details.get("memo"))
-        .is_some_and(|memo| !memo.is_null())
-}
-
 /// Reject a hash credential for a challenge whose request sets
 /// `methodDetails.memo`, whatever its `supportedModes`.
 ///
@@ -67,6 +61,33 @@ fn ensure_no_server_memo(
     if sets_server_memo(charge.method_details.as_ref()) || sets_server_memo(signed_details) {
         return Err(VerificationError::new(
             "Hash credentials are not supported for a challenge with a memo.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a charge request's `methodDetails` sets `feePayer: true`.
+fn is_fee_sponsored(method_details: Option<&serde_json::Value>) -> bool {
+    method_details
+        .and_then(|details| details.get("feePayer"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Reject a hash credential for a fee-sponsored challenge, whatever its
+/// `supportedModes` (req-tempo-charge-031). Reads the signed Challenge's
+/// request as well as the one being verified, which can differ.
+fn ensure_not_fee_sponsored(
+    charge: &ChargeRequest,
+    challenge: &ChallengeEcho,
+) -> Result<(), VerificationError> {
+    let signed = challenge.request.decode_value().ok();
+    let signed_details = signed
+        .as_ref()
+        .and_then(|request| request.get("methodDetails"));
+    if is_fee_sponsored(charge.method_details.as_ref()) || is_fee_sponsored(signed_details) {
+        return Err(VerificationError::new(
+            "Hash credentials are not supported for a fee-sponsored challenge.",
         ));
     }
     Ok(())
@@ -96,6 +117,7 @@ where
         reserve: bool,
     ) -> Result<(Receipt, Option<Address>), VerificationError> {
         ensure_no_server_memo(charge, challenge)?;
+        ensure_not_fee_sponsored(charge, challenge)?;
 
         // Validate the source before reserving the hash.
         let source_address = parse_hash_credential_source(source, expected_chain_id)?;

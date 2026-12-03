@@ -992,6 +992,7 @@ async fn assert_sponsored_ousd_charge_succeeds(
             challenge_id,
             realm,
             None,
+            None,
         )
         .await
         .expect("sponsored OUSD charge must succeed");

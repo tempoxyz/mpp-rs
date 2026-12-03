@@ -40,6 +40,7 @@ async fn test_broadcast_rejects_unbound_memo_before_rpc() {
             "challenge-123",
             "api.example.com",
             None,
+            None,
         )
         .await
         .expect_err("unbound memo must be rejected before broadcast");
@@ -105,6 +106,7 @@ async fn test_fee_payer_rejects_unbound_memo_before_cosign_or_rpc() {
             CHAIN_ID,
             "challenge-123",
             "api.example.com",
+            None,
             None,
         )
         .await
@@ -336,6 +338,7 @@ async fn test_broadcast_rejects_challenge_expired_before_send() {
             "challenge-123",
             "api.example.com",
             Some(&expires),
+            None,
         )
         .await
         .expect_err("an expired challenge must not be broadcast");
@@ -457,6 +460,7 @@ async fn test_broadcast_returns_receipt_when_expiry_crosses_send() {
             "challenge-123",
             "api.example.com",
             Some(&expires),
+            None,
         )
         .await
         .expect("expiry crossing after the send must not reject a settled payment");
@@ -506,6 +510,7 @@ async fn test_failed_broadcast_releases_submission_claim() {
                 CHAIN_ID,
                 "challenge-123",
                 "api.example.com",
+                None,
                 None,
             )
             .await
@@ -617,6 +622,7 @@ async fn broadcast_with_failed_sync_reply_and_store(
             CHAIN_ID,
             "challenge-123",
             "api.example.com",
+            None,
             None,
         )
         .await;

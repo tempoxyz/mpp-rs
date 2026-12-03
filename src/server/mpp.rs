@@ -226,6 +226,8 @@ struct Config {
     request_realm_default: bool,
     trusted_request_hosts: Vec<String>,
     secret_key: String,
+    /// Keys a rotation retired: challenges they signed still verify.
+    previous_secret_keys: Vec<String>,
     currencies: Vec<String>,
     recipient: Option<String>,
     decimals: u32,
@@ -253,6 +255,8 @@ struct Config {
     credential_header: Option<String>,
     /// Whether issued challenges carry a random `_mpp_nonce` in `opaque`.
     nonce: bool,
+    /// HTTPS-only mode; `None` follows `MPP_REQUIRE_HTTPS`.
+    require_https: Option<bool>,
 }
 
 impl Config {
@@ -262,6 +266,7 @@ impl Config {
             request_realm_default: false,
             trusted_request_hosts: Vec::new(),
             secret_key,
+            previous_secret_keys: Vec::new(),
             currencies: Vec::new(),
             recipient: None,
             decimals: DEFAULT_DECIMALS,
@@ -280,6 +285,7 @@ impl Config {
             opaque: None,
             credential_header: None,
             nonce: true,
+            require_https: None,
         }
     }
 }
@@ -398,10 +404,49 @@ where
         self.config.nonce
     }
 
+    /// Keep verifying challenges signed with secret keys a rotation retired.
+    ///
+    /// Challenges are issued with the handler's secret key and verified
+    /// against it and every key here, so challenges issued before a rotation
+    /// stay valid until they expire, as mppx's `secretKey: [current,
+    /// ...previous]` does. Each key must be at least 32 bytes, like the
+    /// current one. Replaces any previous keys set before.
+    ///
+    /// ```ignore
+    /// let payment = Mpp::new(method, "api.example.com", new_secret_key)
+    ///     .with_previous_secret_keys([old_secret_key]);
+    /// ```
+    pub fn with_previous_secret_keys<I, K>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<String>,
+    {
+        Arc::make_mut(&mut self.config).previous_secret_keys =
+            keys.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The retired secret keys whose challenges still verify; see
+    /// [`with_previous_secret_keys`](Self::with_previous_secret_keys).
+    pub fn previous_secret_keys(&self) -> &[String] {
+        &self.config.previous_secret_keys
+    }
+
     /// Refuse to sign or verify challenges with a secret key shorter than
-    /// 32 bytes.
+    /// 32 bytes, current or previous.
     pub(crate) fn check_secret_key(&self) -> crate::error::Result<()> {
-        crate::protocol::core::validate_secret_key(&self.config.secret_key)
+        crate::protocol::core::validate_secret_key(&self.config.secret_key)?;
+        self.config
+            .previous_secret_keys
+            .iter()
+            .try_for_each(|key| crate::protocol::core::validate_secret_key(key))
+    }
+
+    /// The secret keys a challenge may be signed with: the current one first,
+    /// then the previous ones.
+    pub(crate) fn verification_secret_keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.config.secret_key.as_str())
+            .chain(self.config.previous_secret_keys.iter().map(String::as_str))
     }
 
     /// Use `Payment-Authorization` for Payment credentials so `Authorization`
@@ -428,6 +473,30 @@ where
             .credential_header
             .as_deref()
             .unwrap_or("Authorization")
+    }
+
+    /// Turn HTTPS-only mode on or off, as mppx's `requireHttps` does.
+    ///
+    /// In HTTPS-only mode the Axum extractors and Tower layers answer a
+    /// request that did not arrive over HTTPS with `400` `bad-request`
+    /// instead of issuing a Challenge or accepting a Credential. Loopback
+    /// hosts stay allowed. Behind a TLS-terminating proxy, have it set
+    /// `X-Forwarded-Proto`; a server that terminates TLS itself marks its
+    /// requests with [`crate::https::Tls`], since HTTP/1.1 request URIs carry
+    /// no scheme. Defaults to the `MPP_REQUIRE_HTTPS` environment variable; see
+    /// [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        Arc::make_mut(&mut self.config).require_https = Some(enabled);
+        self
+    }
+
+    /// Whether HTTPS-only mode is on: the value given to
+    /// [`with_require_https`](Self::with_require_https), else whether
+    /// `MPP_REQUIRE_HTTPS` is `1` or `true`.
+    pub fn require_https(&self) -> bool {
+        self.config
+            .require_https
+            .unwrap_or_else(crate::https::required)
     }
 
     /// Get the event registry used by this payment handler.
@@ -669,6 +738,9 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
                 ))
             })?;
         crate::protocol::core::validate_secret_key(&secret_key)?;
+        for key in &builder.previous_secret_keys {
+            crate::protocol::core::validate_secret_key(key)?;
+        }
         crate::protocol::core::validate_realm(&builder.realm)?;
 
         let provider = super::tempo_provider(&builder.rpc_url)?;
@@ -714,6 +786,7 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
                 zone_credential_grace: builder.zone_credential_grace,
                 charge_store_refusal,
                 credential_header: advertised_builder_credential_header(builder.requires_auth),
+                previous_secret_keys: builder.previous_secret_keys,
                 ..Config::new(builder.realm, secret_key)
             },
         ))
@@ -750,6 +823,9 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
                 ))
             })?;
         crate::protocol::core::validate_secret_key(&secret_key)?;
+        for key in &builder.previous_secret_keys {
+            crate::protocol::core::validate_secret_key(key)?;
+        }
         crate::protocol::core::validate_realm(&builder.realm)?;
 
         let mut method = crate::protocol::methods::stripe::method::ChargeMethod::new(
@@ -769,6 +845,7 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
                 currencies: vec![builder.currency],
                 decimals: builder.decimals as u32,
                 credential_header: advertised_builder_credential_header(builder.requires_auth),
+                previous_secret_keys: builder.previous_secret_keys,
                 ..Config::new(builder.realm, secret_key)
             },
         ))

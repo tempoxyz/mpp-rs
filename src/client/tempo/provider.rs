@@ -34,11 +34,18 @@ pub(super) fn prepare_charge_request(
         }
     }
 
-    charge = charge.with_memo(crate::tempo::attribution::encode(
-        &challenge.id,
-        &challenge.realm,
-        client_id,
-    ));
+    // A memo the server sets stays on the primary transfer as is; otherwise
+    // the attribution memo names this client.
+    let request = challenge
+        .request
+        .decode::<crate::protocol::intents::ChargeRequest>()?;
+    if super::charge::primary_server_memo(&request).is_none() {
+        charge = charge.with_memo(crate::tempo::attribution::encode(
+            &challenge.id,
+            &challenge.realm,
+            client_id,
+        ));
+    }
 
     Ok(charge)
 }
@@ -719,6 +726,9 @@ impl TempoProvider {
                     .await;
             }
         }
+        // Paid only to resume a Zone withdrawal, whose spending checks were
+        // skipped: never fall through to a new payment on Tempo.
+        super::zone::ensure_not_resume_only(challenge)?;
         let charge = prepare_charge_request(challenge, Some(chain_id), self.client_id.as_deref())?;
         let machine_token = machine_token_payment(&charge);
         let paid = async {
@@ -870,6 +880,12 @@ impl PaymentProvider for TempoProvider {
             .filter(|origin| origin.is_tuple())
             .map(|origin| origin.ascii_serialization());
         self.pay_from(challenge, origin).await
+    }
+
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        self.zone
+            .as_ref()
+            .is_some_and(|zone| zone.resumes(challenge, &self.signer, &self.signing_mode))
     }
 
     fn accept_payment_header(&self) -> Option<String> {
@@ -1593,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_charge_uses_bound_attribution_with_client_id() {
+    fn test_prepare_charge_uses_server_memo_else_attribution_with_client_id() {
         let request = crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({
             "amount": "1000000",
             "currency": "0x20c0000000000000000000000000000000000000",
@@ -1601,6 +1617,21 @@ mod tests {
             "methodDetails": {
                 "memo": "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
             }
+        }))
+        .unwrap();
+        let challenge =
+            PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+        let charge = prepare_charge_request(&challenge, None, Some("my-client")).unwrap();
+        // A memo the server sets is paid as is (charge spec, "Expected Memo").
+        let memo =
+            alloy::hex::decode("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+                .unwrap();
+        assert_eq!(charge.memo().map(|memo| memo.to_vec()), Some(memo));
+
+        let request = crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({
+            "amount": "1000000",
+            "currency": "0x20c0000000000000000000000000000000000000",
+            "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         }))
         .unwrap();
         let challenge =
@@ -1891,7 +1922,12 @@ mod tests {
         (url, sent)
     }
 
+    /// A charge offering `modes`, fee-sponsored whenever it offers `pull`: a
+    /// sponsored charge is never paid with a hash (req-tempo-charge-031).
     fn modes_challenge(modes: serde_json::Value) -> PaymentChallenge {
+        let sponsored = modes
+            .as_array()
+            .is_some_and(|modes| modes.iter().any(|mode| mode == "pull"));
         PaymentChallenge::new(
             "push-challenge",
             "api.example.com",
@@ -1901,10 +1937,28 @@ mod tests {
                 "amount": "1000",
                 "currency": "0x20c0000000000000000000000000000000000000",
                 "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-                "methodDetails": { "chainId": 42431, "supportedModes": modes, "feePayer": true },
+                "methodDetails": { "chainId": 42431, "supportedModes": modes, "feePayer": sponsored },
             }))
             .unwrap(),
         )
+    }
+
+    /// A fee-sponsored charge is never paid with a hash (req-tempo-charge-031):
+    /// a push-only one is refused before anything is broadcast.
+    #[tokio::test]
+    async fn test_fee_sponsored_push_only_challenge_is_refused() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let (rpc_url, sent) = push_rpc("0x1").await;
+        let provider = TempoProvider::new(signer, &rpc_url)
+            .unwrap()
+            .with_expected_chain_id(42431);
+        let mut challenge = modes_challenge(serde_json::json!(["push"]));
+        let mut request: serde_json::Value = challenge.request.decode_value().unwrap();
+        request["methodDetails"]["feePayer"] = serde_json::json!(true);
+        challenge.request = crate::protocol::core::Base64UrlJson::from_value(&request).unwrap();
+        let error = provider.pay(&challenge).await.unwrap_err();
+        assert!(error.to_string().contains("sponsors fees"), "{error}");
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     /// As mppx's client with a local account, a push-only challenge is paid by
