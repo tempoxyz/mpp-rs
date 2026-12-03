@@ -523,17 +523,13 @@ where
             serde_json::json!({ "mode": "proof", "sender": format!("{sender:#x}") })
         } else {
             let serialized_transaction = payload.signed_tx().unwrap();
-            transaction_credential::ensure_server_memo_matches_challenge(
-                request,
-                &credential.challenge,
-            )?;
             let sender = self.validate_transaction_credential(
                 serialized_transaction,
                 request,
                 expected_chain_id,
                 &credential.challenge.id,
                 &credential.challenge.realm,
-                credential.challenge.expires.as_deref(),
+                credential.challenge.digest.as_deref(),
             )?;
             ensure_transaction_credential_source(
                 credential.source.as_deref(),
@@ -755,10 +751,6 @@ where
                 // validates the receipt, so we do NOT call verify_hash here
                 // (which would self-reject since the tx hash is already marked).
                 let signed_tx = charge_payload.signed_tx().unwrap();
-                transaction_credential::ensure_server_memo_matches_challenge(
-                    &request,
-                    &credential.challenge,
-                )?;
                 let tx_hash = this
                     .broadcast_transaction(
                         signed_tx,
@@ -768,6 +760,7 @@ where
                         &credential.challenge.id,
                         &credential.challenge.realm,
                         credential.challenge.expires.as_deref(),
+                        credential.challenge.digest.as_deref(),
                     )
                     .await?;
                 let receipt = Receipt::success(METHOD_NAME, format!("{:#x}", tx_hash));

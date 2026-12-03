@@ -663,12 +663,8 @@ where
                         )
                     })?;
 
-            // The primary transfer carries the server memo, so it must match
-            // the route's primary exactly; the splits match in any order.
-            let same_primary = req_transfers.first() == expected_transfers.first();
             let mut unmatched = req_transfers;
-            let same_transfers = same_primary
-                && unmatched.len() == expected_transfers.len()
+            let same_transfers = unmatched.len() == expected_transfers.len()
                 && expected_transfers.into_iter().all(|expected| {
                     unmatched
                         .iter()

@@ -249,8 +249,7 @@ fn test_validate_transaction_transfers_accepts_exact_machine_token_route() {
                 require_exact_calls: true,
                 machine_token_enabled: true,
                 challenge_binding: None,
-                foreign_attribution: None,
-                max_valid_before: None,
+                bound_memo_optional: false,
             },
         )
         .unwrap();
@@ -493,8 +492,7 @@ fn test_machine_token_route_checks_challenge_binding() {
                 require_exact_calls: true,
                 machine_token_enabled: true,
                 challenge_binding: Some(("challenge-123", "api.example.com")),
-                foreign_attribution: None,
-                max_valid_before: None,
+                bound_memo_optional: false,
             },
         );
         assert_eq!(result.is_ok(), should_accept);
@@ -507,12 +505,11 @@ fn test_machine_token_route_checks_challenge_binding() {
     }
 }
 
-/// A request that sets `methodDetails.memo` is paid by a primary transfer
-/// carrying exactly that memo (charge spec, "Expected Memo"), held to the
-/// Challenge's lifetime by its `validBefore`, or, as clients from earlier
-/// releases pay it, by one carrying the Challenge's attribution memo.
+/// An unsponsored pull must carry the Challenge's attribution memo even when
+/// the request sets a server memo, as in the mppx server: the server memo
+/// alone does not pay.
 #[test]
-fn test_server_memo_is_the_expected_primary_memo() {
+fn test_server_memo_does_not_disable_challenge_binding() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
@@ -520,30 +517,20 @@ fn test_server_memo_is_the_expected_primary_memo() {
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let amount = U256::from(100);
-    let expires = "2030-01-01T00:00:00Z";
-    let bound = 1_893_456_000 + 1;
-    let attribution = attribution::encode("challenge-123", "api.example.com", None);
-    let other = attribution::encode("challenge-456", "api.example.com", None);
-    for (memo, valid_before, expires, should_accept) in [
-        // Earlier releases' clients: bound to this Challenge as before.
-        (attribution, None, Some(expires), true),
-        (other, Some(bound), Some(expires), false),
-        // The server memo, expiring with the Challenge.
-        ([0xab; 32], Some(bound), Some(expires), true),
-        ([0xab; 32], Some(bound - 60), Some(expires), true),
-        ([0xab; 32], Some(bound + 1), Some(expires), false),
-        ([0xab; 32], None, Some(expires), false),
-        ([0xab; 32], None, None, true),
-        ([0xcd; 32], Some(bound), Some(expires), false),
+    for (memo, should_accept) in [
+        (
+            attribution::encode("challenge-123", "api.example.com", None),
+            true,
+        ),
+        ([0xab; 32], false),
     ] {
-        let tx_bytes = encode_signed_tx_valid_before(
+        let tx_bytes = encode_signed_tx(
             vec![tempo_alloy::primitives::transaction::Call {
                 to: TxKind::Call(currency),
                 value: U256::ZERO,
                 input: make_transfer_with_memo_input(recipient, amount, memo),
             }],
             MAX_FEE_PAYER_GAS_LIMIT,
-            valid_before,
         );
         let request = ChargeRequest {
             amount: amount.to_string(),
@@ -560,143 +547,9 @@ fn test_server_memo_is_the_expected_primary_memo() {
             CHAIN_ID,
             "challenge-123",
             "api.example.com",
-            expires,
-        );
-        assert_eq!(
-            result.is_ok(),
-            should_accept,
-            "memo {memo:?}, validBefore {valid_before:?}, expires {expires:?}: {result:?}"
-        );
-    }
-}
-
-/// Paid with the server memo, a transaction's splits may carry no other
-/// Challenge's attribution memo, which that Challenge would accept for the
-/// same transfer.
-#[test]
-fn test_server_memo_split_rejects_other_challenge_attribution() {
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
-    let currency = Address::repeat_byte(0x20);
-    let recipient = Address::repeat_byte(0x33);
-    let split = Address::repeat_byte(0x34);
-    let request = ChargeRequest {
-        amount: "100".into(),
-        currency: format!("{currency:#x}"),
-        recipient: Some(format!("{recipient:#x}")),
-        method_details: Some(serde_json::json!({
-            "chainId": CHAIN_ID,
-            "memo": alloy::hex::encode_prefixed([0xab; 32]),
-            "splits": [{ "amount": "40", "recipient": format!("{split:#x}") }]
-        })),
-        ..Default::default()
-    };
-    for (split_input, should_accept) in [
-        (make_transfer_input(split, U256::from(40)), true),
-        (
-            make_transfer_with_memo_input(split, U256::from(40), [0xcd; 32]),
-            true,
-        ),
-        (
-            make_transfer_with_memo_input(
-                split,
-                U256::from(40),
-                attribution::encode("challenge-123", "api.example.com", Some("split")),
-            ),
-            true,
-        ),
-        (
-            make_transfer_with_memo_input(
-                split,
-                U256::from(40),
-                attribution::encode("challenge-456", "api.example.com", None),
-            ),
-            false,
-        ),
-    ] {
-        let tx_bytes = encode_signed_tx(
-            vec![
-                tempo_alloy::primitives::transaction::Call {
-                    to: TxKind::Call(currency),
-                    value: U256::ZERO,
-                    input: make_transfer_with_memo_input(recipient, U256::from(60), [0xab; 32]),
-                },
-                tempo_alloy::primitives::transaction::Call {
-                    to: TxKind::Call(currency),
-                    value: U256::ZERO,
-                    input: split_input,
-                },
-            ],
-            MAX_FEE_PAYER_GAS_LIMIT,
-        );
-        let result = method.validate_transaction_credential(
-            &alloy::hex::encode_prefixed(&tx_bytes),
-            &request,
-            CHAIN_ID,
-            "challenge-123",
-            "api.example.com",
             None,
         );
-        assert_eq!(result.is_ok(), should_accept, "{result:?}");
-    }
-}
-
-/// An empty `methodDetails.memo` sets no server memo: the transaction must
-/// carry the Challenge's attribution memo, as without one.
-#[test]
-fn test_empty_server_memo_keeps_challenge_binding() {
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
-    let currency = Address::repeat_byte(0x20);
-    let recipient = Address::repeat_byte(0x33);
-    let amount = U256::from(100);
-    let request = ChargeRequest {
-        amount: amount.to_string(),
-        currency: format!("{currency:#x}"),
-        recipient: Some(format!("{recipient:#x}")),
-        method_details: Some(serde_json::json!({ "chainId": CHAIN_ID, "memo": "" })),
-        ..Default::default()
-    };
-    for (input, should_accept) in [
-        (make_transfer_input(recipient, amount), false),
-        (
-            make_transfer_with_memo_input(
-                recipient,
-                amount,
-                attribution::encode("challenge-456", "api.example.com", None),
-            ),
-            false,
-        ),
-        (
-            make_transfer_with_memo_input(
-                recipient,
-                amount,
-                attribution::encode("challenge-123", "api.example.com", None),
-            ),
-            true,
-        ),
-    ] {
-        let tx_bytes = encode_signed_tx(
-            vec![tempo_alloy::primitives::transaction::Call {
-                to: TxKind::Call(currency),
-                value: U256::ZERO,
-                input,
-            }],
-            MAX_FEE_PAYER_GAS_LIMIT,
-        );
-        let result = method.validate_transaction_credential(
-            &alloy::hex::encode_prefixed(&tx_bytes),
-            &request,
-            CHAIN_ID,
-            "challenge-123",
-            "api.example.com",
-            None,
-        );
-        assert_eq!(result.is_ok(), should_accept, "{result:?}");
+        assert_eq!(result.is_ok(), should_accept);
     }
 }
 
@@ -1119,119 +972,20 @@ fn test_policy_override_adjusts_fee_payer_gas_limit() {
         .expect("override should raise ceiling above default");
 }
 
-/// A pull Credential verified against a request naming another server memo
-/// than its signed Challenge is rejected.
+/// An unsponsored pull for a request with a server memo is matched as the
+/// mppx server matches it: the server memo is not required, and some matched
+/// transfer must carry this Challenge's attribution memo, a split included.
 #[test]
-fn test_server_memo_must_match_the_signed_challenge() {
-    use crate::protocol::core::{Base64UrlJson, PaymentChallenge};
-    let memo_a = alloy::hex::encode_prefixed([0xab; 32]);
-    let memo_b = alloy::hex::encode_prefixed([0xcd; 32]);
-    let request = |memo: Option<&str>| ChargeRequest {
-        amount: "100".into(),
-        currency: format!("{:#x}", Address::repeat_byte(0x20)),
-        recipient: Some(format!("{:#x}", Address::repeat_byte(0x33))),
-        method_details: Some(match memo {
-            Some(memo) => serde_json::json!({ "chainId": CHAIN_ID, "memo": memo }),
-            None => serde_json::json!({ "chainId": CHAIN_ID }),
-        }),
-        ..Default::default()
-    };
-    let echo = |memo: Option<&str>| {
-        PaymentChallenge::new(
-            "challenge-123",
-            "api.example.com",
-            "tempo",
-            "charge",
-            Base64UrlJson::from_typed(&request(memo)).unwrap(),
-        )
-        .to_echo()
-    };
-    let check = |charge: Option<&str>, signed: Option<&str>| {
-        crate::protocol::methods::tempo::method::transaction_credential::ensure_server_memo_matches_challenge(
-            &request(charge),
-            &echo(signed),
-        )
-        .is_ok()
-    };
-    assert!(check(Some(&memo_a), Some(&memo_a)));
-    assert!(check(
-        Some(&memo_a),
-        Some(&memo_a.to_uppercase().replacen("0X", "0x", 1))
-    ));
-    assert!(check(None, Some(&memo_a)));
-    assert!(check(None, None));
-    assert!(!check(Some(&memo_b), Some(&memo_a)));
-    assert!(!check(Some(&memo_a), None));
-}
-
-/// A server memo in the MPP attribution format is refused: it could also
-/// count as another Challenge's attributed payment.
-#[test]
-fn test_server_memo_with_mpp_tag_is_refused() {
+fn test_server_memo_unsponsored_pull_needs_challenge_attribution() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
     let method = ChargeMethod::new(provider);
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
-    let memo = attribution::encode("challenge-999", "api.example.com", None);
-    let request = ChargeRequest {
-        amount: "100".into(),
-        currency: format!("{currency:#x}"),
-        recipient: Some(format!("{recipient:#x}")),
-        method_details: Some(serde_json::json!({
-            "chainId": CHAIN_ID,
-            "memo": alloy::hex::encode_prefixed(memo),
-        })),
-        ..Default::default()
-    };
-    assert!(crate::protocol::methods::tempo::transfers::get_request_transfers(&request).is_err());
-    assert!(
-        crate::protocol::methods::tempo::charge_challenge_with_options(
-            "test-secret-key-of-at-least-32-bytes!!",
-            "api.example.com",
-            &request,
-            None,
-            None,
-        )
-        .is_err()
-    );
-    let tx_bytes = encode_signed_tx(
-        vec![tempo_alloy::primitives::transaction::Call {
-            to: TxKind::Call(currency),
-            value: U256::ZERO,
-            input: make_transfer_with_memo_input(recipient, U256::from(100), memo),
-        }],
-        MAX_FEE_PAYER_GAS_LIMIT,
-    );
-    let result = method.validate_transaction_credential(
-        &alloy::hex::encode_prefixed(&tx_bytes),
-        &request,
-        CHAIN_ID,
-        "challenge-123",
-        "api.example.com",
-        None,
-    );
-    assert!(result.is_err(), "{result:?}");
-}
-
-/// Paid with the server memo, a transaction may carry no transfer attributed
-/// to another Challenge, even one this charge does not expect: that
-/// Challenge could count the same transaction as its own payment.
-#[test]
-fn test_server_memo_rejects_other_challenge_attribution_on_any_transfer() {
-    let padded = |input: alloy::primitives::Bytes| {
-        let mut input = input.to_vec();
-        input.extend_from_slice(&[0; 32]);
-        alloy::primitives::Bytes::from(input)
-    };
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
-    let currency = Address::repeat_byte(0x20);
-    let recipient = Address::repeat_byte(0x33);
-    let other = Address::repeat_byte(0x35);
+    let split = Address::repeat_byte(0x34);
+    let bound = attribution::encode("challenge-123", "api.example.com", None);
+    let other = attribution::encode("challenge-456", "api.example.com", None);
     let request = ChargeRequest {
         amount: "100".into(),
         currency: format!("{currency:#x}"),
@@ -1239,48 +993,33 @@ fn test_server_memo_rejects_other_challenge_attribution_on_any_transfer() {
         method_details: Some(serde_json::json!({
             "chainId": CHAIN_ID,
             "memo": alloy::hex::encode_prefixed([0xab; 32]),
+            "splits": [{ "amount": "40", "recipient": format!("{split:#x}") }]
         })),
         ..Default::default()
     };
-    for (extra, should_accept) in [
-        (make_transfer_input(other, U256::from(40)), true),
-        (
-            make_transfer_with_memo_input(
-                other,
-                U256::from(40),
-                attribution::encode("challenge-456", "api.example.com", None),
-            ),
-            false,
-        ),
-        // Calldata longer than the ABI encoding still transfers with its memo.
-        (
-            padded(make_transfer_with_memo_input(
-                other,
-                U256::from(40),
-                attribution::encode("challenge-456", "api.example.com", None),
-            )),
-            false,
-        ),
-        (
-            padded(make_transfer_with_memo_input(
-                other,
-                U256::from(40),
-                [0xcd; 32],
-            )),
-            true,
-        ),
+    for (primary, split_memo, should_accept) in [
+        (Some([0xab; 32]), None, false),
+        (Some([0xab; 32]), Some(bound), true),
+        (Some(bound), None, true),
+        (None, Some(bound), true),
+        (Some([0xab; 32]), Some(other), false),
+        (Some(bound), Some(other), false),
     ] {
+        let input = |to, amount: u64, memo: Option<[u8; 32]>| match memo {
+            Some(memo) => make_transfer_with_memo_input(to, U256::from(amount), memo),
+            None => make_transfer_input(to, U256::from(amount)),
+        };
         let tx_bytes = encode_signed_tx(
             vec![
                 tempo_alloy::primitives::transaction::Call {
                     to: TxKind::Call(currency),
                     value: U256::ZERO,
-                    input: make_transfer_with_memo_input(recipient, U256::from(100), [0xab; 32]),
+                    input: input(recipient, 60, primary),
                 },
                 tempo_alloy::primitives::transaction::Call {
                     to: TxKind::Call(currency),
                     value: U256::ZERO,
-                    input: extra,
+                    input: input(split, 40, split_memo),
                 },
             ],
             MAX_FEE_PAYER_GAS_LIMIT,
@@ -1293,6 +1032,101 @@ fn test_server_memo_rejects_other_challenge_attribution_on_any_transfer() {
             "api.example.com",
             None,
         );
-        assert_eq!(result.is_ok(), should_accept, "{result:?}");
+        assert_eq!(
+            result.is_ok(),
+            should_accept,
+            "primary {primary:?}, split {split_memo:?}: {result:?}"
+        );
     }
+}
+
+/// A sponsored pull for a request with a server memo, for a Challenge
+/// without a body digest, needs no attribution memo, as in the mppx server;
+/// its matched transfers still carry no other Challenge's attribution.
+#[test]
+fn test_server_memo_sponsored_pull_rejects_only_other_attribution() {
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let bound = attribution::encode("challenge-123", "api.example.com", None);
+    let other = attribution::encode("challenge-456", "api.example.com", None);
+    let expected = [Transfer {
+        amount: U256::from(100),
+        recipient,
+        memo: None,
+    }];
+    for (memo, should_accept) in [
+        (Some([0xab; 32]), true),
+        (None, true),
+        (Some(bound), true),
+        (Some(other), false),
+    ] {
+        let input = match memo {
+            Some(memo) => make_transfer_with_memo_input(recipient, U256::from(100), memo),
+            None => make_transfer_input(recipient, U256::from(100)),
+        };
+        let tx_bytes = encode_signed_tx(
+            vec![tempo_alloy::primitives::transaction::Call {
+                to: TxKind::Call(currency),
+                value: U256::ZERO,
+                input,
+            }],
+            MAX_FEE_PAYER_GAS_LIMIT,
+        );
+        for bound_memo_optional in [true, false] {
+            let result = method.validate_transaction_transfers_with_machine_token(
+                &tx_bytes,
+                currency,
+                &expected,
+                CHAIN_ID,
+                TransactionValidationOptions {
+                    require_exact_calls: true,
+                    challenge_binding: Some(("challenge-123", "api.example.com")),
+                    bound_memo_optional,
+                    ..Default::default()
+                },
+            );
+            // Without the exception, only this Challenge's attribution pays.
+            let expected = if bound_memo_optional {
+                should_accept
+            } else {
+                memo == Some(bound)
+            };
+            assert_eq!(result.is_ok(), expected, "memo {memo:?}: {result:?}");
+        }
+    }
+}
+
+/// The attribution memo is optional only for a sponsored request with a
+/// server memo and a Challenge without a body digest.
+#[test]
+fn test_bound_memo_optional_needs_fee_payer_server_memo_and_no_digest() {
+    let memo = alloy::hex::encode_prefixed([0xab; 32]);
+    let request = |details: serde_json::Value| ChargeRequest {
+        amount: "100".into(),
+        currency: format!("{:#x}", Address::repeat_byte(0x20)),
+        recipient: Some(format!("{:#x}", Address::repeat_byte(0x33))),
+        method_details: Some(details),
+        ..Default::default()
+    };
+    let optional = |details, digest| {
+        super::super::transaction_credential::bound_memo_optional(&request(details), digest)
+    };
+    assert!(optional(
+        serde_json::json!({ "feePayer": true, "memo": memo }),
+        None
+    ));
+    assert!(!optional(
+        serde_json::json!({ "feePayer": true, "memo": memo }),
+        Some("sha-256=:abc=:")
+    ));
+    assert!(!optional(serde_json::json!({ "memo": memo }), None));
+    assert!(!optional(serde_json::json!({ "feePayer": true }), None));
+    assert!(!optional(
+        serde_json::json!({ "feePayer": true, "memo": "" }),
+        None
+    ));
 }

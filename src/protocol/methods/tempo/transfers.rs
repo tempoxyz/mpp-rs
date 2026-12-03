@@ -27,32 +27,20 @@ pub struct Transfer {
 
 /// Compute the validated transfer plan for a charge request.
 ///
-/// When the request sets `methodDetails.memo`, the primary transfer carries
-/// exactly that memo (the charge spec's expected memo); otherwise it names
-/// none, and attribution is checked separately.
+/// The primary transfer names no memo, even when the request sets
+/// `methodDetails.memo`: as in the mppx server (`getExpectedTransfers` in
+/// mppx's `tempo/server/Charge.ts`), the primary transfer may carry any memo,
+/// and attribution is checked separately.
 pub fn get_request_transfers(charge: &ChargeRequest) -> Result<Vec<Transfer>, MppError> {
     let recipient = charge.recipient_address()?;
     let amount = charge.amount_u256()?;
     let details = charge.tempo_method_details()?;
-    let memo = super::charge::parse_memo_bytes_checked(server_memo(charge))?;
-    // The attribution format belongs to attribution: a server memo in it
-    // could also count as another Challenge's attributed payment.
-    if memo.is_some_and(|memo| crate::tempo::attribution::is_mpp_memo(&memo)) {
-        return Err(MppError::InvalidConfig(
-            "methodDetails.memo must not use the MPP attribution memo format".into(),
-        ));
-    }
-    get_transfers(amount, recipient, memo, details.splits.as_deref())
+    get_transfers(amount, recipient, None, details.splits.as_deref())
 }
 
 /// The memo a charge request sets in `methodDetails.memo`, if any. An
-/// empty string sets none, as in [`parse_memo_bytes_checked`].
-///
-/// Every Challenge issued for the request carries this memo, so it ties a
-/// payment to a Challenge only when the server issues a different memo for
-/// each Challenge (an order or invoice reference). A payment that carries it
-/// instead of the Challenge's attribution memo must also expire (its
-/// `validBefore`) by the Challenge's `expires`.
+/// empty string sets none, as in [`parse_memo_bytes_checked`]. Clients put
+/// it on the primary transfer in place of the attribution memo.
 ///
 /// [`parse_memo_bytes_checked`]: super::charge::parse_memo_bytes_checked
 pub(crate) fn server_memo(charge: &ChargeRequest) -> Option<&str> {
@@ -371,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_request_transfers_puts_the_server_memo_on_the_primary() {
+    fn test_get_request_transfers_ignores_the_server_memo() {
         let memo = format!("0x{}", "ab".repeat(32));
         let request = |memo: &str| ChargeRequest {
             amount: "1000000".to_string(),
@@ -381,13 +369,14 @@ mod tests {
             ..Default::default()
         };
 
-        let transfers = get_request_transfers(&request(&memo)).unwrap();
-        assert_eq!(transfers.len(), 1);
-        assert_eq!(transfers[0].memo, Some([0xab; 32]));
-        assert!(get_request_transfers(&request("0x1234")).is_err());
+        for memo in [memo.as_str(), "0x1234", ""] {
+            let transfers = get_request_transfers(&request(memo)).unwrap();
+            assert_eq!(transfers.len(), 1);
+            assert_eq!(transfers[0].memo, None);
+        }
 
-        // An empty memo sets none, here and wherever a server memo is read.
-        assert_eq!(get_request_transfers(&request("")).unwrap()[0].memo, None);
+        // An empty memo sets none, wherever a server memo is read.
+        assert_eq!(server_memo(&request(&memo)), Some(memo.as_str()));
         assert_eq!(server_memo(&request("")), None);
         assert!(!sets_server_memo(request("").method_details.as_ref()));
         assert!(sets_server_memo(request(&memo).method_details.as_ref()));

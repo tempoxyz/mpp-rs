@@ -803,50 +803,6 @@ async fn test_verify_charge_rejects_without_bound_currency() {
     assert!(err.code.is_none());
 }
 
-/// The primary transfer carries the server memo, so a route that puts a memo
-/// on a split to the primary recipient doesn't match a Credential whose
-/// request puts that memo on the primary instead.
-#[cfg(feature = "tempo")]
-#[tokio::test]
-async fn test_verify_credential_primary_memo_does_not_match_split_memo() {
-    let mpp = create_hmac_test_mpp();
-    let recipient = "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2";
-    let memo = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
-    let request = |method_details| ChargeRequest {
-        amount: "100000".into(),
-        currency: "0x20c0000000000000000000000000000000000000".into(),
-        recipient: Some(recipient.into()),
-        method_details: Some(method_details),
-        ..Default::default()
-    };
-    let challenge = mpp
-        .charge_challenge_with_options(
-            &request(serde_json::json!({
-                "memo": memo,
-                "splits": [{ "amount": "50000", "recipient": recipient }]
-            })),
-            None,
-            None,
-        )
-        .unwrap();
-    let credential =
-        PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
-
-    let route = request(serde_json::json!({
-        "splits": [{ "amount": "50000", "recipient": recipient, "memo": memo }]
-    }));
-    let err = mpp
-        .verify_credential_with_expected_request(&credential, &route)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
-    assert!(
-        err.message.contains("Tempo transfer routing mismatch"),
-        "expected memo routing mismatch error, got: {}",
-        err.message
-    );
-}
-
 #[cfg(feature = "tempo")]
 #[tokio::test]
 async fn test_verify_credential_with_wrong_recipient_rejected() {

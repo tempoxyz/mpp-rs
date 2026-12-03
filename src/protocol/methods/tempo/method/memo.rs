@@ -101,12 +101,9 @@ fn assert_bound_memos<'a>(
 }
 
 /// Reject any MPP attribution memo among `memos` that is not bound to this
-/// challenge, without requiring one.
-///
-/// A transfer that pays this challenge without attribution (the server memo
-/// plan) must not also carry another challenge's attribution, which that
-/// challenge would accept for the same transfer.
-pub(super) fn reject_foreign_attribution<'a>(
+/// Challenge, without requiring one: mppx's `isChallengeBound` when the
+/// attribution memo is not required (a pull transaction the server co-signs).
+pub(super) fn reject_unbound_attribution<'a>(
     memos: impl IntoIterator<Item = &'a [u8; 32]>,
     challenge_id: &str,
     realm: &str,
