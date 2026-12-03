@@ -39,7 +39,7 @@ pub(super) fn prepare_charge_request(
     let request = challenge
         .request
         .decode::<crate::protocol::intents::ChargeRequest>()?;
-    if crate::protocol::methods::tempo::transfers::server_memo(&request).is_none() {
+    if super::charge::primary_server_memo(&request).is_none() {
         charge = charge.with_memo(crate::tempo::attribution::encode(
             &challenge.id,
             &challenge.realm,

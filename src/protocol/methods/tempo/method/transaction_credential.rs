@@ -103,13 +103,19 @@ pub(super) fn signed_transaction_funding_currency(
     } else {
         tempo_alloy::primitives::AASigned::decode_2718(&mut &tx_bytes[..]).ok()?
     };
-    funding_currency(
-        &signed.tx().calls,
-        chain_id,
-        charge.currency_address().ok()?,
-        &super::super::transfers::get_request_transfers(charge).ok()?,
-        charge.machine_token_enabled(),
-    )
+    let currency = charge.currency_address().ok()?;
+    memo_plans(charge, "", "", None)
+        .ok()?
+        .iter()
+        .find_map(|plan| {
+            funding_currency(
+                &signed.tx().calls,
+                chain_id,
+                currency,
+                &plan.expected,
+                charge.machine_token_enabled(),
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -117,6 +123,77 @@ pub(super) struct TransactionValidationOptions<'a> {
     pub(super) require_exact_calls: bool,
     pub(super) machine_token_enabled: bool,
     pub(super) challenge_binding: Option<(&'a str, &'a str)>,
+    /// The latest `validBefore` (Unix seconds) the transaction may carry;
+    /// with it, a transaction without a `validBefore` is rejected too.
+    pub(super) max_valid_before: Option<u64>,
+}
+
+/// One way a transaction's transfers pay a charge, and what ties the
+/// transaction to the echoed Challenge.
+#[derive(Debug, Clone)]
+pub(super) struct MemoPlan<'a> {
+    /// The transfers the transaction must make.
+    pub(super) expected: Vec<Transfer>,
+    /// The Challenge whose attribution memo the transfers must carry.
+    pub(super) challenge_binding: Option<(&'a str, &'a str)>,
+    /// The latest `validBefore` the transaction may carry.
+    pub(super) max_valid_before: Option<u64>,
+}
+
+/// The ways a pull transaction can pay `charge` for a Challenge, tried in
+/// order:
+///
+/// 1. The transfers carry the Challenge's attribution memo, as before.
+///    Clients from earlier releases pay this way even when the request sets
+///    `methodDetails.memo`, so they keep working.
+/// 2. When the request sets `methodDetails.memo`, the primary transfer
+///    carries exactly that memo (the charge spec's expected memo), as mppx
+///    clients and this release's client pay. The memo is the same for every
+///    Challenge issued with it, so it ties the transaction to a Challenge only
+///    when the server issues a memo per Challenge; the transaction must also
+///    expire by the second after the Challenge's `expires` (which clients
+///    cap `validBefore` at), so it cannot outlive the Challenge it was
+///    signed for. The transaction itself pays at most once, through the
+///    transaction replay store.
+pub(super) fn memo_plans<'a>(
+    charge: &ChargeRequest,
+    challenge_id: &'a str,
+    realm: &'a str,
+    expires: Option<&str>,
+) -> Result<Vec<MemoPlan<'a>>, VerificationError> {
+    let expected = super::super::transfers::get_request_transfers(charge)
+        .map_err(|e| VerificationError::new(format!("Invalid charge request: {e}")))?;
+    let mut attribution = expected.clone();
+    let server_memo = match attribution.first_mut() {
+        Some(primary) => primary.memo.take(),
+        None => None,
+    };
+    let mut plans = vec![MemoPlan {
+        expected: attribution,
+        challenge_binding: Some((challenge_id, realm)),
+        max_valid_before: None,
+    }];
+    if server_memo.is_some() {
+        plans.push(MemoPlan {
+            expected,
+            challenge_binding: None,
+            max_valid_before: expires.map(valid_before_bound).transpose()?,
+        });
+    }
+    Ok(plans)
+}
+
+/// The latest `validBefore` a transaction for a Challenge that expires at
+/// `expires` may carry: the second after it, as clients cap it.
+fn valid_before_bound(expires: &str) -> Result<u64, VerificationError> {
+    let expires_at =
+        time::OffsetDateTime::parse(expires, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| {
+                VerificationError::invalid_challenge("Invalid expires timestamp in challenge")
+            })?;
+    Ok(u64::try_from(expires_at.unix_timestamp())
+        .unwrap_or(0)
+        .saturating_add(1))
 }
 
 impl<P> ChargeMethod<P>
@@ -160,6 +237,7 @@ where
             require_exact_calls,
             machine_token_enabled,
             challenge_binding,
+            max_valid_before,
         } = options;
 
         if currency.is_zero() {
@@ -186,6 +264,17 @@ where
                 "Transaction chain_id mismatch: expected {}, got {}",
                 expected_chain_id, tx.chain_id
             )));
+        }
+
+        if let Some(max_valid_before) = max_valid_before {
+            if !tx
+                .valid_before
+                .is_some_and(|valid_before| valid_before.get() <= max_valid_before)
+            {
+                return Err(VerificationError::new(
+                    "Transaction validBefore must not be later than the challenge expires",
+                ));
+            }
         }
 
         let policy =
@@ -253,6 +342,39 @@ where
         Ok(None)
     }
 
+    /// Validate a transaction against each of `plans` in turn, returning its
+    /// settlement sender and the index of the first plan it satisfies, or the
+    /// last plan's error.
+    fn validate_transaction_plans(
+        &self,
+        tx_bytes: &[u8],
+        currency: Address,
+        plans: &[MemoPlan<'_>],
+        expected_chain_id: u64,
+        require_exact_calls: bool,
+        machine_token_enabled: bool,
+    ) -> Result<(Option<Address>, usize), VerificationError> {
+        let mut error = None;
+        for (index, plan) in plans.iter().enumerate() {
+            match self.validate_transaction_transfers_with_machine_token(
+                tx_bytes,
+                currency,
+                &plan.expected,
+                expected_chain_id,
+                TransactionValidationOptions {
+                    require_exact_calls,
+                    machine_token_enabled,
+                    challenge_binding: plan.challenge_binding,
+                    max_valid_before: plan.max_valid_before,
+                },
+            ) {
+                Ok(sender) => return Ok((sender, index)),
+                Err(e) => error = Some(e),
+            }
+        }
+        Err(error.unwrap_or_else(|| VerificationError::new("Invalid charge request")))
+    }
+
     pub(super) fn validate_transaction_credential(
         &self,
         signed_tx: &str,
@@ -260,6 +382,7 @@ where
         expected_chain_id: u64,
         challenge_id: &str,
         realm: &str,
+        expires: Option<&str>,
     ) -> Result<Address, VerificationError> {
         use alloy::eips::Encodable2718;
 
@@ -269,7 +392,7 @@ where
         let currency = charge.currency_address().map_err(|e| {
             VerificationError::new(format!("Invalid currency address in request: {e}"))
         })?;
-        let expected = Self::expected_transfers(charge)?;
+        let plans = memo_plans(charge, challenge_id, realm, expires)?;
 
         if charge.fee_payer() {
             if self.fee_payer_signer.is_none() && self.remote_fee_payer.is_none() {
@@ -281,30 +404,24 @@ where
             // of the charge currency; only a configured fee token is known here.
             let (signed, sender) =
                 self.validate_fee_payer_transaction(&tx_bytes, self.fee_payer_fee_token)?;
-            self.validate_transaction_transfers_with_machine_token(
+            self.validate_transaction_plans(
                 &signed.encoded_2718(),
                 currency,
-                &expected,
+                &plans,
                 expected_chain_id,
-                TransactionValidationOptions {
-                    require_exact_calls: true,
-                    machine_token_enabled: charge.machine_token_enabled(),
-                    challenge_binding: attribution_binding(charge, challenge_id, realm),
-                },
+                true,
+                charge.machine_token_enabled(),
             )?;
             return Ok(sender);
         }
 
-        self.validate_transaction_transfers_with_machine_token(
+        self.validate_transaction_plans(
             &tx_bytes,
             currency,
-            &expected,
+            &plans,
             expected_chain_id,
-            TransactionValidationOptions {
-                machine_token_enabled: charge.machine_token_enabled(),
-                challenge_binding: attribution_binding(charge, challenge_id, realm),
-                ..Default::default()
-            },
+            false,
+            charge.machine_token_enabled(),
         )?;
         let signed = tempo_alloy::primitives::AASigned::decode_2718(&mut &tx_bytes[..])
             .map_err(|e| VerificationError::new(format!("Failed to decode transaction: {e}")))?;
@@ -347,7 +464,7 @@ where
         let currency = charge.currency_address().map_err(|e| {
             VerificationError::new(format!("Invalid currency address in request: {}", e))
         })?;
-        let expected = Self::expected_transfers(charge)?;
+        let plans = memo_plans(charge, challenge_id, realm, expires)?;
 
         // Reject an invalid client envelope before adding the server's sponsor
         // signature, and a source that is not the sender before broadcasting.
@@ -359,6 +476,7 @@ where
                 expected_chain_id,
                 challenge_id,
                 realm,
+                expires,
             )?;
             ensure_transaction_credential_source(source, sender, expected_chain_id)?;
         }
@@ -433,17 +551,16 @@ where
             tx_bytes.to_vec()
         };
 
-        let settlement_sender = self.validate_transaction_transfers_with_machine_token(
+        // The receipt is checked under the plan the signed transaction met.
+        let (settlement_sender, plan) = self.validate_transaction_plans(
             &final_tx_bytes,
             currency,
-            &expected,
+            &plans,
             expected_chain_id,
-            TransactionValidationOptions {
-                require_exact_calls: charge.fee_payer(),
-                machine_token_enabled: charge.machine_token_enabled(),
-                challenge_binding: attribution_binding(charge, challenge_id, realm),
-            },
+            charge.fee_payer(),
+            charge.machine_token_enabled(),
         )?;
+        let plan = &plans[plan];
 
         // The sponsor pays the gas here, so simulate the exact co-signed
         // transaction with its concrete fee payer and fee token, and bail if
@@ -570,7 +687,7 @@ where
             let matched_logs = match_receipt_transfer_logs_with_settlement(
                 receipt.logs(),
                 currency,
-                &expected,
+                &plan.expected,
                 ReceiptSenderPolicy {
                     expected_sender: receipt.from(),
                     source: None,
@@ -579,7 +696,7 @@ where
                     settlement_senders: &settlement_senders,
                 },
             )?;
-            if let Some((challenge_id, realm)) = attribution_binding(charge, challenge_id, realm) {
+            if let Some((challenge_id, realm)) = plan.challenge_binding {
                 assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
             }
 
@@ -641,15 +758,25 @@ fn parse_hosted_record(
     Ok((transaction.to_vec(), fee_payer))
 }
 
-/// The challenge whose attribution memo a transaction's transfers must
-/// carry, or none when the request sets `methodDetails.memo`: the primary
-/// transfer then carries exactly that memo and attribution does not apply.
-fn attribution_binding<'a>(
+/// Reject a pull Credential verified against a request whose server memo
+/// (`methodDetails.memo`) is not the one in the signed Challenge's request:
+/// the memo stands in for the Challenge's attribution memo, so it must be the
+/// memo the Challenge was issued with.
+pub(super) fn ensure_server_memo_matches_challenge(
     charge: &ChargeRequest,
-    challenge_id: &'a str,
-    realm: &'a str,
-) -> Option<(&'a str, &'a str)> {
-    super::super::transfers::server_memo(charge)
-        .is_none()
-        .then_some((challenge_id, realm))
+    challenge: &crate::protocol::core::ChallengeEcho,
+) -> Result<(), VerificationError> {
+    let Some(memo) = super::super::transfers::server_memo(charge) else {
+        return Ok(());
+    };
+    let signed = challenge.request.decode::<ChargeRequest>().ok();
+    let signed_memo = signed
+        .as_ref()
+        .and_then(super::super::transfers::server_memo);
+    if signed_memo.is_some_and(|signed| signed.eq_ignore_ascii_case(memo)) {
+        return Ok(());
+    }
+    Err(VerificationError::credential_mismatch(
+        "Memo mismatch: credential was issued with a different memo",
+    ))
 }

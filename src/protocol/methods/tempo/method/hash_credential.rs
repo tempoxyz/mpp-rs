@@ -43,13 +43,6 @@ pub(super) fn parse_hash_credential_source(
     Ok(Some(parsed.address))
 }
 
-/// Whether a charge request's `methodDetails` sets a server `memo`.
-fn sets_server_memo(method_details: Option<&serde_json::Value>) -> bool {
-    method_details
-        .and_then(|details| details.get("memo"))
-        .is_some_and(|memo| !memo.is_null())
-}
-
 /// Reject a hash credential for a challenge whose request sets
 /// `methodDetails.memo`, whatever its `supportedModes`.
 ///
@@ -64,7 +57,9 @@ fn ensure_no_server_memo(
     let signed_details = signed
         .as_ref()
         .and_then(|request| request.get("methodDetails"));
-    if sets_server_memo(charge.method_details.as_ref()) || sets_server_memo(signed_details) {
+    if super::super::transfers::sets_server_memo(charge.method_details.as_ref())
+        || super::super::transfers::sets_server_memo(signed_details)
+    {
         return Err(VerificationError::new(
             "Hash credentials are not supported for a challenge with a memo.",
         ));

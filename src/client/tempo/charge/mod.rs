@@ -195,11 +195,19 @@ fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
 
 /// Whether a charge request's `methodDetails` sets a server `memo`.
 fn sets_server_memo(charge: &ChargeRequest) -> bool {
-    charge
-        .method_details
-        .as_ref()
-        .and_then(|details| details.get("memo"))
-        .is_some_and(|memo| !memo.is_null())
+    crate::protocol::methods::tempo::transfers::sets_server_memo(charge.method_details.as_ref())
+}
+
+/// The server memo the primary transfer carries, when the request sets one
+/// that is 32 bytes of hex. Any other memo, which servers on this version
+/// refuse to issue, is left out, and the primary transfer carries the
+/// attribution memo as it did before.
+pub(crate) fn primary_server_memo(charge: &ChargeRequest) -> Option<[u8; 32]> {
+    crate::protocol::methods::tempo::charge::parse_memo_bytes_checked(
+        crate::protocol::methods::tempo::transfers::server_memo(charge),
+    )
+    .ok()
+    .flatten()
 }
 
 /// Whether this client can pay `challenge` in a mode it supports: false for a
@@ -387,16 +395,9 @@ impl TempoCharge {
         let push = !amount.is_zero() && resolve_push_mode(&charge_req)?;
         // A memo the server sets goes on the primary transfer as is;
         // otherwise the challenge's attribution memo does, as in mppx.
-        let memo = match crate::protocol::methods::tempo::charge::parse_memo_bytes_checked(
-            crate::protocol::methods::tempo::transfers::server_memo(&charge_req),
-        )? {
-            Some(memo) => Some(memo),
-            None => Some(crate::tempo::attribution::encode(
-                &challenge.id,
-                &challenge.realm,
-                None,
-            )),
-        };
+        let memo = Some(primary_server_memo(&charge_req).unwrap_or_else(|| {
+            crate::tempo::attribution::encode(&challenge.id, &challenge.realm, None)
+        }));
         let chain_id = details.chain_id.unwrap_or(CHAIN_ID);
         // The client broadcasts a push payment itself and pays its own fees.
         let fee_payer = details.fee_payer() && !push;
@@ -1664,6 +1665,33 @@ mod tests {
                 .unwrap()
             )
         );
+    }
+
+    /// An empty memo, or one that is not 32 bytes of hex, sets no server memo:
+    /// the primary transfer carries the attribution memo, as before.
+    #[test]
+    fn test_from_challenge_falls_back_to_attribution_for_other_memos() {
+        for memo in ["", "0x1234", "not hex"] {
+            let request = Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+                "methodDetails": { "chainId": 42431, "memo": memo }
+            }))
+            .unwrap();
+            let challenge =
+                PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+            let charge = TempoCharge::from_challenge(&challenge).unwrap();
+            assert_eq!(
+                charge.memo(),
+                Some(crate::tempo::attribution::encode(
+                    "test-id",
+                    "api.example.com",
+                    None
+                )),
+                "memo {memo:?}"
+            );
+        }
     }
 
     #[test]

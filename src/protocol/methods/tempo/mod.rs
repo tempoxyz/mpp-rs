@@ -294,7 +294,8 @@ fn exclude_push_for_server_memo(
         return Ok(());
     };
     let set = |key: &str| details.get(key).is_some_and(|value| !value.is_null());
-    if !set("memo") {
+    // An empty memo sets none.
+    if !set("memo") || details.get("memo").and_then(serde_json::Value::as_str) == Some("") {
         return Ok(());
     }
     let zones = set("zones");

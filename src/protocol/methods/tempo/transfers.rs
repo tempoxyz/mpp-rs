@@ -38,13 +38,31 @@ pub fn get_request_transfers(charge: &ChargeRequest) -> Result<Vec<Transfer>, Mp
     get_transfers(amount, recipient, memo, details.splits.as_deref())
 }
 
-/// The memo a charge request sets in `methodDetails.memo`, if any.
+/// The memo a charge request sets in `methodDetails.memo`, if any. An
+/// empty string sets none, as in [`parse_memo_bytes_checked`].
+///
+/// Every Challenge issued for the request carries this memo, so it ties a
+/// payment to a Challenge only when the server issues a different memo for
+/// each Challenge (an order or invoice reference). A payment that carries it
+/// instead of the Challenge's attribution memo must also expire (its
+/// `validBefore`) by the Challenge's `expires`.
+///
+/// [`parse_memo_bytes_checked`]: super::charge::parse_memo_bytes_checked
 pub(crate) fn server_memo(charge: &ChargeRequest) -> Option<&str> {
     charge
         .method_details
         .as_ref()
         .and_then(|details| details.get("memo"))
         .and_then(serde_json::Value::as_str)
+        .filter(|memo| !memo.is_empty())
+}
+
+/// Whether `methodDetails` sets a server memo: any value but null or the
+/// empty string, which sets none.
+pub(crate) fn sets_server_memo(method_details: Option<&serde_json::Value>) -> bool {
+    method_details
+        .and_then(|details| details.get("memo"))
+        .is_some_and(|memo| !memo.is_null() && memo.as_str() != Some(""))
 }
 
 /// Compute the ordered list of transfers for a charge.
@@ -360,6 +378,12 @@ mod tests {
         assert_eq!(transfers.len(), 1);
         assert_eq!(transfers[0].memo, Some([0xab; 32]));
         assert!(get_request_transfers(&request("0x1234")).is_err());
+
+        // An empty memo sets none, here and wherever a server memo is read.
+        assert_eq!(get_request_transfers(&request("")).unwrap()[0].memo, None);
+        assert_eq!(server_memo(&request("")), None);
+        assert!(!sets_server_memo(request("").method_details.as_ref()));
+        assert!(sets_server_memo(request(&memo).method_details.as_ref()));
     }
 
     #[test]

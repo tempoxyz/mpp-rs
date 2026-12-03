@@ -159,6 +159,14 @@ fn encode_signed_tx(
     calls: Vec<tempo_alloy::primitives::transaction::Call>,
     gas_limit: u64,
 ) -> Vec<u8> {
+    encode_signed_tx_valid_before(calls, gas_limit, None)
+}
+
+fn encode_signed_tx_valid_before(
+    calls: Vec<tempo_alloy::primitives::transaction::Call>,
+    gas_limit: u64,
+    valid_before: Option<u64>,
+) -> Vec<u8> {
     use alloy::eips::Encodable2718;
     use alloy::signers::SignerSync;
 
@@ -172,7 +180,7 @@ fn encode_signed_tx(
         max_priority_fee_per_gas: 1_000_000_000,
         fee_token: Some(Address::repeat_byte(0x20)),
         fee_payer_signature: None,
-        valid_before: None,
+        valid_before: valid_before.and_then(std::num::NonZeroU64::new),
         valid_after: None,
         calls,
         access_list: Default::default(),
