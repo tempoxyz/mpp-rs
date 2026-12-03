@@ -2798,3 +2798,29 @@ async fn test_stalled_zone_rpc_does_not_hold_the_account() {
         .count();
     assert_eq!(sends, 2);
 }
+
+#[tokio::test]
+async fn test_terms_key_matches_either_spelling_of_the_same_digest() {
+    let (provider, _, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    let digest = crate::body_digest::compute(b"{}");
+    let bare = format!(
+        "sha-256={}",
+        digest
+            .strip_prefix("sha-256=:")
+            .unwrap()
+            .strip_suffix(':')
+            .unwrap()
+    );
+    let mut earlier = same_terms(json!({}), "zone-challenge");
+    earlier.digest = Some(bare);
+    let mut next = same_terms(json!({}), "zone-challenge-2");
+    next.digest = Some(digest);
+    let terms = zone.terms_key(&earlier, &signer, &signing_mode);
+    assert!(terms.is_some());
+    assert_eq!(terms, zone.terms_key(&next, &signer, &signing_mode));
+    next.digest = Some(crate::body_digest::compute(b"other"));
+    assert_ne!(terms, zone.terms_key(&next, &signer, &signing_mode));
+}

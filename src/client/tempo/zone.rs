@@ -499,7 +499,10 @@ impl TempoZone {
         terms.insert("intent".into(), challenge.intent.as_str().into());
         terms.insert("request".into(), request);
         if let Some(digest) = &challenge.digest {
-            terms.insert("digest".into(), digest.clone().into());
+            // Servers issue the same body's digest in the bare or the RFC 9530
+            // form, so both spellings key the same terms.
+            let digest = crate::body_digest::normalize(digest).unwrap_or_else(|| digest.clone());
+            terms.insert("digest".into(), digest.into());
         }
         if let Some(opaque) = &challenge.opaque {
             let serde_json::Value::Object(mut meta) = opaque.decode_value().ok()? else {
