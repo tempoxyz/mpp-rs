@@ -528,14 +528,27 @@ impl TempoZone {
     /// one it refuses to share because its Credential may still be redeemed,
     /// as mppx's `hasZoneWithdrawal`. Either way the payment withdraws
     /// nothing new.
+    ///
+    /// A withdrawal found before its transaction is sent is not resumed: the
+    /// payment that started it may still drop it, so a payment that joins it
+    /// is checked as a new one.
     pub(crate) fn resumes(
         &self,
         challenge: &PaymentChallenge,
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
     ) -> bool {
-        self.zone_id.is_some()
-            && !matches!(self.find_pending(challenge, signer, signing_mode), Ok(None))
+        if self.zone_id.is_none() {
+            return false;
+        }
+        match self.find_pending(challenge, signer, signing_mode) {
+            Ok(None) => false,
+            Ok(Some((_, entry))) => {
+                entry.request.initialized()
+                    || entry.sending.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            Err(_) => true,
+        }
     }
 
     /// The outstanding withdrawal that pays `challenge`, with its key: its
@@ -1769,7 +1782,7 @@ pub(crate) async fn resume_only<F: std::future::Future>(payment: F) -> F::Output
 
 /// Refuses a payment that may only resume a withdrawal when none is
 /// outstanding: it was resumed or abandoned since it was checked.
-fn ensure_not_resume_only(challenge: &PaymentChallenge) -> Result<(), MppError> {
+pub(crate) fn ensure_not_resume_only(challenge: &PaymentChallenge) -> Result<(), MppError> {
     if RESUME_ONLY.try_with(|_| ()).is_ok() {
         return Err(MppError::InvalidChallenge {
             id: Some(challenge.id.clone()),

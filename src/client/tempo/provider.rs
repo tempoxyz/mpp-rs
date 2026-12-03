@@ -719,6 +719,9 @@ impl TempoProvider {
                     .await;
             }
         }
+        // Paid only to resume a Zone withdrawal, whose spending checks were
+        // skipped: never fall through to a new payment on Tempo.
+        super::zone::ensure_not_resume_only(challenge)?;
         let charge = prepare_charge_request(challenge, Some(chain_id), self.client_id.as_deref())?;
         let machine_token = machine_token_payment(&charge);
         let paid = async {

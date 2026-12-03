@@ -2489,6 +2489,59 @@ async fn test_resume_only_payment_never_starts_a_withdrawal() {
 }
 
 #[tokio::test]
+async fn test_resume_only_payment_never_pays_on_tempo() {
+    let (zone_url, zone_calls) = unused_zone_rpc().await;
+    let (provider, tempo_calls) =
+        provider_with_zone(TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap()).await;
+    // A pull-only challenge, which the Zone does not pay.
+    let challenge = challenge_with(json!({ "supportedModes": ["pull"] }), expires_in(600));
+    let error = resume_only(
+        provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MppError::InvalidChallenge { .. }),
+        "{error}"
+    );
+    assert!(zone_calls.lock().unwrap().is_empty());
+    let calls = tempo_calls.lock().unwrap().clone();
+    // Only the chain was read: nothing was signed or sent.
+    assert!(
+        calls.iter().all(|method| method == "eth_chainId"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_unsent_withdrawal_is_not_resumed() {
+    let (provider, _, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    let challenge = challenge_with(json!({}), expires_in(600));
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    let entry = Arc::new(PendingWithdrawal {
+        challenge: challenge.clone(),
+        origin: Some("https://api.example.com".into()),
+        terms: zone.terms_key(&challenge, &signer, &signing_mode),
+        request: OnceCell::new(),
+        derived: Mutex::default(),
+        redeemed_late: Mutex::default(),
+        waiters: Default::default(),
+        sending: Default::default(),
+        settlement_cursor: Mutex::default(),
+    });
+    zone.pending.lock().unwrap().insert(
+        zone.pending_key(&challenge, &signer, &signing_mode),
+        entry.clone(),
+    );
+    // Its payment may still drop it before it is sent.
+    assert!(!provider.resumes_payment(&challenge));
+    entry.sending.store(true, Ordering::SeqCst);
+    assert!(provider.resumes_payment(&challenge));
+}
+
+#[tokio::test]
 async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
     let (provider, sent, _) = resumable_provider().await;
     let origin = "https://api.example.com/paid";
