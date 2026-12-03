@@ -1918,6 +1918,103 @@ mod currency_offers {
     }
 }
 
+mod https_only {
+    use super::*;
+
+    /// [`MockChallenger`] in HTTPS-only mode.
+    struct HttpsOnly(MockChallenger);
+
+    impl ChargeChallenger for HttpsOnly {
+        fn challenge(
+            &self,
+            amount: &str,
+            options: ChallengeOptions,
+        ) -> Result<PaymentChallenge, String> {
+            self.0.challenge(amount, options)
+        }
+
+        fn verify_payment(
+            &self,
+            credential_str: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Receipt, String>> + Send>>
+        {
+            self.0.verify_payment(credential_str)
+        }
+
+        fn require_https(&self) -> bool {
+            true
+        }
+    }
+
+    async fn run(headers: &[(&str, &str)]) -> Result<MppCharge<OneCent>, MppChargeRejection> {
+        let state: Arc<dyn ChargeChallenger> = Arc::new(HttpsOnly(MockChallenger { accept: true }));
+        let mut builder = http_types::Request::builder().uri("/test");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let (mut parts, _body) = builder.body(()).unwrap().into_parts();
+        MppCharge::<OneCent>::from_request_parts(&mut parts, &state).await
+    }
+
+    #[tokio::test]
+    async fn test_plain_http_is_400_without_challenge() {
+        for headers in [
+            &[("Host", "10.0.0.1:8080")][..],
+            &[
+                ("Host", "api.example.com"),
+                ("Authorization", "Payment abc"),
+            ][..],
+            &[("Host", "localhost"), ("X-Forwarded-Proto", "http")][..],
+        ] {
+            let response = run(headers).await.unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body["type"].as_str().unwrap().ends_with("/bad-request"));
+            assert!(body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Payment requires HTTPS"));
+        }
+    }
+
+    /// An origin-form request over a TLS connection the server terminates
+    /// itself, marked with `Tls`, gets a Challenge.
+    #[tokio::test]
+    async fn test_tls_marker_gets_a_challenge() {
+        let state: Arc<dyn ChargeChallenger> = Arc::new(HttpsOnly(MockChallenger { accept: true }));
+        let (mut parts, _body) = http_types::Request::builder()
+            .uri("/test")
+            .header("Host", "api.example.com")
+            .extension(crate::https::Tls)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let response = MppCharge::<OneCent>::from_request_parts(&mut parts, &state)
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+    }
+
+    #[tokio::test]
+    async fn test_https_and_loopback_get_a_challenge() {
+        for headers in [
+            &[("Host", "127.0.0.1:8080")][..],
+            &[("Host", "10.0.0.1"), ("X-Forwarded-Proto", "https")][..],
+        ] {
+            let response = run(headers).await.unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+            assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+        }
+    }
+}
+
 mod core_spec_credentials {
     use super::*;
 
