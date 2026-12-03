@@ -165,7 +165,7 @@ jobs:
     permissions:
       contents: read
       id-token: write # secure-runner
-    uses: $/.github/workflows/crates-verify.yml
+    uses: ./.github/workflows/crates-verify.yml
     with:
       ref: ${{ needs.check.outputs.sha }}
 
