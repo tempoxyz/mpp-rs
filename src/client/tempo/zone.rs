@@ -1099,7 +1099,7 @@ impl TempoZone {
             .await
             .ok_or_else(|| retryable(MppError::Http("timed out fetching the Zone nonce".into())))?
             .map_err(|e| retryable(MppError::Http(format!("failed to fetch Zone nonce: {e}"))))?;
-        let charge = TempoCharge::from_challenge(challenge)
+        let charge = TempoCharge::from_zone_challenge(challenge)
             .map_err(retryable)?
             .into_zone_withdrawal(self.chain_id, calls);
         // Signing reads gas and fees from the Zone: nothing is sent yet, so a

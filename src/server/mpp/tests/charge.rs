@@ -697,6 +697,36 @@ fn test_fee_payer_sponsors_routes_by_default() {
     assert!(!sponsored(&unsponsored, Some(true)));
 }
 
+/// A route that excludes pull never advertises sponsorship: it is paid by a
+/// transaction the payer broadcasts, and a hash is refused for a sponsored
+/// charge (req-tempo-charge-031).
+#[cfg(feature = "tempo")]
+#[test]
+fn test_push_only_route_is_not_sponsored() {
+    let mpp = create_sponsored_test_mpp(None);
+    let sponsored = |fee_payer, supported_modes| {
+        mpp.charge_with_options(
+            "1",
+            ChargeOptions {
+                fee_payer,
+                supported_modes,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .remove(0)
+        .request
+        .decode::<ChargeRequest>()
+        .unwrap()
+        .fee_payer()
+    };
+
+    assert!(!sponsored(None, Some(&["push"])));
+    assert!(!sponsored(Some(true), Some(&["push"])));
+    assert!(sponsored(None, Some(&["push", "pull"])));
+    assert!(sponsored(None, Some(&["pull"])));
+}
+
 /// A hosted fee payer (mppx `feePayer: url`) sponsors routes by default and
 /// excludes a local fee token or signer.
 #[cfg(feature = "tempo")]
