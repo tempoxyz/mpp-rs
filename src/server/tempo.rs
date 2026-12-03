@@ -39,6 +39,7 @@ pub struct TempoBuilder {
     pub(crate) request_realm_default: bool,
     pub(crate) trusted_request_hosts: Vec<String>,
     pub(crate) secret_key: Option<String>,
+    pub(crate) previous_secret_keys: Vec<String>,
     pub(crate) decimals: u32,
     pub(crate) fee_payer: Option<bool>,
     pub(crate) machine_token_enabled: bool,
@@ -126,6 +127,22 @@ impl TempoBuilder {
     /// rejects shorter keys.
     pub fn secret_key(mut self, key: &str) -> Self {
         self.secret_key = Some(key.to_string());
+        self
+    }
+
+    /// Keep verifying challenges signed with secret keys a rotation retired
+    /// (default: none).
+    ///
+    /// Challenges are issued with [`secret_key`](Self::secret_key) and
+    /// verified against it and these keys, so challenges issued before the
+    /// rotation stay valid until they expire. Each key must be at least 32
+    /// bytes.
+    pub fn previous_secret_keys<I, K>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<String>,
+    {
+        self.previous_secret_keys = keys.into_iter().map(Into::into).collect();
         self
     }
 
@@ -372,6 +389,7 @@ pub fn tempo(config: TempoConfig<'_>) -> TempoBuilder {
         request_realm_default: super::mpp::request_realm_default(),
         trusted_request_hosts: Vec::new(),
         secret_key: None,
+        previous_secret_keys: Vec::new(),
         decimals: 6,
         fee_payer: None,
         machine_token_enabled: false,
