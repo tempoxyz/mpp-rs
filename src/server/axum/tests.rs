@@ -1918,65 +1918,6 @@ mod currency_offers {
     }
 }
 
-mod core_spec_credentials {
-    use super::*;
-
-    async fn run_with_headers(
-        headers: &[(&str, &str)],
-    ) -> Result<MppCharge<OneCent>, MppChargeRejection> {
-        let state: Arc<dyn ChargeChallenger> = Arc::new(MockChallenger { accept: true });
-        let mut builder = http_types::Request::builder().uri("/test");
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        let (mut parts, _body) = builder.body(()).unwrap().into_parts();
-        MppCharge::<OneCent>::from_request_parts(&mut parts, &state).await
-    }
-
-    async fn body_json(response: axum_core::response::Response) -> serde_json::Value {
-        let bytes = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_more_than_one_credential_is_400_without_challenge() {
-        for headers in [
-            &[
-                ("Authorization", "Payment abc"),
-                ("Payment-Authorization", "Payment def"),
-            ][..],
-            &[("Authorization", "Payment abc, Payment def")][..],
-        ] {
-            let response = run_with_headers(headers).await.unwrap_err().into_response();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert!(!response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
-            let body = body_json(response).await;
-            assert!(body["type"].as_str().unwrap().ends_with("/bad-request"));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_unselected_field_and_bare_scheme_count_as_absent() {
-        for headers in [
-            &[("Payment-Authorization", "Payment abc")][..],
-            &[("Authorization", "Payment")][..],
-        ] {
-            let response = run_with_headers(headers).await.unwrap_err().into_response();
-            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
-            assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
-            let body = body_json(response).await;
-            assert!(body["type"]
-                .as_str()
-                .unwrap()
-                .ends_with("/payment-required"));
-            assert_eq!(body["title"], "Payment Required");
-        }
-    }
-}
-
 mod https_only {
     use super::*;
 
@@ -2070,6 +2011,65 @@ mod https_only {
             let response = run(headers).await.unwrap_err().into_response();
             assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
             assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+        }
+    }
+}
+
+mod core_spec_credentials {
+    use super::*;
+
+    async fn run_with_headers(
+        headers: &[(&str, &str)],
+    ) -> Result<MppCharge<OneCent>, MppChargeRejection> {
+        let state: Arc<dyn ChargeChallenger> = Arc::new(MockChallenger { accept: true });
+        let mut builder = http_types::Request::builder().uri("/test");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let (mut parts, _body) = builder.body(()).unwrap().into_parts();
+        MppCharge::<OneCent>::from_request_parts(&mut parts, &state).await
+    }
+
+    async fn body_json(response: axum_core::response::Response) -> serde_json::Value {
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_more_than_one_credential_is_400_without_challenge() {
+        for headers in [
+            &[
+                ("Authorization", "Payment abc"),
+                ("Payment-Authorization", "Payment def"),
+            ][..],
+            &[("Authorization", "Payment abc, Payment def")][..],
+        ] {
+            let response = run_with_headers(headers).await.unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+            let body = body_json(response).await;
+            assert!(body["type"].as_str().unwrap().ends_with("/bad-request"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unselected_field_and_bare_scheme_count_as_absent() {
+        for headers in [
+            &[("Payment-Authorization", "Payment abc")][..],
+            &[("Authorization", "Payment")][..],
+        ] {
+            let response = run_with_headers(headers).await.unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+            assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+            let body = body_json(response).await;
+            assert!(body["type"]
+                .as_str()
+                .unwrap()
+                .ends_with("/payment-required"));
+            assert_eq!(body["title"], "Payment Required");
         }
     }
 }
