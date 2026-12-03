@@ -109,6 +109,7 @@ pub struct MppApplicationWsConnect<P, V> {
     payment_provider: P,
     voucher_provider: V,
     handshake_timeout: Duration,
+    require_https: Option<bool>,
     receipt_tx: watch::Sender<Option<Value>>,
     events_tx: broadcast::Sender<MppApplicationEvent>,
 }
@@ -134,6 +135,7 @@ impl<P, V> MppApplicationWsConnect<P, V> {
             payment_provider,
             voucher_provider,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            require_https: None,
             receipt_tx,
             events_tx,
         }
@@ -148,6 +150,15 @@ impl<P, V> MppApplicationWsConnect<P, V> {
     /// Sets the deadline for the probe, credential creation, and initial receipt.
     pub const fn with_handshake_timeout(mut self, value: Duration) -> Self {
         self.handshake_timeout = value;
+        self
+    }
+
+    /// Turns HTTPS-only mode on or off, as the HTTP payment flow does: the
+    /// connector then refuses to pay for a plain `ws:` URL outside loopback
+    /// and fails before anything is signed. Defaults to the
+    /// `MPP_REQUIRE_HTTPS` environment variable; see [`mpp::https`].
+    pub const fn with_require_https(mut self, enabled: bool) -> Self {
+        self.require_https = Some(enabled);
         self
     }
 
@@ -174,6 +185,16 @@ where
 
     async fn connect_inner(&self) -> Result<MppApplicationWs<V>, MppWsError> {
         install_default_crypto_provider();
+        if self.require_https.unwrap_or_else(mpp::https::required) {
+            let url = Url::parse(&self.url).map_err(MppWsError::InvalidUrl)?;
+            if !mpp::https::allows_url(url.scheme(), url.host_str()) {
+                return Err(MppError::Http(format!(
+                    "Refusing to send a payment credential to {}: HTTPS is required.",
+                    url.origin().ascii_serialization()
+                ))
+                .into());
+            }
+        }
         let probe_url = probe_url(&self.url)?;
         let mut probe_headers = self.headers.clone();
         if let Some(accept) = self.payment_provider.accept_payment_header() {

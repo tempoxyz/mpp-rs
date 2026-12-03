@@ -223,11 +223,15 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 headers,
             }
         });
-        // In HTTPS-only mode nothing is paid for a plain HTTP URL.
-        let insecure = self.require_https
-            && !crate::https::allows_url(request.url().scheme(), request.url().host_str());
+        // In HTTPS-only mode nothing is paid for a plain HTTP URL; this is
+        // the refused origin, for the error.
+        let insecure = (self.require_https
+            && !crate::https::allows_url(request.url().scheme(), request.url().host_str()))
+        .then(|| request.url().origin().ascii_serialization());
         let prepaid = match (&initial_response, &payment_context) {
-            (None, Some(context)) if payment_allowed && !insecure && exchange.allows_prepaid() => {
+            (None, Some(context))
+                if payment_allowed && insecure.is_none() && exchange.allows_prepaid() =>
+            {
                 self.provider.prepaid_credential(context.clone()).await
             }
             _ => None,
@@ -279,8 +283,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
         // Refused before a Challenge is selected, so nothing is signed, as
         // mppx's requireHttps does.
-        if insecure {
-            let url = request_origin(&resp);
+        if let Some(url) = insecure {
             return Err(self
                 .fail(
                     None,
@@ -1156,11 +1159,6 @@ fn session_response_origin_mismatch() -> HttpError {
     HttpError::Payment(MppError::InvalidConfig(
         "session response origin mismatch".into(),
     ))
-}
-
-/// The origin of the URL a response came from, for error messages.
-fn request_origin(response: &Response) -> String {
-    response.url().origin().ascii_serialization()
 }
 
 fn authorization_value(credential: &PaymentCredential) -> Result<HeaderValue, HttpError> {

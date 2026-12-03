@@ -2041,6 +2041,26 @@ mod https_only {
         }
     }
 
+    /// An origin-form request over a TLS connection the server terminates
+    /// itself, marked with `Tls`, gets a Challenge.
+    #[tokio::test]
+    async fn test_tls_marker_gets_a_challenge() {
+        let state: Arc<dyn ChargeChallenger> = Arc::new(HttpsOnly(MockChallenger { accept: true }));
+        let (mut parts, _body) = http_types::Request::builder()
+            .uri("/test")
+            .header("Host", "api.example.com")
+            .extension(crate::https::Tls)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let response = MppCharge::<OneCent>::from_request_parts(&mut parts, &state)
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+    }
+
     #[tokio::test]
     async fn test_https_and_loopback_get_a_challenge() {
         for headers in [

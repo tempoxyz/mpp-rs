@@ -315,7 +315,7 @@ where
 
         Box::pin(async move {
             if verifier.require_https()
-                && !crate::https::allows_http_request(req.uri(), req.headers())
+                && !crate::https::allows_http_request(req.uri(), req.headers(), req.extensions())
             {
                 return Ok(https_refusal());
             }
@@ -476,7 +476,7 @@ where
 
         Box::pin(async move {
             if verifier.require_https()
-                && !crate::https::allows_http_request(req.uri(), req.headers())
+                && !crate::https::allows_http_request(req.uri(), req.headers(), req.extensions())
             {
                 return Ok(https_refusal());
             }
@@ -616,12 +616,6 @@ fn internal_error_response<B: Default>() -> Response<B> {
     resp
 }
 
-/// Build the response for a credential that failed with `error`.
-///
-/// A payment problem is answered with its status and the fresh challenge
-/// from `challenge` so the client can retry. A server-side failure is
-/// answered with `500`, and a `403` or a `bad-request` (more than one
-/// credential) with its status, all without a challenge.
 /// The `400` `bad-request` HTTPS-only mode answers, with no Challenge.
 fn https_refusal<B: Default>() -> Response<B> {
     rejection_response(
@@ -630,6 +624,12 @@ fn https_refusal<B: Default>() -> Response<B> {
     )
 }
 
+/// Build the response for a credential that failed with `error`.
+///
+/// A payment problem is answered with its status and the fresh challenge
+/// from `challenge` so the client can retry. A server-side failure is
+/// answered with `500`, and a `403` or a `bad-request` (more than one
+/// credential) with its status, all without a challenge.
 fn rejection_response<B: Default>(
     error: &MppError,
     challenge: impl FnOnce() -> Result<String, String>,
@@ -1911,5 +1911,52 @@ mod tests {
 
             assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
         }
+    }
+
+    /// HTTPS-only mode refuses an origin-form request with a non-loopback
+    /// Host, and allows it when the TLS acceptor marked it with `Tls`.
+    #[tokio::test]
+    async fn test_https_only_reads_tls_marker() {
+        use tower_service::Service;
+
+        #[derive(Clone)]
+        struct HttpsOnly(MockVerifier);
+
+        impl PaymentVerifier for HttpsOnly {
+            fn challenge(&self) -> Result<String, String> {
+                self.0.challenge()
+            }
+
+            fn verify(
+                &self,
+                credential: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+                self.0.verify(credential)
+            }
+
+            fn require_https(&self) -> bool {
+                true
+            }
+        }
+
+        let layer = PaymentLayer::new(HttpsOnly(MockVerifier {
+            challenge_value: "Payment id=\"challenge\"".to_string(),
+            accept: true,
+        }));
+        let mut svc = layer.layer(StatusService(StatusCode::OK));
+        let request = |tls: bool| {
+            let mut builder = Request::builder()
+                .uri("/premium")
+                .header("host", "api.example.com");
+            if tls {
+                builder = builder.extension(crate::https::Tls);
+            }
+            builder.body(()).unwrap()
+        };
+        let resp = svc.call(request(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!resp.headers().contains_key(header::WWW_AUTHENTICATE));
+        let resp = svc.call(request(true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
     }
 }

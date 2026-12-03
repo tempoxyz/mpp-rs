@@ -755,3 +755,19 @@ async fn dropped_connect_releases_pending_payment() {
     connector.connect().await.unwrap();
     assert_eq!(provider.commits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn https_only_refuses_plain_ws_outside_loopback() {
+    let connector =
+        MppApplicationWsConnect::new("ws://api.example.com/", StubProvider, StubProvider)
+            .with_require_https(true);
+    let error = match connector.connect().await {
+        Err(error) => error,
+        Ok(_) => panic!("expected HTTPS-only mode to refuse ws://"),
+    };
+    assert!(
+        matches!(&error, alloy_transport_mpp::MppWsError::Payment(MppError::Http(message))
+            if message.contains("HTTPS is required") && message.contains("ws://api.example.com")),
+        "{error:?}"
+    );
+}

@@ -1562,7 +1562,8 @@ where
 /// Whether HTTPS-only mode refuses this request: it is on and the request
 /// did not arrive over HTTPS.
 fn insecure_request(challenger: &dyn ChargeChallenger, parts: &http_types::request::Parts) -> bool {
-    challenger.require_https() && !crate::https::allows_http_request(&parts.uri, &parts.headers)
+    challenger.require_https()
+        && !crate::https::allows_http_request(&parts.uri, &parts.headers, &parts.extensions)
 }
 
 /// The `400` `bad-request` HTTPS-only mode answers, with no Challenge.

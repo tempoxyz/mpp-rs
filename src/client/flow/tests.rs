@@ -2696,6 +2696,10 @@ async fn https_only_refuses_plain_http_outside_loopback() {
         ),
     };
     assert!(error.to_string().contains("HTTPS is required"), "{error}");
+    assert!(
+        error.to_string().contains("http://api.example.com"),
+        "{error}"
+    );
     assert!(provider.paid().is_empty());
     assert!(!exchange.sent_credential);
 

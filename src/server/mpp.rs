@@ -438,9 +438,11 @@ where
     /// In HTTPS-only mode the Axum extractors and Tower layers answer a
     /// request that did not arrive over HTTPS with `400` `bad-request`
     /// instead of issuing a Challenge or accepting a Credential. Loopback
-    /// hosts stay allowed; behind a TLS-terminating proxy, have it set
-    /// `X-Forwarded-Proto`. Defaults to the `MPP_REQUIRE_HTTPS` environment
-    /// variable; see [`crate::https`].
+    /// hosts stay allowed. Behind a TLS-terminating proxy, have it set
+    /// `X-Forwarded-Proto`; a server that terminates TLS itself marks its
+    /// requests with [`crate::https::Tls`], since HTTP/1.1 request URIs carry
+    /// no scheme. Defaults to the `MPP_REQUIRE_HTTPS` environment variable; see
+    /// [`crate::https`].
     pub fn with_require_https(mut self, enabled: bool) -> Self {
         Arc::make_mut(&mut self.config).require_https = Some(enabled);
         self
