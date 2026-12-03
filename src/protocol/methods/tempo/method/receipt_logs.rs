@@ -166,6 +166,16 @@ pub(super) fn match_push_receipt_transfers(
     Ok(matched)
 }
 
+/// The memo of every `TransferWithMemo` log of a receipt, from any token and
+/// whether or not it matches an expected transfer: a contract the transaction
+/// calls can transfer with a memo too, which no call's calldata shows.
+pub(super) fn receipt_memos(logs: &[Log]) -> Vec<[u8; 32]> {
+    logs.iter()
+        .filter_map(|log| ITIP20::TransferWithMemo::decode_log_data(log.data()).ok())
+        .map(|transfer| transfer.memo.0)
+        .collect()
+}
+
 /// Verify that all expected transfers are present in the receipt logs.
 pub(super) fn match_receipt_transfer_logs_with_settlement(
     logs: &[Log],

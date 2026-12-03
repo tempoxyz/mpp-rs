@@ -525,3 +525,56 @@ fn test_assert_challenge_bound_memo_rejects_conflicting_attribution() {
     )
     .is_ok());
 }
+
+/// A transfer a contract makes during the transaction shows only in the
+/// receipt's logs, so its memo is read from every memo log, matched or not.
+#[test]
+fn test_receipt_memos_include_unmatched_memo_logs() {
+    let currency = Address::repeat_byte(0x20);
+    let sender = Address::repeat_byte(0x11);
+    let server_memo = [0xab; 32];
+    let other = attribution::encode("challenge-456", "api.example.com", None);
+    let logs: Vec<alloy::rpc::types::Log> = [
+        make_transfer_log(
+            currency,
+            sender,
+            Address::repeat_byte(0x33),
+            U256::from(100u64),
+        ),
+        make_transfer_with_memo_log(
+            currency,
+            sender,
+            Address::repeat_byte(0x33),
+            U256::from(100u64),
+            server_memo,
+        ),
+        make_transfer_with_memo_log(
+            Address::repeat_byte(0x21),
+            sender,
+            Address::repeat_byte(0x44),
+            U256::from(7u64),
+            other,
+        ),
+    ]
+    .into_iter()
+    .map(|log| alloy::rpc::types::Log {
+        inner: serde_json::from_value(log).unwrap(),
+        ..Default::default()
+    })
+    .collect();
+
+    let memos = super::super::receipt_logs::receipt_memos(&logs);
+    assert_eq!(memos, vec![server_memo, other]);
+    assert!(super::super::memo::reject_foreign_attribution(
+        &memos,
+        "challenge-123",
+        "api.example.com"
+    )
+    .is_err());
+    assert!(super::super::memo::reject_foreign_attribution(
+        &memos[..1],
+        "challenge-123",
+        "api.example.com"
+    )
+    .is_ok());
+}

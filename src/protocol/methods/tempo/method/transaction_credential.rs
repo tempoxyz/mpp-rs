@@ -22,7 +22,7 @@ use super::memo::{
     is_challenge_bound_memo, reject_foreign_attribution,
 };
 use super::receipt_logs::{
-    match_receipt_transfer_logs_with_settlement, MatchedTransferLog, ReceiptSenderPolicy,
+    match_receipt_transfer_logs_with_settlement, receipt_memos, ReceiptSenderPolicy,
 };
 use super::{ensure_challenge_not_expired, ChargeMethod};
 
@@ -724,16 +724,12 @@ where
             if let Some((challenge_id, realm)) = plan.challenge_binding {
                 assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
             }
+            // Every memo log, not only the matched ones: a contract the
+            // transaction calls can make a transfer attributed to another
+            // Challenge that no call's calldata shows.
             if let Some((challenge_id, realm)) = plan.foreign_attribution {
-                reject_foreign_attribution(
-                    matched_logs.iter().filter_map(|log| match log {
-                        MatchedTransferLog::Transfer => None,
-                        MatchedTransferLog::Memo(memo) => Some(memo),
-                    }),
-                    challenge_id,
-                    realm,
-                )
-                .map_err(|error| VerificationError::credential_replayed(error.message))?;
+                reject_foreign_attribution(&receipt_memos(receipt.logs()), challenge_id, realm)
+                    .map_err(|error| VerificationError::credential_replayed(error.message))?;
             }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the
