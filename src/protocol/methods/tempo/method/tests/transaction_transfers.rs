@@ -1163,3 +1163,104 @@ fn test_server_memo_must_match_the_signed_challenge() {
     assert!(!check(Some(&memo_b), Some(&memo_a)));
     assert!(!check(Some(&memo_a), None));
 }
+
+/// A server memo that itself carries the MPP tag is the request's own memo,
+/// not another Challenge's attribution, so a transaction paying it is
+/// accepted.
+#[test]
+fn test_server_memo_with_mpp_tag_is_accepted() {
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let memo = attribution::encode("challenge-999", "other.example.com", None);
+    let request = ChargeRequest {
+        amount: "100".into(),
+        currency: format!("{currency:#x}"),
+        recipient: Some(format!("{recipient:#x}")),
+        method_details: Some(serde_json::json!({
+            "chainId": CHAIN_ID,
+            "memo": alloy::hex::encode_prefixed(memo),
+        })),
+        ..Default::default()
+    };
+    let tx_bytes = encode_signed_tx(
+        vec![tempo_alloy::primitives::transaction::Call {
+            to: TxKind::Call(currency),
+            value: U256::ZERO,
+            input: make_transfer_with_memo_input(recipient, U256::from(100), memo),
+        }],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    );
+    let result = method.validate_transaction_credential(
+        &alloy::hex::encode_prefixed(&tx_bytes),
+        &request,
+        CHAIN_ID,
+        "challenge-123",
+        "api.example.com",
+        None,
+    );
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// Paid with the server memo, a transaction may carry no transfer attributed
+/// to another Challenge, even one this charge does not expect: that
+/// Challenge could count the same transaction as its own payment.
+#[test]
+fn test_server_memo_rejects_other_challenge_attribution_on_any_transfer() {
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let other = Address::repeat_byte(0x35);
+    let request = ChargeRequest {
+        amount: "100".into(),
+        currency: format!("{currency:#x}"),
+        recipient: Some(format!("{recipient:#x}")),
+        method_details: Some(serde_json::json!({
+            "chainId": CHAIN_ID,
+            "memo": alloy::hex::encode_prefixed([0xab; 32]),
+        })),
+        ..Default::default()
+    };
+    for (extra, should_accept) in [
+        (make_transfer_input(other, U256::from(40)), true),
+        (
+            make_transfer_with_memo_input(
+                other,
+                U256::from(40),
+                attribution::encode("challenge-456", "api.example.com", None),
+            ),
+            false,
+        ),
+    ] {
+        let tx_bytes = encode_signed_tx(
+            vec![
+                tempo_alloy::primitives::transaction::Call {
+                    to: TxKind::Call(currency),
+                    value: U256::ZERO,
+                    input: make_transfer_with_memo_input(recipient, U256::from(100), [0xab; 32]),
+                },
+                tempo_alloy::primitives::transaction::Call {
+                    to: TxKind::Call(currency),
+                    value: U256::ZERO,
+                    input: extra,
+                },
+            ],
+            MAX_FEE_PAYER_GAS_LIMIT,
+        );
+        let result = method.validate_transaction_credential(
+            &alloy::hex::encode_prefixed(&tx_bytes),
+            &request,
+            CHAIN_ID,
+            "challenge-123",
+            "api.example.com",
+            None,
+        );
+        assert_eq!(result.is_ok(), should_accept, "{result:?}");
+    }
+}
