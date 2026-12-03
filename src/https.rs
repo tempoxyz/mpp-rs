@@ -5,7 +5,7 @@
 //! HTTPS, and a client refuses to send a Credential to a plain `http:` or
 //! `ws:` URL. Loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) stay
 //! allowed in both, except that a client refuses a plain `http:` loopback URL
-//! that an environment proxy (`HTTP_PROXY`, `ALL_PROXY`) would carry.
+//! while an environment proxy (`HTTP_PROXY`, `ALL_PROXY`) is set.
 //! The mode is on when [`REQUIRE_HTTPS_ENV_VAR`] is `1` or `true`, unless
 //! the server or client sets it explicitly.
 //!
@@ -87,9 +87,10 @@ pub fn allows_request(
 
 /// Whether a client in HTTPS-only mode may send a Credential to a URL with
 /// this scheme and host: any scheme but `http` and `ws`, or a loopback
-/// host. A plain `http:` loopback URL is refused when an environment proxy
-/// would carry it (`HTTP_PROXY` or `ALL_PROXY` is set and `NO_PROXY`
-/// lists neither `*` nor the host), since the proxy would see the Credential.
+/// host. A plain `http:` loopback URL is refused whenever `HTTP_PROXY` or
+/// `ALL_PROXY` is set, since a proxy would see the Credential. `NO_PROXY`
+/// is not read: HTTP clients parse it differently, so trusting it could
+/// send a Credential through the proxy.
 /// A proxy set on the HTTP client itself is not visible here: don't use one
 /// for plain `http:` loopback URLs in this mode.
 pub fn allows_url(scheme: &str, host: Option<&str>) -> bool {
@@ -106,38 +107,17 @@ pub fn allows_url(scheme: &str, host: Option<&str>) -> bool {
         env(["HTTP_PROXY", "http_proxy"])
             .or_else(|| env(["ALL_PROXY", "all_proxy"]))
             .is_some(),
-        env(["NO_PROXY", "no_proxy"]).as_deref(),
     )
 }
 
 /// [`allows_url`] with the proxy environment given: whether an HTTP proxy
-/// is set, and the `NO_PROXY` list.
-fn allows_url_with_proxy(
-    scheme: &str,
-    host: Option<&str>,
-    http_proxy: bool,
-    no_proxy: Option<&str>,
-) -> bool {
+/// is set.
+fn allows_url_with_proxy(scheme: &str, host: Option<&str>, http_proxy: bool) -> bool {
     let http = scheme.eq_ignore_ascii_case("http");
     if !http && !scheme.eq_ignore_ascii_case("ws") {
         return true;
     }
-    let Some(host) = host.filter(|host| is_loopback_host(host)) else {
-        return false;
-    };
-    let proxied = http
-        && http_proxy
-        && !no_proxy.is_some_and(|list| {
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            list.split(',').map(str::trim).any(|entry| {
-                entry == "*"
-                    || entry
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .eq_ignore_ascii_case(host)
-            })
-        });
-    !proxied
+    host.is_some_and(is_loopback_host) && !(http && http_proxy)
 }
 
 /// Whether a server request, given by its URI, headers and extensions,
@@ -216,7 +196,7 @@ mod tests {
 
     #[test]
     fn plain_urls_are_refused_unless_loopback() {
-        let allows = |scheme, host| allows_url_with_proxy(scheme, host, false, None);
+        let allows = |scheme, host| allows_url_with_proxy(scheme, host, false);
         assert!(allows("https", Some("example.com")));
         assert!(allows("wss", Some("example.com")));
         assert!(allows("http", Some("localhost")));
@@ -228,44 +208,12 @@ mod tests {
 
     #[test]
     fn proxied_loopback_http_is_refused() {
-        assert!(!allows_url_with_proxy(
-            "http",
-            Some("127.0.0.1"),
-            true,
-            None
-        ));
-        assert!(!allows_url_with_proxy(
-            "http",
-            Some("localhost"),
-            true,
-            Some("example.com")
-        ));
-        assert!(allows_url_with_proxy(
-            "http",
-            Some("localhost"),
-            true,
-            Some("example.com, LOCALHOST")
-        ));
-        assert!(allows_url_with_proxy(
-            "http",
-            Some("[::1]"),
-            true,
-            Some("::1")
-        ));
-        assert!(allows_url_with_proxy(
-            "http",
-            Some("127.0.0.1"),
-            true,
-            Some("*")
-        ));
+        assert!(!allows_url_with_proxy("http", Some("127.0.0.1"), true));
+        assert!(!allows_url_with_proxy("http", Some("localhost"), true));
+        assert!(!allows_url_with_proxy("http", Some("[::1]"), true));
         // WebSockets don't go through the HTTP proxy.
-        assert!(allows_url_with_proxy("ws", Some("127.0.0.1"), true, None));
-        assert!(allows_url_with_proxy(
-            "https",
-            Some("example.com"),
-            true,
-            None
-        ));
+        assert!(allows_url_with_proxy("ws", Some("127.0.0.1"), true));
+        assert!(allows_url_with_proxy("https", Some("example.com"), true));
     }
 
     #[cfg(feature = "server")]
