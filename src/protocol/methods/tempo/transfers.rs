@@ -35,6 +35,13 @@ pub fn get_request_transfers(charge: &ChargeRequest) -> Result<Vec<Transfer>, Mp
     let amount = charge.amount_u256()?;
     let details = charge.tempo_method_details()?;
     let memo = super::charge::parse_memo_bytes_checked(server_memo(charge))?;
+    // The attribution format belongs to attribution: a server memo in it
+    // could also count as another Challenge's attributed payment.
+    if memo.is_some_and(|memo| crate::tempo::attribution::is_mpp_memo(&memo)) {
+        return Err(MppError::InvalidConfig(
+            "methodDetails.memo must not use the MPP attribution memo format".into(),
+        ));
+    }
     get_transfers(amount, recipient, memo, details.splits.as_deref())
 }
 

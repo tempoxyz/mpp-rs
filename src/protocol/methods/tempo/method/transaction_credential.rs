@@ -194,16 +194,6 @@ pub(super) fn memo_plans<'a>(
     Ok(plans)
 }
 
-/// The memos the charge request itself sets on `expected` transfers (its
-/// server memo and split memos), which are never another Challenge's
-/// attribution even when they carry the MPP tag.
-fn requested_memos(expected: &[Transfer]) -> Vec<[u8; 32]> {
-    expected
-        .iter()
-        .filter_map(|transfer| transfer.memo)
-        .collect()
-}
-
 /// The latest `validBefore` a transaction for a Challenge that expires at
 /// `expires` may carry: the second after it, as clients cap it.
 fn valid_before_bound(expires: &str) -> Result<u64, VerificationError> {
@@ -328,12 +318,7 @@ where
                 }
             }
             if let Some((challenge_id, realm)) = foreign_attribution {
-                reject_foreign_attribution(
-                    route.transfer.memo.as_ref(),
-                    &requested_memos(expected),
-                    challenge_id,
-                    realm,
-                )?;
+                reject_foreign_attribution(route.transfer.memo.as_ref(), challenge_id, realm)?;
             }
             return Ok(Some(route.settlement_sender));
         }
@@ -376,7 +361,6 @@ where
             let effects = calls.transfer_effects();
             reject_foreign_attribution(
                 effects.iter().filter_map(|transfer| transfer.memo.as_ref()),
-                &requested_memos(expected),
                 challenge_id,
                 realm,
             )?;
@@ -749,7 +733,6 @@ where
                         MatchedTransferLog::Transfer => None,
                         MatchedTransferLog::Memo(memo) => Some(memo),
                     }),
-                    &requested_memos(&plan.expected),
                     challenge_id,
                     realm,
                 )

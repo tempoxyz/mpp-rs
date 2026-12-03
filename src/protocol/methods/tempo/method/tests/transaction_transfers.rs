@@ -1164,18 +1164,17 @@ fn test_server_memo_must_match_the_signed_challenge() {
     assert!(!check(Some(&memo_a), None));
 }
 
-/// A server memo that itself carries the MPP tag is the request's own memo,
-/// not another Challenge's attribution, so a transaction paying it is
-/// accepted.
+/// A server memo in the MPP attribution format is refused: it could also
+/// count as another Challenge's attributed payment.
 #[test]
-fn test_server_memo_with_mpp_tag_is_accepted() {
+fn test_server_memo_with_mpp_tag_is_refused() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
     let method = ChargeMethod::new(provider);
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
-    let memo = attribution::encode("challenge-999", "other.example.com", None);
+    let memo = attribution::encode("challenge-999", "api.example.com", None);
     let request = ChargeRequest {
         amount: "100".into(),
         currency: format!("{currency:#x}"),
@@ -1186,6 +1185,17 @@ fn test_server_memo_with_mpp_tag_is_accepted() {
         })),
         ..Default::default()
     };
+    assert!(crate::protocol::methods::tempo::transfers::get_request_transfers(&request).is_err());
+    assert!(
+        crate::protocol::methods::tempo::charge_challenge_with_options(
+            "test-secret-key-of-at-least-32-bytes!!",
+            "api.example.com",
+            &request,
+            None,
+            None,
+        )
+        .is_err()
+    );
     let tx_bytes = encode_signed_tx(
         vec![tempo_alloy::primitives::transaction::Call {
             to: TxKind::Call(currency),
@@ -1202,7 +1212,7 @@ fn test_server_memo_with_mpp_tag_is_accepted() {
         "api.example.com",
         None,
     );
-    assert!(result.is_ok(), "{result:?}");
+    assert!(result.is_err(), "{result:?}");
 }
 
 /// Paid with the server memo, a transaction may carry no transfer attributed
