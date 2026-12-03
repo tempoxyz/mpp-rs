@@ -143,6 +143,18 @@ impl<P> McpPayment<P> {
         self
     }
 
+    /// The error message for a resource HTTPS-only mode refuses, or `None`
+    /// when credentials may be sent to it.
+    fn https_refusal(&self) -> Option<String> {
+        let url = &self.context.url;
+        (self.require_https && !crate::https::allows_url(url.scheme(), url.host_str())).then(|| {
+            format!(
+                "Refusing to send a payment credential to {}: HTTPS is required.",
+                url.origin().ascii_serialization()
+            )
+        })
+    }
+
     /// Returns the payment provider.
     pub fn provider(&self) -> &P {
         &self.provider
@@ -215,12 +227,8 @@ where
     ) -> Result<Option<PaymentChallenge>, MppError> {
         // Refused before a Challenge is selected, so nothing is signed, as
         // the HTTP client does in HTTPS-only mode.
-        let url = &self.context.url;
-        if self.require_https && !crate::https::allows_url(url.scheme(), url.host_str()) {
-            return Err(MppError::Http(format!(
-                "Refusing to send a payment credential to {}: HTTPS is required.",
-                url.origin().ascii_serialization()
-            )));
+        if let Some(refusal) = self.https_refusal() {
+            return Err(MppError::Http(refusal));
         }
         let mut preferences = self.context.headers.get_all("accept-payment").iter();
         let first = preferences.next();
@@ -315,6 +323,8 @@ where
 pub struct McpManagement<'a, C: ToolCaller> {
     caller: &'a C,
     params: Mutex<C::Params>,
+    // Set when HTTPS-only mode refuses the resource: nothing is sent.
+    refusal: Option<String>,
 }
 
 impl<'a, C: ToolCaller> McpManagement<'a, C> {
@@ -324,6 +334,7 @@ impl<'a, C: ToolCaller> McpManagement<'a, C> {
         Self {
             caller,
             params: Mutex::new(params),
+            refusal: None,
         }
     }
 }
@@ -335,6 +346,10 @@ impl<C: ToolCaller> ManagementTransport for McpManagement<'_, C> {
         credential: &'b PaymentCredential,
     ) -> ManagementFuture<'b> {
         Box::pin(async move {
+            if let Some(refusal) = &self.refusal {
+                // Refused before sending, so the credential never leaves.
+                return Err(MppError::InvalidConfig(refusal.clone()));
+            }
             let mut params = self.params.lock().unwrap().clone();
             self.caller.attach_credential(&mut params, credential)?;
             let output = self.caller.call_tool(params).await.map_err(|error| {
@@ -407,11 +422,16 @@ impl<C, P> McpClient<C, P> {
     /// Sends session management credentials as `params`, a call of a paid
     /// tool, for example to close a session channel with
     /// [`TempoSessionProvider::close_with`](crate::client::TempoSessionProvider::close_with).
+    /// In HTTPS-only mode it sends nothing for a plain `http:` resource
+    /// outside loopback, as [`call_tool`](Self::call_tool) pays nothing.
     pub fn management(&self, params: C::Params) -> McpManagement<'_, C>
     where
         C: ToolCaller,
     {
-        McpManagement::new(&self.caller, params)
+        McpManagement {
+            refusal: self.payment.https_refusal(),
+            ..McpManagement::new(&self.caller, params)
+        }
     }
 }
 
@@ -915,6 +935,35 @@ mod tests {
             assert_eq!(
                 provider.lifecycle.pays.load(Ordering::SeqCst),
                 usize::from(paid),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn https_only_mode_refuses_management_credentials_for_plain_http_resources() {
+        for (url, require_https, sent) in [
+            ("http://mcp.example.test/mcp", true, false),
+            ("http://mcp.example.test/mcp", false, true),
+            ("https://mcp.example.test/mcp", true, true),
+        ] {
+            let caller = TestCaller::new([Ok(json!({"content": "closed"}))]);
+            let mut context = context();
+            context.url = url.parse().unwrap();
+            let client = McpClient::new(caller.clone(), TestProvider::new(), context)
+                .with_require_https(require_https);
+            let credential =
+                PaymentCredential::new(challenge().to_echo(), PaymentPayload::hash("close"));
+
+            let result = client
+                .management(params())
+                .send(&challenge(), &credential)
+                .await;
+
+            assert_eq!(result.is_ok(), sent, "{url} {require_https}");
+            assert_eq!(
+                caller.calls.lock().unwrap().len(),
+                usize::from(sent),
                 "{url}"
             );
         }
