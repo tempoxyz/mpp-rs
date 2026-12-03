@@ -872,6 +872,12 @@ impl PaymentProvider for TempoProvider {
         self.pay_from(challenge, origin).await
     }
 
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        self.zone
+            .as_ref()
+            .is_some_and(|zone| zone.resumes(challenge, &self.signer, &self.signing_mode))
+    }
+
     fn accept_payment_header(&self) -> Option<String> {
         Some(crate::protocol::core::accept_payment::from_methods(&[(
             crate::protocol::methods::tempo::METHOD_NAME,

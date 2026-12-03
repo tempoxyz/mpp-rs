@@ -445,6 +445,9 @@ impl TempoZone {
         {
             return Ok(true);
         }
+        // Paid only to resume a withdrawal, whose spending checks were
+        // skipped: never start one, or pay on Tempo instead.
+        ensure_not_resume_only(challenge)?;
         // With nothing outstanding, an expired challenge can't be paid: its
         // server refuses any Credential for it, so a payment on Tempo would
         // be lost.
@@ -518,6 +521,21 @@ impl TempoZone {
             "{}:{terms}",
             self.signer_scope(signer, signing_mode)
         ))
+    }
+
+    /// Whether paying `challenge` resumes an outstanding withdrawal rather
+    /// than starting one: one [`find_pending`](Self::find_pending) finds, or
+    /// one it refuses to share because its Credential may still be redeemed,
+    /// as mppx's `hasZoneWithdrawal`. Either way the payment withdraws
+    /// nothing new.
+    pub(crate) fn resumes(
+        &self,
+        challenge: &PaymentChallenge,
+        signer: &TempoPrimitiveSigner,
+        signing_mode: &TempoSigningMode,
+    ) -> bool {
+        self.zone_id.is_some()
+            && !matches!(self.find_pending(challenge, signer, signing_mode), Ok(None))
     }
 
     /// The outstanding withdrawal that pays `challenge`, with its key: its
@@ -687,6 +705,7 @@ impl TempoZone {
                     (key, entry, waiting, false)
                 }
                 None => {
+                    ensure_not_resume_only(challenge)?;
                     // With nothing outstanding, an expired challenge can't be
                     // paid: its server refuses any Credential for it.
                     ensure_unexpired(challenge)?;
@@ -1732,6 +1751,35 @@ fn settles_before_expiry(challenge: &PaymentChallenge, timeout: Duration) -> boo
             .checked_add(SUBMISSION_MARGIN)
             .is_some_and(|needed| expires_at - time::OffsetDateTime::now_utc() > needed)
     })
+}
+
+tokio::task_local! {
+    /// Set while a payment may only resume an outstanding withdrawal, as
+    /// mppx's `resume` spending constraint: `LimitedProvider` skipped its
+    /// checks because [`TempoZone::resumes`] found one.
+    static RESUME_ONLY: ();
+}
+
+/// Run `payment` so that it only resumes an outstanding Zone withdrawal and
+/// never starts a payment: one that would fails with
+/// [`MppError::InvalidChallenge`].
+pub(crate) async fn resume_only<F: std::future::Future>(payment: F) -> F::Output {
+    RESUME_ONLY.scope((), payment).await
+}
+
+/// Refuses a payment that may only resume a withdrawal when none is
+/// outstanding: it was resumed or abandoned since it was checked.
+fn ensure_not_resume_only(challenge: &PaymentChallenge) -> Result<(), MppError> {
+    if RESUME_ONLY.try_with(|_| ()).is_ok() {
+        return Err(MppError::InvalidChallenge {
+            id: Some(challenge.id.clone()),
+            reason: Some(
+                "the Zone withdrawal this Challenge resumes is no longer outstanding: retry the request to pay it"
+                    .into(),
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Refuse an expired `challenge` before paying it, as mppx's

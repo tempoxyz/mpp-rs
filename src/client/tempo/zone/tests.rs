@@ -2399,6 +2399,95 @@ async fn test_late_credential_is_reused_only_for_its_own_challenge() {
     assert!(sent.lock().unwrap().is_empty());
 }
 
+fn counting_limits() -> (
+    crate::client::spend::SpendingLimits,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use crate::client::spend::{AssetLimit, SpendingLimits};
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let limits = SpendingLimits::new()
+        .max_payment([AssetLimit::new(
+            "eip155:42431",
+            format!("{CURRENCY:#x}"),
+            1_000_000,
+        )])
+        .authorize(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    (limits, calls)
+}
+
+#[tokio::test]
+async fn test_limited_provider_resumes_a_withdrawal_under_a_new_challenge_without_authorizing() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let (limits, calls) = counting_limits();
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let origin = "https://api.example.com/paid";
+    let first = challenge_with(json!({}), expires_in(600));
+    let error = limited
+        .pay_with_context(&first, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), first.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let sender_tag = sent_sender_tag(&sent);
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, true, B256::repeat_byte(0x33))]);
+    let second = same_terms(json!({}), "zone-challenge-2");
+    let credential = limited
+        .pay_with_context(&second, context_for(origin))
+        .await
+        .unwrap();
+    assert_eq!(credential.challenge.id, first.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_limited_provider_redeems_a_withdrawal_after_its_challenge_expires() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let expired = challenge_with(
+        json!({}),
+        Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::seconds(10))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    );
+    let sender_tag = B256::repeat_byte(0x77);
+    insert_withdrawal(&provider, &expired, "https://api.example.com", sender_tag);
+    let settlement = B256::repeat_byte(0x33);
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, true, settlement)]);
+    let (limits, calls) = counting_limits();
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let credential = limited
+        .pay_with_context(&expired, context_for("https://api.example.com/paid"))
+        .await
+        .unwrap();
+    assert_eq!(credential.challenge.id, expired.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_resume_only_payment_never_starts_a_withdrawal() {
+    let (provider, sent, _) = resumable_provider().await;
+    let challenge = challenge_with(json!({}), expires_in(600));
+    assert!(!provider.resumes_payment(&challenge));
+    let error = resume_only(
+        provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MppError::InvalidChallenge { .. }),
+        "{error}"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
     let (provider, sent, _) = resumable_provider().await;
