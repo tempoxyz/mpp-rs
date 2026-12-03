@@ -65,9 +65,9 @@ pub struct AssetLimit {
     pub network: String,
     /// Asset on `network`, as the Challenge's `currency` names it: the asset
     /// the payee receives, not a token the wrapped provider may fund it from.
-    /// A token address matches in any case, with or without its `0x` prefix,
-    /// and a Stripe currency (such as `usd`) in any case; other assets match
-    /// exactly.
+    /// A token address matches in any case, with or without its `0x` or
+    /// `0X` prefix, and a Stripe currency (such as `usd`) in any case; other
+    /// assets match exactly.
     pub asset: String,
     /// Atomic amount.
     pub amount: u128,
@@ -88,7 +88,7 @@ impl AssetLimit {
             return false;
         }
         // EVM addresses match as the Tempo provider parses them, in any case
-        // and with or without `0x`; Stripe currencies in any case, as in mppx.
+        // and with or without a `0x` or `0X` prefix; Stripe currencies in any case, as in mppx.
         match (evm_address(&self.asset), evm_address(&requirement.asset)) {
             (Some(limit), Some(asset)) => limit == asset,
             _ if requirement.network == STRIPE => {
@@ -712,9 +712,15 @@ fn parse_atomic(value: &str) -> Option<u128> {
 }
 
 /// The lowercase hex digits of `asset` when it is an EVM address: 40 hex
-/// digits, with or without `0x`, as the Tempo provider parses addresses.
+/// digits, with or without a `0x` or `0X` prefix, as the Tempo provider
+/// parses addresses. mppx matches only `0x` addresses in any case; the wider
+/// match here keeps one cap from being skipped for another spelling the
+/// payer accepts.
 fn evm_address(asset: &str) -> Option<String> {
-    let digits = asset.strip_prefix("0x").unwrap_or(asset);
+    let digits = asset
+        .strip_prefix("0x")
+        .or_else(|| asset.strip_prefix("0X"))
+        .unwrap_or(asset);
     (digits.len() == 40 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| digits.to_ascii_lowercase())
 }
@@ -1176,6 +1182,32 @@ mod tests {
             .check(&charge(
                 "11",
                 "0x20c000000000000000000000b9537d11c60e8b50",
+                "merchant",
+            ))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds the limit of 10"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_0x_cap_applies_to_a_0x_upper_prefixed_charge() {
+        let limits = SpendingLimits::new().max_payment([
+            AssetLimit::new("tempo", "0X20C000000000000000000000B9537D11C60E8B50", 1000),
+            AssetLimit::new("tempo", "0x20c000000000000000000000b9537d11c60e8b50", 10),
+        ]);
+        assert!(limits
+            .check(&charge(
+                "10",
+                "0X20C000000000000000000000B9537D11C60E8B50",
+                "merchant"
+            ))
+            .is_ok());
+        let error = limits
+            .check(&charge(
+                "11",
+                "0X20C000000000000000000000B9537D11C60E8B50",
                 "merchant",
             ))
             .unwrap_err();
