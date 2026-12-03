@@ -6,6 +6,12 @@
 //! provider signs anything. The checks read only the Challenge's request and
 //! expiry, never its `description`.
 //!
+//! The limits bound what the Challenge asks for: its `amount` of its
+//! `currency`, the asset the payee receives. They do not count what the
+//! wrapped provider spends besides, such as network or Zone withdrawal fees, or
+//! the token it funds the payment from (for example MACH, or a token it swaps
+//! from); bound those with the provider's own options.
+//!
 //! ```
 //! use mpp::client::spend::{AssetLimit, SpendingLimits};
 //!
@@ -17,17 +23,24 @@
 //!         1_000_000,
 //!     )])
 //!     .authorize(|requirement, _challenge| {
-//!         match requirement.recipient.as_deref() {
-//!             Some("0x742d35cc6634c0532925a3b844bc9e7595f1b0f2") => Ok(()),
-//!             _ => Err("recipient not allowed".to_string()),
+//!         // Recipients are not normalized: compare addresses in any case,
+//!         // and refuse payments that pay part of the amount to other payees.
+//!         let allowed = requirement.recipient.as_deref().is_some_and(|recipient| {
+//!             recipient.eq_ignore_ascii_case("0x742d35cc6634c0532925a3b844bc9e7595f1b0f2")
+//!         });
+//!         if allowed && requirement.splits.is_empty() {
+//!             Ok(())
+//!         } else {
+//!             Err("recipient not allowed".to_string())
 //!         }
 //!     });
 //! # let _ = limits;
 //! ```
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::provider::{ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider};
 use crate::error::MppError;
@@ -36,16 +49,22 @@ use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
 /// The only intent spending limits can bound: one payment of a known amount.
 const CHARGE_INTENT: &str = "charge";
 
+/// The Stripe method, which pays its Business Network profile on no chain.
+const STRIPE: &str = "stripe";
+
 /// The most one payment may cost in one asset on one network, in its atomic
 /// units, as mppx's `AssetLimit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetLimit {
     /// Network the asset is paid on: `eip155:<chainId>` when the Challenge's
     /// `methodDetails.chainId` names it, otherwise the method name (such as
-    /// `stripe`). Compared case-insensitively.
+    /// `stripe`, or `tempo` for a Tempo charge that names no chain). Stripe
+    /// charges are always `stripe`. Compared case-insensitively.
     pub network: String,
-    /// Asset on `network`: a token address (any case), or a Stripe currency
-    /// such as `usd`.
+    /// Asset on `network`, as the Challenge's `currency` names it: the asset
+    /// the payee receives, not a token the wrapped provider may fund it from.
+    /// A token address or a Stripe currency (such as `usd`) matches in any
+    /// case; other assets match exactly.
     pub asset: String,
     /// Atomic amount.
     pub amount: u128,
@@ -62,8 +81,15 @@ impl AssetLimit {
     }
 
     fn covers(&self, requirement: &Requirement) -> bool {
-        self.network.eq_ignore_ascii_case(&requirement.network)
-            && self.asset.eq_ignore_ascii_case(&requirement.asset)
+        if !self.network.eq_ignore_ascii_case(&requirement.network) {
+            return false;
+        }
+        // EVM addresses and Stripe currencies match in any case, as in mppx.
+        if is_evm_address(&requirement.asset) || requirement.network == STRIPE {
+            self.asset.eq_ignore_ascii_case(&requirement.asset)
+        } else {
+            self.asset == requirement.asset
+        }
     }
 }
 
@@ -91,9 +117,11 @@ pub struct Requirement {
     /// Atomic amount the credential pays in all, splits included.
     pub amount: u128,
     /// Payee: the request's `recipient`, or for Stripe the Business Network
-    /// profile (`methodDetails.networkId`).
+    /// profile (`methodDetails.networkId`). Copied as the request spells it,
+    /// not normalized: compare addresses in any case.
     pub recipient: Option<String>,
-    /// Other payees and their shares, paid out of `amount`.
+    /// Other payees and their shares, paid out of `amount`. Always empty for
+    /// Stripe, which pays the whole amount to `recipient`.
     pub splits: Vec<Split>,
 }
 
@@ -104,7 +132,11 @@ impl Requirement {
     /// `currency`.
     pub fn from_challenge(challenge: &PaymentChallenge) -> Result<Self, MppError> {
         let refuse = |reason: &str| refusal(challenge, reason);
-        if challenge.intent.as_str() != CHARGE_INTENT {
+        if !challenge
+            .intent
+            .as_str()
+            .eq_ignore_ascii_case(CHARGE_INTENT)
+        {
             return Err(refuse("only charge payments can be checked"));
         }
         let request: serde_json::Value = challenge
@@ -121,17 +153,21 @@ impl Requirement {
         let details = request.get("methodDetails");
         let detail = |name: &str| details.and_then(|details| details.get(name));
         let method = challenge.method.as_str().to_string();
+        let stripe = method.eq_ignore_ascii_case(STRIPE);
+        // Stripe pays no chain and no splits, whatever the request names.
         let network = match detail("chainId").and_then(serde_json::Value::as_u64) {
+            _ if stripe => STRIPE.to_string(),
             Some(chain_id) => format!("eip155:{chain_id}"),
             None => method.clone(),
         };
-        let recipient = if method == "stripe" {
+        let recipient = if stripe {
             detail("networkId").and_then(serde_json::Value::as_str)
         } else {
             field("recipient")
         }
         .map(str::to_string);
         let splits = detail("splits")
+            .filter(|_| !stripe)
             .and_then(serde_json::Value::as_array)
             .map(|splits| {
                 splits
@@ -199,6 +235,10 @@ impl SpendingLimits {
 
     /// The most one payment may cost, per asset, as mppx's `maxPayment`. A
     /// payment in an asset no limit names is refused.
+    ///
+    /// Each limit bounds the Challenge's `amount` of its `currency`, which the
+    /// payee receives; fees and the token the wrapped provider funds the
+    /// payment from are not counted.
     pub fn max_payment(mut self, limits: impl IntoIterator<Item = AssetLimit>) -> Self {
         self.max_payment = Some(limits.into_iter().collect());
         self
@@ -223,10 +263,22 @@ impl SpendingLimits {
     /// [`MppError::InvalidChallenge`] with the reason, as the Tempo provider's own
     /// limits refuse a Challenge.
     pub fn check(&self, challenge: &PaymentChallenge) -> Result<(), MppError> {
+        match self.check_bounds(challenge)? {
+            Some(requirement) => self.run_authorize(&requirement, challenge),
+            None => Ok(()),
+        }
+    }
+
+    /// Every check but `authorize`: the intent, expiry and `max_payment`.
+    /// `None` when no limit is set.
+    fn check_bounds(&self, challenge: &PaymentChallenge) -> Result<Option<Requirement>, MppError> {
         if self.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let requirement = Requirement::from_challenge(challenge)?;
+        if challenge.is_expired() {
+            return Err(refusal(challenge, "challenge has expired"));
+        }
         if let Some(limits) = &self.max_payment {
             let Some(limit) = limits.iter().find(|limit| limit.covers(&requirement)) else {
                 return Err(refusal(
@@ -247,15 +299,31 @@ impl SpendingLimits {
                 ));
             }
         }
-        if let Some(authorize) = &self.authorize {
-            authorize(&requirement, challenge).map_err(|reason| refusal(challenge, &reason))?;
+        Ok(Some(requirement))
+    }
+
+    fn run_authorize(
+        &self,
+        requirement: &Requirement,
+        challenge: &PaymentChallenge,
+    ) -> Result<(), MppError> {
+        match &self.authorize {
+            Some(authorize) => {
+                authorize(requirement, challenge).map_err(|reason| refusal(challenge, &reason))
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
 /// A [`PaymentProvider`] that checks [`SpendingLimits`] before the provider it
 /// wraps pays, so the limits hold whatever the payment method.
+///
+/// While any limit is set, it supports, advertises and selects only `charge`
+/// offers the limits allow, refuses session vouchers (prepaid or requested
+/// in a stream), and runs `authorize` once per payment: in the pay methods,
+/// not in preparation, and not again when it resumes a Zone withdrawal that is
+/// still settling.
 ///
 /// ```ignore
 /// let provider = LimitedProvider::new(tempo_provider, limits);
@@ -265,6 +333,9 @@ impl SpendingLimits {
 pub struct LimitedProvider<P> {
     inner: P,
     limits: SpendingLimits,
+    /// Challenges whose authorized payment is a Zone withdrawal still
+    /// settling: paying one again resumes it without a new `authorize`.
+    settling: Arc<Mutex<HashSet<String>>>,
 }
 
 impl<P> LimitedProvider<P> {
@@ -273,6 +344,7 @@ impl<P> LimitedProvider<P> {
         Self {
             inner: provider,
             limits,
+            settling: Arc::default(),
         }
     }
 
@@ -287,9 +359,38 @@ impl<P> LimitedProvider<P> {
     }
 }
 
+impl<P: PaymentProvider> LimitedProvider<P> {
+    /// Check `challenge` against the limits, authorizing it unless it resumes
+    /// a payment already authorized, then pay it with `pay`.
+    async fn pay_checked<Fut>(
+        &self,
+        challenge: &PaymentChallenge,
+        pay: impl FnOnce() -> Fut,
+    ) -> Result<PaymentCredential, MppError>
+    where
+        Fut: Future<Output = Result<PaymentCredential, MppError>>,
+    {
+        let Some(requirement) = self.limits.check_bounds(challenge)? else {
+            return pay().await;
+        };
+        let key = settlement_key(challenge);
+        let resumes = self.settling.lock().unwrap().remove(&key);
+        if !resumes {
+            self.limits.run_authorize(&requirement, challenge)?;
+        }
+        let result = pay().await;
+        if matches!(result, Err(MppError::ZoneSettlementPending { .. })) {
+            self.settling.lock().unwrap().insert(key);
+        }
+        result
+    }
+}
+
 impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
     fn supports(&self, method: &str, intent: &str) -> bool {
-        self.inner.supports(method, intent)
+        // Limits refuse every intent but charge.
+        (self.limits.is_empty() || intent.eq_ignore_ascii_case(CHARGE_INTENT))
+            && self.inner.supports(method, intent)
     }
 
     fn trusted_tempo_proof_realm(&self, url: &reqwest::Url) -> Option<&str> {
@@ -304,12 +405,25 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         &self,
         challenges: &[&'a PaymentChallenge],
     ) -> Option<&'a PaymentChallenge> {
-        self.inner.select_challenge(challenges)
+        if self.limits.is_empty() {
+            return self.inner.select_challenge(challenges);
+        }
+        // Only offers the limits allow, in the order given, so the wrapped
+        // provider ranks the eligible ones as it would.
+        let eligible = challenges
+            .iter()
+            .copied()
+            .filter(|challenge| self.limits.check_bounds(challenge).is_ok())
+            .collect::<Vec<_>>();
+        if eligible.is_empty() {
+            return None;
+        }
+        self.inner.select_challenge(&eligible)
     }
 
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
-        self.limits.check(challenge)?;
-        self.inner.pay(challenge).await
+        self.pay_checked(challenge, || self.inner.pay(challenge))
+            .await
     }
 
     async fn pay_with_context(
@@ -317,8 +431,10 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         challenge: &PaymentChallenge,
         context: PaymentContext,
     ) -> Result<PaymentCredential, MppError> {
-        self.limits.check(challenge)?;
-        self.inner.pay_with_context(challenge, context).await
+        self.pay_checked(challenge, || {
+            self.inner.pay_with_context(challenge, context)
+        })
+        .await
     }
 
     async fn pay_with_management(
@@ -327,10 +443,11 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         context: PaymentContext,
         management: &dyn ManagementTransport,
     ) -> Result<PaymentCredential, MppError> {
-        self.limits.check(challenge)?;
-        self.inner
-            .pay_with_management(challenge, context, management)
-            .await
+        self.pay_checked(challenge, || {
+            self.inner
+                .pay_with_management(challenge, context, management)
+        })
+        .await
     }
 
     async fn prepare_http_payment_challenge(
@@ -338,8 +455,9 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         challenge: &PaymentChallenge,
         context: PaymentContext,
     ) -> Result<Option<PaymentChallenge>, MppError> {
-        // Refused before the wrapped provider's setup runs.
-        self.limits.check(challenge)?;
+        // Refused before the wrapped provider's setup runs. `authorize` runs
+        // once, when the prepared Challenge is paid.
+        self.limits.check_bounds(challenge)?;
         self.inner
             .prepare_http_payment_challenge(challenge, context)
             .await
@@ -350,6 +468,8 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         challenge: &PaymentChallenge,
         context: PaymentContext,
     ) -> Result<PaymentChallenge, MppError> {
+        // Refused before the wrapped provider's setup signs anything.
+        self.limits.check_bounds(challenge)?;
         self.inner
             .prepare_application_websocket_challenge(challenge, context)
             .await
@@ -423,11 +543,35 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         name: &str,
         data: &str,
     ) -> Option<PaymentEventFuture> {
+        // In-stream payments are session vouchers, which limits refuse.
+        if !self.limits.is_empty() {
+            return None;
+        }
         self.inner.stream_event(client, url, name, data)
     }
 
     fn accept_payment_header(&self) -> Option<String> {
-        self.inner.accept_payment_header()
+        let header = self.inner.accept_payment_header()?;
+        if self.limits.is_empty() {
+            return Some(header);
+        }
+        // Advertise only charges: a wildcard intent narrows to `charge`.
+        let entries = header
+            .split(',')
+            .filter_map(|entry| {
+                let entry = entry.trim();
+                let (pair, params) = entry.split_at(entry.find(';').unwrap_or(entry.len()));
+                let (method, intent) = pair.trim().split_once('/')?;
+                if intent.eq_ignore_ascii_case(CHARGE_INTENT) {
+                    Some(entry.to_string())
+                } else if intent == "*" {
+                    Some(format!("{method}/{CHARGE_INTENT}{params}"))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        (!entries.is_empty()).then(|| entries.join(", "))
     }
 }
 
@@ -437,6 +581,28 @@ fn parse_atomic(value: &str) -> Option<u128> {
         return None;
     }
     value.parse().ok()
+}
+
+/// Whether `asset` is an EVM address: `0x` and 40 hex digits.
+fn is_evm_address(asset: &str) -> bool {
+    asset.len() == 42
+        && asset.starts_with("0x")
+        && asset[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Identifies a Challenge by its ID and everything it binds.
+fn settlement_key(challenge: &PaymentChallenge) -> String {
+    serde_json::json!([
+        challenge.id,
+        challenge.realm,
+        challenge.method.as_str(),
+        challenge.intent.as_str(),
+        challenge.request.raw(),
+        challenge.expires,
+        challenge.digest,
+        challenge.opaque.as_ref().map(|opaque| opaque.raw()),
+    ])
+    .to_string()
 }
 
 fn refusal(challenge: &PaymentChallenge, reason: &str) -> MppError {
@@ -500,7 +666,7 @@ mod tests {
 
     #[test]
     fn max_payment_bounds_amount_and_asset() {
-        let limits = SpendingLimits::new().max_payment([AssetLimit::new("tempo", "usd", 1000)]);
+        let limits = SpendingLimits::new().max_payment([AssetLimit::new("tempo", "USD", 1000)]);
         assert!(limits.check(&charge("1000", "USD", "merchant")).is_ok());
         for refused in [
             charge("1001", "USD", "merchant"),
@@ -549,7 +715,12 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Recording(Arc<std::sync::Mutex<Vec<String>>>);
+    struct Recording {
+        paid: Arc<std::sync::Mutex<Vec<String>>>,
+        accept: Option<&'static str>,
+        /// Pay attempts left that return a Zone withdrawal still settling.
+        settling: Arc<std::sync::Mutex<usize>>,
+    }
 
     impl PaymentProvider for Recording {
         fn supports(&self, _method: &str, _intent: &str) -> bool {
@@ -557,12 +728,57 @@ mod tests {
         }
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
-            self.0.lock().unwrap().push(challenge.id.clone());
+            self.paid.lock().unwrap().push(challenge.id.clone());
+            let mut settling = self.settling.lock().unwrap();
+            if *settling > 0 {
+                *settling -= 1;
+                return Err(MppError::ZoneSettlementPending {
+                    challenge: Box::new(challenge.clone()),
+                    challenge_id: challenge.id.clone(),
+                    sender_tag: String::new(),
+                    sender_tags: Vec::new(),
+                    zone_id: 3,
+                });
+            }
             Ok(PaymentCredential::new(
                 challenge.to_echo(),
                 crate::protocol::core::PaymentPayload::hash("0x1"),
             ))
         }
+
+        fn stream_event(
+            &self,
+            _client: &reqwest::Client,
+            _url: &str,
+            _name: &str,
+            _data: &str,
+        ) -> Option<PaymentEventFuture> {
+            Some(Box::pin(async { Ok(()) }))
+        }
+
+        fn accept_payment_header(&self) -> Option<String> {
+            self.accept.map(str::to_string)
+        }
+    }
+
+    fn context() -> PaymentContext {
+        PaymentContext {
+            url: "https://api.example.com/".parse().unwrap(),
+            headers: Default::default(),
+            http_client: None,
+        }
+    }
+
+    fn counting_authorize() -> (SpendingLimits, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let limits = SpendingLimits::new()
+            .max_payment([AssetLimit::new("tempo", "USD", 1000)])
+            .authorize(move |_, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        (limits, calls)
     }
 
     #[tokio::test]
@@ -576,11 +792,195 @@ mod tests {
             .pay(&charge("5000", "USD", "merchant"))
             .await
             .is_err());
-        assert!(inner.0.lock().unwrap().is_empty());
+        assert!(inner.paid.lock().unwrap().is_empty());
         assert!(provider
             .pay(&charge("1000", "USD", "merchant"))
             .await
             .is_ok());
-        assert_eq!(inner.0.lock().unwrap().len(), 1);
+        assert_eq!(inner.paid.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn limited_provider_offers_only_charges_its_limits_allow() {
+        let limited = LimitedProvider::new(
+            Recording {
+                accept: Some("tempo/session, tempo/charge;q=0.5, stripe/*;q=0.2"),
+                ..Recording::default()
+            },
+            SpendingLimits::new().max_payment([AssetLimit::new("tempo", "USD", 1000)]),
+        );
+        assert!(limited.supports("tempo", "charge"));
+        assert!(!limited.supports("tempo", "session"));
+        assert_eq!(
+            limited.accept_payment_header().as_deref(),
+            Some("tempo/charge;q=0.5, stripe/charge;q=0.2")
+        );
+
+        let session = challenge(
+            "session",
+            serde_json::json!({ "amount": "1", "currency": "USD" }),
+        );
+        let over = charge("5000", "USD", "merchant");
+        let unlisted = charge("1", "EUR", "merchant");
+        let mut first = charge("1000", "USD", "merchant");
+        first.id = "first".into();
+        let mut second = charge("10", "USD", "merchant");
+        second.id = "second".into();
+        let offers = [&session, &over, &unlisted, &first, &second];
+        assert_eq!(
+            limited.select_challenge(&offers).map(|c| c.id.as_str()),
+            Some("first")
+        );
+        assert!(limited
+            .select_challenge(&[&session, &over, &unlisted])
+            .is_none());
+
+        // Without limits the wrapper changes nothing.
+        let open = LimitedProvider::new(
+            Recording {
+                accept: Some("tempo/session"),
+                ..Recording::default()
+            },
+            SpendingLimits::new(),
+        );
+        assert!(open.supports("tempo", "session"));
+        assert_eq!(
+            open.accept_payment_header().as_deref(),
+            Some("tempo/session")
+        );
+        assert_eq!(
+            open.select_challenge(&offers).map(|c| c.intent.as_str()),
+            Some("session")
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_provider_refuses_stream_vouchers() {
+        let client = reqwest::Client::new();
+        let limited = LimitedProvider::new(
+            Recording::default(),
+            SpendingLimits::new().authorize(|_, _| Ok(())),
+        );
+        assert!(limited
+            .stream_event(
+                &client,
+                "https://api.example.com/",
+                "payment-need-voucher",
+                "{}"
+            )
+            .is_none());
+        let open = LimitedProvider::new(Recording::default(), SpendingLimits::new());
+        assert!(open
+            .stream_event(
+                &client,
+                "https://api.example.com/",
+                "payment-need-voucher",
+                "{}"
+            )
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn authorize_runs_once_per_payment() {
+        use std::sync::atomic::Ordering;
+        let (limits, calls) = counting_authorize();
+        let inner = Recording::default();
+        let limited = LimitedProvider::new(inner.clone(), limits);
+        let paid = charge("1000", "USD", "merchant");
+
+        // Preparation checks the bounds but leaves authorize to the payment.
+        let prepared = limited
+            .prepare_http_payment_challenge(&paid, context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(limited
+            .prepare_http_payment_challenge(&charge("5000", "USD", "merchant"), context())
+            .await
+            .is_err());
+        assert!(limited
+            .prepare_application_websocket_challenge(&charge("5000", "USD", "merchant"), context())
+            .await
+            .is_err());
+        limited
+            .pay_with_context(&prepared, context())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A Challenge other than the prepared one is still checked before paying.
+        assert!(limited
+            .pay_with_context(&charge("5000", "USD", "merchant"), context())
+            .await
+            .is_err());
+        assert_eq!(inner.paid.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn settling_zone_withdrawal_resumes_without_authorizing_again() {
+        use std::sync::atomic::Ordering;
+        let (limits, calls) = counting_authorize();
+        let inner = Recording {
+            settling: Arc::new(std::sync::Mutex::new(2)),
+            ..Recording::default()
+        };
+        let limited = LimitedProvider::new(inner.clone(), limits);
+        let paid = charge("1000", "USD", "merchant");
+        crate::client::resume_pending_settlement(3, || limited.pay_with_context(&paid, context()))
+            .await
+            .unwrap();
+        assert_eq!(inner.paid.lock().unwrap().len(), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The next payment of a settled Challenge is authorized again.
+        limited.pay_with_context(&paid, context()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn stripe_requirement_ignores_chain_and_splits() {
+        let stripe = PaymentChallenge::new(
+            "limit-id",
+            "api.example.com",
+            "stripe",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "100",
+                "currency": "usd",
+                "methodDetails": {
+                    "chainId": 4217,
+                    "networkId": "profile_merchant",
+                    "splits": [{ "recipient": "other", "amount": "90" }]
+                }
+            }))
+            .unwrap(),
+        );
+        let requirement = Requirement::from_challenge(&stripe).unwrap();
+        assert_eq!(requirement.network, "stripe");
+        assert_eq!(requirement.recipient.as_deref(), Some("profile_merchant"));
+        assert!(requirement.splits.is_empty());
+        let limits = SpendingLimits::new().max_payment([AssetLimit::new("stripe", "USD", 100)]);
+        assert!(limits.check(&stripe).is_ok());
+    }
+
+    #[test]
+    fn checks_match_intent_and_addresses_in_any_case_and_refuse_expired() {
+        let limits = SpendingLimits::new().max_payment([
+            AssetLimit::new("tempo", "0x20c000000000000000000000b9537d11c60e8b50", 1000),
+            AssetLimit::new("tempo", "Points", 1000),
+        ]);
+        let mut upper = charge(
+            "1000",
+            "0x20C000000000000000000000B9537D11C60E8B50",
+            "merchant",
+        );
+        upper.intent = "CHARGE".into();
+        assert!(limits.check(&upper).is_ok());
+        assert!(limits.check(&charge("1", "Points", "merchant")).is_ok());
+        assert!(limits.check(&charge("1", "POINTS", "merchant")).is_err());
+
+        let mut expired = charge("1", "Points", "merchant");
+        expired.expires = Some("2000-01-01T00:00:00Z".into());
+        assert!(limits.check(&expired).is_err());
     }
 }
