@@ -60,9 +60,47 @@ pub fn verify(digest: &str, body: &[u8]) -> bool {
     crate::protocol::core::challenge::constant_time_eq(&compute_hash(body), &padded)
 }
 
+/// Whether `digest` has the shape of a SHA-256 body digest that some body
+/// could match: `sha-256=` followed by the base64 of 32 bytes, padded, or
+/// the RFC 9530 byte-sequence form.
+pub(crate) fn is_sha256(digest: &str) -> bool {
+    let Some(hash) = digest.strip_prefix("sha-256=") else {
+        return false;
+    };
+    let padded = match hash
+        .strip_prefix(':')
+        .and_then(|hash| hash.strip_suffix(':'))
+    {
+        Some(inner) => {
+            let unpadded = inner.trim_end_matches('=');
+            format!("{unpadded}{}", "=".repeat((4 - unpadded.len() % 4) % 4))
+        }
+        None => hash.to_string(),
+    };
+    STANDARD.decode(padded).is_ok_and(|bytes| bytes.len() == 32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_sha256() {
+        let digest = compute(b"hello");
+        assert!(is_sha256(&digest));
+        let inner = digest.strip_prefix("sha-256=").unwrap();
+        assert!(is_sha256(&format!("sha-256=:{inner}:")));
+        assert!(is_sha256(&format!(
+            "sha-256=:{}:",
+            inner.trim_end_matches('=')
+        )));
+        assert!(!is_sha256("sha-256=abc123"));
+        assert!(!is_sha256("sha-512=abc123"));
+        assert!(!is_sha256(&format!(
+            "sha-256={}",
+            STANDARD.encode([0u8; 31])
+        )));
+    }
 
     #[test]
     fn test_compute() {

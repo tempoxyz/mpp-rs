@@ -566,3 +566,87 @@ async fn test_issue_challenge_refuses_a_noncanonical_charge_intent() {
     assert_eq!(built.intent.as_str(), "CHARGE");
     assert!(mpp.issue_challenge(built).is_err());
 }
+
+#[cfg(feature = "tempo")]
+#[test]
+fn test_issue_challenge_refuses_charges_the_builtin_issuance_refuses() {
+    let built = |details: serde_json::Value| {
+        let mut built = PaymentChallenge::new(
+            "unsigned",
+            "api.example.com",
+            "tempo",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "100000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": TEST_RECIPIENT,
+                "methodDetails": details,
+            }))
+            .unwrap(),
+        );
+        built.expires = Some("2099-01-01T00:00:00Z".into());
+        built
+    };
+    let modes = |challenge: &PaymentChallenge| {
+        challenge.request.decode_value().unwrap()["methodDetails"]["supportedModes"].clone()
+    };
+    let mpp = spec_mpp();
+    let memo = "0x0000000000000000000000000000000000000000000000000000000000000001";
+
+    // A server memo with push only: neither a hash nor a transaction pays it.
+    assert!(mpp
+        .issue_challenge(built(
+            serde_json::json!({ "memo": memo, "supportedModes": ["push"] })
+        ))
+        .is_err());
+    // Push is dropped from a memo offer, and omitted modes become pull.
+    let mixed = mpp
+        .issue_challenge(built(
+            serde_json::json!({ "memo": memo, "supportedModes": ["pull", "push"] }),
+        ))
+        .unwrap();
+    assert_eq!(modes(&mixed), serde_json::json!(["pull"]));
+    assert!(mixed.verify(TEST_SECRET));
+    let omitted = mpp
+        .issue_challenge(built(serde_json::json!({ "memo": memo })))
+        .unwrap();
+    assert_eq!(modes(&omitted), serde_json::json!(["pull"]));
+    // A Zone withdrawal pays a memo offer in push mode.
+    let zoned = mpp
+        .issue_challenge(built(
+            serde_json::json!({ "memo": memo, "supportedModes": ["pull", "push"], "zones": [3] }),
+        ))
+        .unwrap();
+    assert_eq!(modes(&zoned), serde_json::json!(["pull", "push"]));
+
+    // An empty splits list.
+    assert!(mpp
+        .issue_challenge(built(serde_json::json!({ "splits": [] })))
+        .is_err());
+
+    // A sponsored charge that expires before a sponsor would co-sign it.
+    let mut short = built(serde_json::json!({ "feePayer": true }));
+    short.expires = Some(crate::expires::seconds(5));
+    assert!(mpp.issue_challenge(short).is_err());
+    let mut push_only = built(serde_json::json!({ "feePayer": true, "supportedModes": ["push"] }));
+    push_only.expires = Some(crate::expires::seconds(5));
+    assert!(mpp.issue_challenge(push_only).is_ok());
+
+    // A sponsored charge on a handler that cannot sponsor.
+    let mut unsponsored = spec_mpp();
+    std::sync::Arc::make_mut(&mut unsponsored.config).can_sponsor = false;
+    assert!(unsponsored
+        .issue_challenge(built(serde_json::json!({ "feePayer": true })))
+        .is_err());
+    assert!(unsponsored
+        .issue_challenge(built(serde_json::json!({ "feePayer": false })))
+        .is_ok());
+
+    // A digest that no body can match.
+    let mut digest = built(serde_json::Value::Null);
+    digest.digest = Some("sha-256=abc123".into());
+    assert!(mpp.issue_challenge(digest).is_err());
+    let mut digest = built(serde_json::Value::Null);
+    digest.digest = Some(crate::body_digest::compute(b"hello"));
+    assert!(mpp.issue_challenge(digest).is_ok());
+}

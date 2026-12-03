@@ -22,38 +22,6 @@ fn validate_charge_modes(modes: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Refuse a caller-built Tempo charge whose `methodDetails` the Tempo
-/// verifier cannot read, such as a `chainId` that is not a number, or whose
-/// `supportedModes` no Credential can pay, as
-/// [`charge_with_options`](Mpp::charge_with_options) refuses them.
-#[cfg(feature = "tempo")]
-fn check_tempo_request(challenge: &PaymentChallenge) -> Result<()> {
-    use crate::protocol::methods::tempo::TempoChargeExt;
-    if challenge.method.as_str() != crate::protocol::methods::tempo::METHOD_NAME {
-        return Ok(());
-    }
-    let request: ChargeRequest = challenge.request.decode()?;
-    request.tempo_method_details().map_err(|e| {
-        crate::error::MppError::InvalidConfig(format!("Challenge cannot be verified: {e}"))
-    })?;
-    let modes = request
-        .method_details
-        .as_ref()
-        .and_then(|details| details.get("supportedModes"))
-        .filter(|modes| !modes.is_null());
-    if let Some(modes) = modes {
-        // A value that is not a list of strings reads as no modes.
-        let modes: Vec<&str> = modes
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|mode| mode.as_str().unwrap_or_default())
-            .collect();
-        validate_charge_modes(&modes)?;
-    }
-    Ok(())
-}
-
 /// Add a fresh `_mpp_nonce` (16 random bytes, base64url without padding) to
 /// a route's `opaque`, keeping its other members.
 #[cfg(any(feature = "tempo", feature = "stripe"))]
@@ -158,6 +126,94 @@ where
         Ok(challenge)
     }
 
+    /// Refuse a caller-built Tempo charge that no Credential could pay, as
+    /// [`charge_with_options`](Mpp::charge_with_options) refuses it: one whose
+    /// `methodDetails` the Tempo verifier cannot read (such as a `chainId`
+    /// that is not a number or an empty `splits`), whose `supportedModes` is
+    /// not a list of `pull` and `push`, that pairs a server `memo` with
+    /// push-only modes, or that is fee-sponsored with an `expires` under
+    /// [`FEE_PAYER_MIN_REMAINING_VALIDITY_SECS`](crate::protocol::methods::tempo::FEE_PAYER_MIN_REMAINING_VALIDITY_SECS)
+    /// away or on a handler that cannot sponsor. A server memo's `push` mode
+    /// is dropped without Zones, as the built-in issuance drops it.
+    #[cfg(feature = "tempo")]
+    fn check_tempo_request(&self, challenge: &mut PaymentChallenge) -> Result<()> {
+        use crate::error::MppError;
+        use crate::protocol::methods::tempo::{self, TempoChargeExt};
+        if challenge.method.as_str() != tempo::METHOD_NAME {
+            return Ok(());
+        }
+        let mut request: ChargeRequest = challenge.request.decode()?;
+        request
+            .tempo_method_details()
+            .map_err(|e| MppError::InvalidConfig(format!("Challenge cannot be verified: {e}")))?;
+        tempo::transfers::get_request_transfers(&request)
+            .map_err(|e| MppError::InvalidConfig(format!("Challenge cannot be verified: {e}")))?;
+        let modes = request
+            .method_details
+            .as_ref()
+            .and_then(|details| details.get("supportedModes"))
+            .filter(|modes| !modes.is_null());
+        if let Some(modes) = modes {
+            // A value that is not a list of strings reads as no modes.
+            let modes: Vec<&str> = modes
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|mode| mode.as_str().unwrap_or_default())
+                .collect();
+            validate_charge_modes(&modes)?;
+        }
+        let before = request
+            .method_details
+            .as_ref()
+            .and_then(|details| details.get("supportedModes"))
+            .cloned();
+        tempo::exclude_push_for_server_memo(&mut request)?;
+        let after = request
+            .method_details
+            .as_ref()
+            .and_then(|details| details.get("supportedModes"))
+            .cloned();
+        if after != before {
+            let mut value = challenge.request.decode_value()?;
+            if let (Some(details), Some(modes)) = (
+                value
+                    .get_mut("methodDetails")
+                    .and_then(serde_json::Value::as_object_mut),
+                after,
+            ) {
+                details.insert("supportedModes".into(), modes);
+            }
+            challenge.request = crate::protocol::core::Base64UrlJson::from_value(&value)?;
+        }
+        let sponsored = request
+            .method_details
+            .as_ref()
+            .and_then(|details| details.get("feePayer"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let zero_amount = request.amount_u256().is_ok_and(|amount| amount.is_zero());
+        let pull = request
+            .method_details
+            .as_ref()
+            .and_then(|details| details.get("supportedModes"))
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|modes| modes.iter().any(|mode| mode.as_str() == Some("pull")));
+        if sponsored && !zero_amount && pull && !self.config.can_sponsor {
+            return Err(MppError::InvalidConfig(
+                "methodDetails.feePayer needs a handler with a fee payer or relay".into(),
+            ));
+        }
+        if let Some(expires) = challenge.expires.as_deref() {
+            tempo::ensure_sponsored_expiry_floor(
+                &request,
+                expires,
+                time::OffsetDateTime::now_utc(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Issue a Challenge built for this handler's method as this handler
     /// does its own: stamp its route `opaque` (with a fresh `_mpp_nonce` unless
     /// [`with_nonce(false)`](Mpp::with_nonce)), credential `header` and the Zone
@@ -175,8 +231,9 @@ where
     ///
     /// Returns an error, rather than a Challenge this handler would refuse to
     /// verify, for a Challenge that is not a charge, carries its own `opaque`
-    /// on a handler without one, or does not match the handler's method,
-    /// currencies, recipient, chain or Zones.
+    /// on a handler without one, has a `digest` that is not a SHA-256 body
+    /// digest, does not match the handler's method, currencies, recipient,
+    /// chain or Zones, or is a Tempo charge no Credential could pay.
     #[cfg(any(feature = "tempo", feature = "stripe"))]
     pub fn issue_challenge(&self, mut challenge: PaymentChallenge) -> Result<PaymentChallenge> {
         use crate::error::MppError;
@@ -206,9 +263,17 @@ where
             }
             None => crate::expires::minutes(5),
         });
+        // A digest no body can match would make every Credential fail.
+        if let Some(digest) = challenge.digest.as_deref() {
+            if !crate::body_digest::is_sha256(digest) {
+                return Err(MppError::InvalidConfig(
+                    "digest must be a SHA-256 body digest (sha-256=<base64>): use issue_challenge_with_body".into(),
+                ));
+            }
+        }
         self.pin_request_details(&mut challenge)?;
         #[cfg(feature = "tempo")]
-        check_tempo_request(&challenge)?;
+        self.check_tempo_request(&mut challenge)?;
         #[cfg(feature = "tempo")]
         let expiry_grace = !self.config.zone_credential_grace.is_zero();
         #[cfg(not(feature = "tempo"))]
