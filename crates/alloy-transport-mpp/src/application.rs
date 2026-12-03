@@ -185,17 +185,21 @@ where
 
     async fn connect_inner(&self) -> Result<MppApplicationWs<V>, MppWsError> {
         install_default_crypto_provider();
-        if self.require_https.unwrap_or_else(mpp::https::required) {
-            let url = Url::parse(&self.url).map_err(MppWsError::InvalidUrl)?;
-            if !mpp::https::allows_url(url.scheme(), url.host_str()) {
-                return Err(MppError::Http(format!(
-                    "Refusing to send a payment credential to {}: HTTPS is required.",
-                    url.origin().ascii_serialization()
-                ))
-                .into());
-            }
-        }
         let probe_url = probe_url(&self.url)?;
+        // Check the http(s) probe URL: the probe goes through the environment's proxy,
+        // so the proxy rule must apply to it as it does to plain HTTP requests.
+        if self.require_https.unwrap_or_else(mpp::https::required)
+            && !mpp::https::allows_url(probe_url.scheme(), probe_url.host_str())
+        {
+            return Err(MppError::Http(format!(
+                "Refusing to send a payment credential to {}: HTTPS is required.",
+                Url::parse(&self.url)
+                    .map_err(MppWsError::InvalidUrl)?
+                    .origin()
+                    .ascii_serialization()
+            ))
+            .into());
+        }
         let mut probe_headers = self.headers.clone();
         if let Some(accept) = self.payment_provider.accept_payment_header() {
             probe_headers.insert(
