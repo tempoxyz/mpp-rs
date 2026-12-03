@@ -39,7 +39,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::provider::{ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider};
 use crate::error::MppError;
@@ -137,6 +137,8 @@ impl Requirement {
     /// Fails for another intent, or a request without a decimal `amount` or a
     /// `currency`.
     pub fn from_challenge(challenge: &PaymentChallenge) -> Result<Self, MppError> {
+        #[cfg(test)]
+        tests::NORMALIZED.with(|count| count.set(count.get() + 1));
         let refuse = |reason: &str| refusal(challenge, reason);
         if !challenge
             .intent
@@ -270,19 +272,22 @@ impl SpendingLimits {
     /// [`MppError::InvalidChallenge`] with the reason, as the Tempo provider's own
     /// limits refuse a Challenge.
     pub fn check(&self, challenge: &PaymentChallenge) -> Result<(), MppError> {
-        match self.check_bounds(challenge)? {
-            Some(requirement) => self.run_authorize(&requirement, challenge),
-            None => Ok(()),
-        }
-    }
-
-    /// Every check but `authorize`: the intent, expiry and `max_payment`.
-    /// `None` when no limit is set.
-    fn check_bounds(&self, challenge: &PaymentChallenge) -> Result<Option<Requirement>, MppError> {
         if self.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let requirement = Requirement::from_challenge(challenge)?;
+        self.check_bounds(challenge, &requirement)?;
+        self.run_authorize(&requirement, challenge)
+    }
+
+    /// Every check but `authorize` on `challenge`, whose normalized request
+    /// is `requirement`: the expiry and `max_payment`. The intent was checked
+    /// when it was normalized.
+    fn check_bounds(
+        &self,
+        challenge: &PaymentChallenge,
+        requirement: &Requirement,
+    ) -> Result<(), MppError> {
         if challenge.is_expired() {
             return Err(refusal(challenge, "challenge has expired"));
         }
@@ -290,7 +295,7 @@ impl SpendingLimits {
             // The lowest cap that covers it, whatever the order of the list.
             let cap = limits
                 .iter()
-                .filter(|limit| limit.covers(&requirement))
+                .filter(|limit| limit.covers(requirement))
                 .map(|limit| limit.amount)
                 .min();
             let Some(cap) = cap else {
@@ -309,7 +314,7 @@ impl SpendingLimits {
                 ));
             }
         }
-        Ok(Some(requirement))
+        Ok(())
     }
 
     fn run_authorize(
@@ -346,6 +351,36 @@ impl SpendingLimits {
 pub struct LimitedProvider<P> {
     inner: P,
     limits: SpendingLimits,
+    /// The Challenge last selected or paid and its normalized request, so
+    /// selecting, preparing and paying one Challenge decode its request once.
+    normalized: Arc<Mutex<Option<Normalized>>>,
+}
+
+/// A Challenge's normalized request, with what it was normalized from.
+#[derive(Debug)]
+struct Normalized {
+    method: String,
+    intent: String,
+    request: String,
+    requirement: Requirement,
+}
+
+impl Normalized {
+    fn new(challenge: &PaymentChallenge, requirement: Requirement) -> Self {
+        Self {
+            method: challenge.method.as_str().to_string(),
+            intent: challenge.intent.as_str().to_string(),
+            request: challenge.request.raw().to_string(),
+            requirement,
+        }
+    }
+
+    /// Whether `challenge` normalizes to this, being made of the same terms.
+    fn is_for(&self, challenge: &PaymentChallenge) -> bool {
+        self.request == challenge.request.raw()
+            && self.method == challenge.method.as_str()
+            && self.intent == challenge.intent.as_str()
+    }
 }
 
 impl<P> LimitedProvider<P> {
@@ -354,6 +389,7 @@ impl<P> LimitedProvider<P> {
         Self {
             inner: provider,
             limits,
+            normalized: Arc::default(),
         }
     }
 
@@ -388,10 +424,36 @@ impl<P: PaymentProvider> LimitedProvider<P> {
         if self.inner.resumes_payment(challenge) {
             return resume_only(pay()).await;
         }
-        if let Some(requirement) = self.limits.check_bounds(challenge)? {
-            self.limits.run_authorize(&requirement, challenge)?;
-        }
+        let requirement = self.requirement(challenge)?;
+        self.limits.check_bounds(challenge, &requirement)?;
+        self.limits.run_authorize(&requirement, challenge)?;
         pay().await
+    }
+
+    /// `challenge` normalized, reusing the last normalization of the same
+    /// terms.
+    fn requirement(&self, challenge: &PaymentChallenge) -> Result<Requirement, MppError> {
+        let cached = self
+            .normalized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|normalized| normalized.is_for(challenge))
+            .map(|normalized| normalized.requirement.clone());
+        if let Some(requirement) = cached {
+            return Ok(requirement);
+        }
+        let requirement = Requirement::from_challenge(challenge)?;
+        self.remember(challenge, requirement.clone());
+        Ok(requirement)
+    }
+
+    fn remember(&self, challenge: &PaymentChallenge, requirement: Requirement) {
+        *self
+            .normalized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(Normalized::new(challenge, requirement));
     }
 
     /// Every check but `authorize`, unless paying `challenge` resumes a
@@ -400,7 +462,8 @@ impl<P: PaymentProvider> LimitedProvider<P> {
         if self.limits.is_empty() || self.inner.resumes_payment(challenge) {
             return Ok(());
         }
-        self.limits.check_bounds(challenge).map(drop)
+        let requirement = self.requirement(challenge)?;
+        self.limits.check_bounds(challenge, &requirement)
     }
 }
 
@@ -428,15 +491,36 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         }
         // Only offers the limits allow, in the order given, so the wrapped
         // provider ranks the eligible ones as it would.
+        let mut requirements = Vec::new();
         let eligible = challenges
             .iter()
             .copied()
-            .filter(|challenge| self.check_unless_resumed(challenge).is_ok())
+            .filter(|&challenge| {
+                if self.inner.resumes_payment(challenge) {
+                    return true;
+                }
+                let Ok(requirement) = Requirement::from_challenge(challenge) else {
+                    return false;
+                };
+                let allowed = self.limits.check_bounds(challenge, &requirement).is_ok();
+                if allowed {
+                    requirements.push((challenge, requirement));
+                }
+                allowed
+            })
             .collect::<Vec<_>>();
         if eligible.is_empty() {
             return None;
         }
-        self.inner.select_challenge(&eligible)
+        let selected = self.inner.select_challenge(&eligible)?;
+        // Kept for the selected offer's preparation and payment.
+        if let Some((_, requirement)) = requirements
+            .into_iter()
+            .find(|(challenge, _)| std::ptr::eq(*challenge, selected))
+        {
+            self.remember(selected, requirement);
+        }
+        Some(selected)
     }
 
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
@@ -916,6 +1000,45 @@ mod tests {
                 "{}"
             )
             .is_some());
+    }
+
+    thread_local! {
+        /// How many times this thread normalized a Challenge's request.
+        pub(super) static NORMALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[tokio::test]
+    async fn selecting_preparing_and_paying_normalize_each_offer_once() {
+        let limited = LimitedProvider::new(
+            Recording::default(),
+            SpendingLimits::new().max_payment([AssetLimit::new("tempo", "USD", 1000)]),
+        );
+        let offers = [
+            charge("5000", "USD", "merchant"),
+            charge("1000", "USD", "merchant"),
+        ];
+        NORMALIZED.with(|count| count.set(0));
+        let selected = limited
+            .select_challenge(&offers.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(selected.id, offers[1].id);
+        let prepared = limited
+            .prepare_http_payment_challenge(selected, context())
+            .await
+            .unwrap()
+            .unwrap();
+        limited
+            .pay_with_context(&prepared, context())
+            .await
+            .unwrap();
+        assert_eq!(NORMALIZED.with(std::cell::Cell::get), offers.len());
+
+        // Other terms are normalized and checked again.
+        assert!(limited
+            .pay_with_context(&offers[0], context())
+            .await
+            .is_err());
+        assert_eq!(NORMALIZED.with(std::cell::Cell::get), offers.len() + 1);
     }
 
     #[tokio::test]
