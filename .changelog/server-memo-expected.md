@@ -1,5 +1,5 @@
 ---
-mpp: patch
+mpp: minor
 ---
 
-Fixed Tempo charges whose request sets `methodDetails.memo`: the client pays the primary transfer with exactly that memo instead of an attribution memo, as mppx clients do, and the server matches such pull transactions as the mppx server does. Servers now refuse to issue a server-memo charge unless it is fee-sponsored, has no body digest and sets a 32-byte memo, and an empty memo counts as a server memo everywhere.
+Changed the Tempo client to pay a charge's 32-byte `methodDetails.memo` on the primary transfer in place of the attribution memo, as mppx clients do, so such routes need a server on this release (older servers reject the payment). Servers kept accepting older clients' attribution-memo payments, matched these payments as the mppx server does, and refused to issue a server-memo charge unless it is fee-sponsored, has no body digest and sets a 32-byte memo.

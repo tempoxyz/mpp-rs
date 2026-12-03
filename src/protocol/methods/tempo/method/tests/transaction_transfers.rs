@@ -1218,6 +1218,77 @@ fn test_stock_client_server_memo_transaction_meets_the_verifier() {
     }
 }
 
+/// An older mpp-rs client paid a server-memo Challenge with the Challenge's
+/// attribution memo (with its client ID) in place of the server memo. The
+/// verifier keeps accepting that transaction, sponsored or not and with or
+/// without a body digest, as the mppx server does: it ignores the server
+/// memo and accepts this Challenge's attribution on the primary transfer.
+#[test]
+fn test_older_client_attribution_memo_pays_a_server_memo_charge() {
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let older_client_memo = attribution::encode("challenge-123", "api.example.com", Some("my-app"));
+    for (sponsored, digest) in [
+        (true, None),
+        (true, Some("sha-256=:abc=:")),
+        (false, None),
+        (false, Some("sha-256=:abc=:")),
+    ] {
+        let request = ChargeRequest {
+            amount: "100".into(),
+            currency: format!("{currency:#x}"),
+            recipient: Some(format!("{recipient:#x}")),
+            method_details: Some(serde_json::json!({
+                "chainId": CHAIN_ID,
+                "feePayer": sponsored,
+                "memo": alloy::hex::encode_prefixed([0xab; 32]),
+            })),
+            ..Default::default()
+        };
+        let tx_bytes = encode_signed_tx(
+            vec![tempo_alloy::primitives::transaction::Call {
+                to: TxKind::Call(currency),
+                value: U256::ZERO,
+                input: make_transfer_with_memo_input(recipient, U256::from(100), older_client_memo),
+            }],
+            MAX_FEE_PAYER_GAS_LIMIT,
+        );
+        let result = method.validate_transaction_transfers_with_machine_token(
+            &tx_bytes,
+            currency,
+            &get_request_transfers(&request).unwrap(),
+            CHAIN_ID,
+            TransactionValidationOptions {
+                require_exact_calls: sponsored,
+                challenge_binding: Some(("challenge-123", "api.example.com")),
+                bound_memo_optional: super::super::transaction_credential::bound_memo_optional(
+                    &request, digest,
+                ),
+                ..Default::default()
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "sponsored {sponsored}, digest {digest:?}: {result:?}"
+        );
+        if !sponsored {
+            let result = method.validate_transaction_credential(
+                &alloy::hex::encode_prefixed(&tx_bytes),
+                &request,
+                CHAIN_ID,
+                "challenge-123",
+                "api.example.com",
+                digest,
+            );
+            assert!(result.is_ok(), "digest {digest:?}: {result:?}");
+        }
+    }
+}
+
 /// A `transferWithMemo` call padded past its 100 bytes makes no transfer
 /// the verifier matches, so it neither pays a charge nor slips another
 /// Challenge's attribution memo past a sponsored server-memo pull: the
