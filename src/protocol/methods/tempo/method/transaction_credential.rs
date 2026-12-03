@@ -724,12 +724,16 @@ where
             if let Some((challenge_id, realm)) = plan.challenge_binding {
                 assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
             }
-            // Every memo log, not only the matched ones: a contract the
-            // transaction calls can make a transfer attributed to another
-            // Challenge that no call's calldata shows.
+            // Every memo log of the payment token, not only the matched
+            // ones: a contract the transaction calls can make a transfer
+            // attributed to another Challenge that no call's calldata shows.
             if let Some((challenge_id, realm)) = plan.foreign_attribution {
-                reject_foreign_attribution(&receipt_memos(receipt.logs()), challenge_id, realm)
-                    .map_err(|error| VerificationError::credential_replayed(error.message))?;
+                reject_foreign_attribution(
+                    &receipt_memos(receipt.logs(), currency),
+                    challenge_id,
+                    realm,
+                )
+                .map_err(|error| VerificationError::credential_replayed(error.message))?;
             }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the

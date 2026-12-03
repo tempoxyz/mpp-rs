@@ -527,9 +527,10 @@ fn test_assert_challenge_bound_memo_rejects_conflicting_attribution() {
 }
 
 /// A transfer a contract makes during the transaction shows only in the
-/// receipt's logs, so its memo is read from every memo log, matched or not.
+/// receipt's logs, so its memo is read from every memo log of the payment
+/// token, matched or not. Memo logs from other emitters are skipped.
 #[test]
-fn test_receipt_memos_include_unmatched_memo_logs() {
+fn test_receipt_memos_include_unmatched_memo_logs_of_the_currency() {
     let currency = Address::repeat_byte(0x20);
     let sender = Address::repeat_byte(0x11);
     let server_memo = [0xab; 32];
@@ -548,6 +549,7 @@ fn test_receipt_memos_include_unmatched_memo_logs() {
             U256::from(100u64),
             server_memo,
         ),
+        // A memo log from an unrelated emitter.
         make_transfer_with_memo_log(
             Address::repeat_byte(0x21),
             sender,
@@ -563,7 +565,30 @@ fn test_receipt_memos_include_unmatched_memo_logs() {
     })
     .collect();
 
-    let memos = super::super::receipt_logs::receipt_memos(&logs);
+    let memos = super::super::receipt_logs::receipt_memos(&logs, currency);
+    assert_eq!(memos, vec![server_memo]);
+    assert!(super::super::memo::reject_foreign_attribution(
+        &memos,
+        "challenge-123",
+        "api.example.com"
+    )
+    .is_ok());
+
+    // A nested transfer of the payment token attributed to another Challenge
+    // is still found.
+    let nested: alloy::rpc::types::Log = alloy::rpc::types::Log {
+        inner: serde_json::from_value(make_transfer_with_memo_log(
+            currency,
+            Address::repeat_byte(0x55),
+            Address::repeat_byte(0x44),
+            U256::from(7u64),
+            other,
+        ))
+        .unwrap(),
+        ..Default::default()
+    };
+    let logs = [logs, vec![nested]].concat();
+    let memos = super::super::receipt_logs::receipt_memos(&logs, currency);
     assert_eq!(memos, vec![server_memo, other]);
     assert!(super::super::memo::reject_foreign_attribution(
         &memos,
@@ -571,10 +596,4 @@ fn test_receipt_memos_include_unmatched_memo_logs() {
         "api.example.com"
     )
     .is_err());
-    assert!(super::super::memo::reject_foreign_attribution(
-        &memos[..1],
-        "challenge-123",
-        "api.example.com"
-    )
-    .is_ok());
 }
