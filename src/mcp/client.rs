@@ -121,12 +121,26 @@ pub enum McpClientError<E> {
 pub struct McpPayment<P> {
     provider: P,
     context: PaymentContext,
+    require_https: bool,
 }
 
 impl<P> McpPayment<P> {
     /// Creates payment state for one MCP resource.
     pub fn new(provider: P, context: PaymentContext) -> Self {
-        Self { provider, context }
+        Self {
+            provider,
+            context,
+            require_https: crate::https::required(),
+        }
+    }
+
+    /// Turns HTTPS-only mode on or off. When on, no Challenge is paid for a
+    /// resource whose context URL is a plain `http:` URL outside loopback, and
+    /// an error is returned before anything is signed. Defaults to the
+    /// `MPP_REQUIRE_HTTPS` environment variable; see [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        self.require_https = enabled;
+        self
     }
 
     /// Returns the payment provider.
@@ -199,6 +213,15 @@ where
         &self,
         challenges: &[PaymentChallenge],
     ) -> Result<Option<PaymentChallenge>, MppError> {
+        // Refused before a Challenge is selected, so nothing is signed, as
+        // the HTTP client does in HTTPS-only mode.
+        let url = &self.context.url;
+        if self.require_https && !crate::https::allows_url(url.scheme(), url.host_str()) {
+            return Err(MppError::Http(format!(
+                "Refusing to send a payment credential to {}: HTTPS is required.",
+                url.origin().ascii_serialization()
+            )));
+        }
         let mut preferences = self.context.headers.get_all("accept-payment").iter();
         let first = preferences.next();
         if preferences.next().is_some() {
@@ -361,6 +384,14 @@ impl<C, P> McpClient<C, P> {
             caller,
             payment: McpPayment::new(provider, context),
         }
+    }
+
+    /// Turns HTTPS-only mode on or off, as
+    /// [`McpPayment::with_require_https`] does. Defaults to the
+    /// `MPP_REQUIRE_HTTPS` environment variable; see [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        self.payment = self.payment.with_require_https(enabled);
+        self
     }
 
     /// Returns the wrapped MCP SDK adapter.
@@ -857,6 +888,36 @@ mod tests {
         let session = McpPayment::new(provider.clone(), context);
         assert!(session.prepare(&[challenge()]).await.unwrap().is_none());
         assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn https_only_mode_refuses_to_pay_plain_http_resources() {
+        for (url, require_https, paid) in [
+            ("http://mcp.example.test/mcp", true, false),
+            ("http://mcp.example.test/mcp", false, true),
+            ("https://mcp.example.test/mcp", true, true),
+            ("http://127.0.0.1:8080/mcp", true, true),
+        ] {
+            let caller =
+                TestCaller::new([Err(payment_error(true)), Ok(json!({"content": "paid"}))]);
+            let provider = TestProvider::new();
+            let mut context = context();
+            context.url = url.parse().unwrap();
+            let client = McpClient::new(caller.clone(), provider.clone(), context)
+                .with_require_https(require_https);
+
+            let result = client.call_tool(params()).await;
+
+            assert_eq!(result.is_ok(), paid, "{url} {require_https}");
+            let calls = caller.calls.lock().unwrap();
+            assert_eq!(calls.len(), if paid { 2 } else { 1 }, "{url}");
+            assert!(calls[0]["_meta"].get(CREDENTIAL_META_KEY).is_none());
+            assert_eq!(
+                provider.lifecycle.pays.load(Ordering::SeqCst),
+                usize::from(paid),
+                "{url}"
+            );
+        }
     }
 
     #[tokio::test]
