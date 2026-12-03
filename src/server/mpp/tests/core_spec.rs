@@ -546,7 +546,7 @@ async fn test_issue_challenge_refuses_tempo_details_the_verifier_cannot_pay() {
 
 #[cfg(feature = "tempo")]
 #[tokio::test]
-async fn test_issue_challenge_signs_the_canonical_charge_intent() {
+async fn test_issue_challenge_refuses_a_noncanonical_charge_intent() {
     let mpp = spec_mpp();
     let mut built = PaymentChallenge::new(
         "unsigned",
@@ -560,13 +560,9 @@ async fn test_issue_challenge_signs_the_canonical_charge_intent() {
         }))
         .unwrap(),
     );
+    assert!(mpp.issue_challenge(built.clone()).is_ok());
     // As a template read from JSON keeps it.
     built.intent = serde_json::from_value(serde_json::json!("CHARGE")).unwrap();
     assert_eq!(built.intent.as_str(), "CHARGE");
-    let challenge = mpp.issue_challenge(built).unwrap();
-    assert_eq!(challenge.intent.as_str(), "charge");
-    assert!(challenge.verify(TEST_SECRET));
-    let credential =
-        PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
-    mpp.verify_charge(&credential, "0.10").await.unwrap();
+    assert!(mpp.issue_challenge(built).is_err());
 }

@@ -182,14 +182,14 @@ where
         use crate::error::MppError;
         self.check_secret_key()?;
         // This handler verifies charge Credentials only.
-        if !challenge.intent.is_charge() {
+        // The Tempo verifier compares the intent exactly, so only the
+        // lowercase `charge` is issued.
+        if challenge.intent.as_str() != crate::protocol::intents::INTENT_CHARGE {
             return Err(MppError::InvalidConfig(format!(
                 "issue_challenge issues charge Challenges only, not intent '{}'",
                 challenge.intent
             )));
         }
-        // Sign the canonical intent: the Tempo verifier compares it exactly.
-        challenge.intent = crate::protocol::intents::INTENT_CHARGE.into();
         #[cfg(feature = "tempo")]
         self.ensure_charge_store()?;
         // Verification compares the echoed opaque with the route's alone.
