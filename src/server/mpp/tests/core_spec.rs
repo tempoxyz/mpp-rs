@@ -450,3 +450,35 @@ fn test_issue_challenge_refuses_a_challenge_its_handler_rejects() {
         .issue_challenge(built("charge", serde_json::Value::Null))
         .is_err());
 }
+
+#[cfg(feature = "tempo")]
+#[test]
+fn test_issue_challenge_refuses_zones_the_handler_does_not_list() {
+    use crate::protocol::methods::tempo::zone::Zones;
+
+    let mpp = success_mpp_from(
+        offers_builder()
+            .chain_id(CHAIN_ID)
+            .zones(Zones::ids([3]).unwrap()),
+    );
+    let built = |zones: serde_json::Value| {
+        let mut request = serde_json::to_value(
+            mpp.expected_charge_request("0.10", crate::server::ChargeOptions::default())
+                .unwrap(),
+        )
+        .unwrap();
+        request["methodDetails"]["zones"] = zones;
+        PaymentChallenge::new(
+            "unsigned",
+            "api.example.com",
+            "tempo",
+            "charge",
+            Base64UrlJson::from_value(&request).unwrap(),
+        )
+    };
+    assert!(mpp.issue_challenge(built(serde_json::json!([3]))).is_ok());
+    assert!(mpp.issue_challenge(built(serde_json::json!([4]))).is_err());
+    assert!(mpp
+        .issue_challenge(built(serde_json::json!([3, 4])))
+        .is_err());
+}

@@ -255,6 +255,31 @@ where
                 "methodDetails.zones cannot be issued for a method that does not verify Zone credentials".into(),
             ));
         }
+        // Unbound verification takes a Zone Credential only from a Zone the
+        // handler lists, so offer no others.
+        #[cfg(feature = "tempo")]
+        {
+            use crate::protocol::methods::tempo::zone::Zones;
+            let parse =
+                |zones: &serde_json::Value| serde_json::from_value::<Zones>(zones.clone()).ok();
+            if let Some(Zones::Ids(ids)) = zones.and_then(parse) {
+                let offered = request
+                    .get("methodDetails")
+                    .and_then(|details| details.get("zones"))
+                    .filter(|zones| !zones.is_null());
+                if let Some(offered) = offered {
+                    let listed = matches!(
+                        parse(offered),
+                        Some(Zones::Ids(ref offered)) if offered.iter().all(|id| ids.contains(id))
+                    );
+                    if !listed {
+                        return Err(crate::error::MppError::InvalidConfig(
+                            "methodDetails.zones offers Zones this handler does not accept".into(),
+                        ));
+                    }
+                }
+            }
+        }
         if changed {
             challenge.request = crate::protocol::core::Base64UrlJson::from_value(&request)?;
         }
