@@ -342,3 +342,111 @@ async fn test_issue_challenge_with_body_binds_the_body_digest() {
         .await
         .is_ok());
 }
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_issue_challenge_gives_a_custom_challenge_the_handlers_terms() {
+    use crate::protocol::core::expiry_grace::has_expiry_grace;
+    use crate::protocol::methods::tempo::zone::Zones;
+
+    let mpp = success_mpp_from(
+        offers_builder()
+            .chain_id(CHAIN_ID)
+            .zones(Zones::ids([3]).unwrap())
+            .zone_credential_grace(std::time::Duration::from_secs(60)),
+    );
+    // A request built without the handler's chainId and Zones.
+    let mut request = serde_json::to_value(
+        mpp.expected_charge_request("0.10", crate::server::ChargeOptions::default())
+            .unwrap(),
+    )
+    .unwrap();
+    let details = request["methodDetails"].as_object_mut().unwrap();
+    details.remove("chainId");
+    details.remove("zones");
+    let built = PaymentChallenge::new(
+        "unsigned",
+        "other.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&request).unwrap(),
+    );
+    let challenge = mpp.issue_challenge(built).unwrap();
+    assert_eq!(challenge.realm, mpp.realm());
+    assert!(challenge.expires.is_some());
+    let issued = challenge.request.decode_value().unwrap();
+    assert_eq!(issued["methodDetails"]["chainId"], CHAIN_ID);
+    assert_eq!(issued["methodDetails"]["zones"], serde_json::json!([3]));
+    assert!(has_expiry_grace(challenge.opaque.as_ref()));
+    let credential =
+        PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+    mpp.verify_charge(&credential, "0.10").await.unwrap();
+}
+
+#[cfg(feature = "tempo")]
+#[test]
+fn test_issue_challenge_refuses_a_challenge_its_handler_rejects() {
+    let request = |details: serde_json::Value| {
+        let mut request = serde_json::json!({
+            "amount": "100000",
+            "currency": "0x20c0000000000000000000000000000000000000",
+            "recipient": TEST_RECIPIENT,
+        });
+        if !details.is_null() {
+            request["methodDetails"] = details;
+        }
+        Base64UrlJson::from_value(&request).unwrap()
+    };
+    let built = |intent: &str, details: serde_json::Value| {
+        PaymentChallenge::new(
+            "unsigned",
+            "api.example.com",
+            "tempo",
+            intent,
+            request(details),
+        )
+    };
+    let mpp = spec_mpp();
+    assert!(mpp
+        .issue_challenge(built("charge", serde_json::Value::Null))
+        .is_ok());
+
+    // Its own opaque, which verification compares with the route's (none).
+    let mut own_opaque = built("charge", serde_json::Value::Null);
+    own_opaque.opaque =
+        Some(Base64UrlJson::from_value(&serde_json::json!({"order": "42"})).unwrap());
+    assert!(mpp.issue_challenge(own_opaque).is_err());
+    // A session, which charge verification refuses.
+    assert!(mpp
+        .issue_challenge(built("session", serde_json::Value::Null))
+        .is_err());
+    assert!(mpp
+        .issue_challenge_with_body(built("session", serde_json::Value::Null), b"{}")
+        .is_err());
+    // An expiry that is not a timestamp.
+    let mut invalid = built("charge", serde_json::Value::Null);
+    invalid.expires = Some("2025-02-30T12:00:00Z".into());
+    assert!(mpp.issue_challenge(invalid).is_err());
+    // Another recipient.
+    let mut other = built("charge", serde_json::Value::Null);
+    other.request = Base64UrlJson::from_value(&serde_json::json!({
+        "amount": "100000",
+        "currency": "0x20c0000000000000000000000000000000000000",
+        "recipient": "0x0000000000000000000000000000000000000001",
+    }))
+    .unwrap();
+    assert!(mpp.issue_challenge(other).is_err());
+    // Zones for a method that does not verify Zone Credentials.
+    let mut relayed = spec_mpp();
+    std::sync::Arc::make_mut(&mut relayed.config).relay = true;
+    assert!(relayed
+        .issue_challenge(built("charge", serde_json::json!({ "zones": [3] })))
+        .is_err());
+    // A handler that refuses charges.
+    let mut refusing = spec_mpp();
+    std::sync::Arc::make_mut(&mut refusing.config).charge_store_refusal =
+        Some("default store".into());
+    assert!(refusing
+        .issue_challenge(built("charge", serde_json::Value::Null))
+        .is_err());
+}

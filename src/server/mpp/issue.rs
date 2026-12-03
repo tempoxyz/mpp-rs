@@ -128,18 +128,59 @@ where
 
     /// Issue a Challenge built for this handler's method as this handler
     /// does its own: stamp its route `opaque` (with a fresh `_mpp_nonce` unless
-    /// [`with_nonce(false)`](Mpp::with_nonce)) and credential `header` onto
-    /// `challenge`, and sign its id with the handler's secret key.
+    /// [`with_nonce(false)`](Mpp::with_nonce)), credential `header` and the Zone
+    /// expiry grace marker onto `challenge`, and sign its id with the handler's
+    /// secret key.
     ///
     /// Use it for a custom [`ChargeMethod`] whose request the charge helpers
     /// cannot build, so each `402` still carries a fresh Challenge, as mppx's
-    /// `challengeNonce` does. The challenge's realm, method, intent, request,
-    /// expiry, description and digest are kept; a route `opaque` set with
+    /// `challengeNonce` does. The Challenge takes the handler's realm, an
+    /// `expires` five minutes out when it has none, and the handler's pinned
+    /// `chainId` and Zones in `methodDetails` when it lacks them, as
+    /// `charge_challenge_with_options` does; its method, intent, request,
+    /// description and digest are kept. A route `opaque` set with
     /// [`with_opaque`](Mpp::with_opaque) replaces the challenge's own.
+    ///
+    /// Returns an error, rather than a Challenge this handler would refuse to
+    /// verify, for a Challenge that is not a charge, carries its own `opaque`
+    /// on a handler without one, or does not match the handler's method,
+    /// currencies, recipient, chain or Zones.
     #[cfg(any(feature = "tempo", feature = "stripe"))]
     pub fn issue_challenge(&self, mut challenge: PaymentChallenge) -> Result<PaymentChallenge> {
+        use crate::error::MppError;
         self.check_secret_key()?;
-        let opaque = self.config.opaque.clone().or(challenge.opaque.take());
+        // This handler verifies charge Credentials only.
+        if !challenge.intent.is_charge() {
+            return Err(MppError::InvalidConfig(format!(
+                "issue_challenge issues charge Challenges only, not intent '{}'",
+                challenge.intent
+            )));
+        }
+        #[cfg(feature = "tempo")]
+        self.ensure_charge_store()?;
+        // Verification compares the echoed opaque with the route's alone.
+        if self.config.opaque.is_none() && challenge.opaque.is_some() {
+            return Err(MppError::InvalidConfig(
+                "a Challenge's own opaque needs with_opaque(...): verification compares it with the route's".into(),
+            ));
+        }
+        challenge.realm = self.config.realm.clone();
+        challenge.expires = Some(match challenge.expires.take() {
+            Some(expires) => {
+                crate::expires::ensure_verifiable(&expires)?;
+                expires
+            }
+            None => crate::expires::minutes(5),
+        });
+        self.pin_request_details(&mut challenge)?;
+        #[cfg(feature = "tempo")]
+        let expiry_grace = !self.config.zone_credential_grace.is_zero();
+        #[cfg(not(feature = "tempo"))]
+        let expiry_grace = false;
+        let opaque = crate::protocol::core::expiry_grace::with_expiry_grace(
+            self.config.opaque.as_ref(),
+            expiry_grace,
+        );
         challenge.opaque = if self.config.nonce {
             with_nonce(opaque)?
         } else {
@@ -157,7 +198,67 @@ where
             challenge.opaque.as_ref().map(|o| o.raw()),
             challenge.header.as_deref(),
         );
+        // Check the Challenge the way verification checks its Credential.
+        let request: ChargeRequest = challenge.request.decode()?;
+        let credential = crate::protocol::core::PaymentCredential::new(
+            challenge.to_echo(),
+            crate::protocol::core::PaymentPayload::hash("0x"),
+        );
+        self.verify_pinned_fields(&credential, &request, false)
+            .map_err(|e| MppError::InvalidConfig(format!("Challenge cannot be verified: {e}")))?;
         Ok(challenge)
+    }
+
+    /// Add the handler's pinned `chainId` and Zones to a caller-built
+    /// Challenge's `methodDetails` when it lacks them, and refuse Zones a
+    /// relay or a method that does not verify Zone Credentials would take, as
+    /// [`charge_challenge_with_options`](Self::charge_challenge_with_options)
+    /// does.
+    #[cfg(any(feature = "tempo", feature = "stripe"))]
+    fn pin_request_details(&self, challenge: &mut PaymentChallenge) -> Result<()> {
+        #[cfg(feature = "tempo")]
+        let zones = self.config.zones.as_ref();
+        #[cfg(not(feature = "tempo"))]
+        let zones: Option<&serde_json::Value> = None;
+        let mut request = challenge.request.decode_value()?;
+        let mut changed = false;
+        if self.config.chain_id.is_some() || zones.is_some() {
+            let Some(object) = request.as_object_mut() else {
+                return Ok(());
+            };
+            let details = object
+                .entry("methodDetails")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(details) = details.as_object_mut() {
+                if let Some(chain_id) = self.config.chain_id {
+                    if !details.contains_key("chainId") {
+                        details.insert("chainId".into(), serde_json::json!(chain_id));
+                        changed = true;
+                    }
+                }
+                if let Some(zones) = zones {
+                    if !details.contains_key("zones") {
+                        details.insert("zones".into(), zones.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "tempo")]
+        if self.config.relay
+            && request
+                .get("methodDetails")
+                .and_then(|details| details.get("zones"))
+                .is_some_and(|zones| !zones.is_null())
+        {
+            return Err(crate::error::MppError::InvalidConfig(
+                "methodDetails.zones cannot be issued for a method that does not verify Zone credentials".into(),
+            ));
+        }
+        if changed {
+            challenge.request = crate::protocol::core::Base64UrlJson::from_value(&request)?;
+        }
+        Ok(())
     }
 
     /// [`issue_challenge`](Self::issue_challenge) bound to the request body: the
