@@ -345,20 +345,26 @@ where
     }
 
     /// Whether the credential's challenge ID is this handler's HMAC over the
-    /// echoed challenge, i.e. this handler issued it.
+    /// echoed challenge, under its current or a previous secret key, i.e.
+    /// this handler issued it.
     fn issued_challenge(&self, credential: &PaymentCredential) -> bool {
-        let expected_id = crate::protocol::core::compute_challenge_id_with_header(
-            &self.config.secret_key,
-            &self.config.realm,
-            credential.challenge.method.as_str(),
-            credential.challenge.intent.as_str(),
-            credential.challenge.request.raw(),
-            credential.challenge.expires.as_deref(),
-            credential.challenge.digest.as_deref(),
-            credential.challenge.opaque.as_ref().map(|o| o.raw()),
-            credential.challenge.header.as_deref(),
-        );
-        crate::protocol::core::constant_time_eq(&credential.challenge.id, &expected_id)
+        // Every key is tried, so the time taken does not say which one matched.
+        self.verification_secret_keys()
+            .fold(false, |issued, secret_key| {
+                let expected_id = crate::protocol::core::compute_challenge_id_with_header(
+                    secret_key,
+                    &self.config.realm,
+                    credential.challenge.method.as_str(),
+                    credential.challenge.intent.as_str(),
+                    credential.challenge.request.raw(),
+                    credential.challenge.expires.as_deref(),
+                    credential.challenge.digest.as_deref(),
+                    credential.challenge.opaque.as_ref().map(|o| o.raw()),
+                    credential.challenge.header.as_deref(),
+                );
+                crate::protocol::core::constant_time_eq(&credential.challenge.id, &expected_id)
+                    | issued
+            })
     }
 
     /// Whether this handler issued the credential's challenge for a route

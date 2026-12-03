@@ -523,7 +523,14 @@ where
                 Some(true) => self.config.can_sponsor,
                 None => self.config.fee_payer,
             };
-            if sponsored {
+            // A charge that excludes pull is paid by a transaction the payer
+            // broadcasts (a hash or a Zone withdrawal), never co-signed, and a
+            // hash is refused for a sponsored charge (req-tempo-charge-031):
+            // advertising sponsorship there would leave it payable by no hash.
+            let pull_allowed = options
+                .supported_modes
+                .is_none_or(|modes| modes.contains(&"pull"));
+            if sponsored && pull_allowed {
                 details.insert("feePayer".into(), serde_json::json!(true));
             }
             if self.config.machine_token_enabled {

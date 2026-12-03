@@ -114,6 +114,14 @@ fn test_ensure_submission_mode_allowed() {
             &hash,
             Some(HASH_UNSUPPORTED),
         ),
+        // A fee-sponsored charge takes only transaction credentials.
+        (
+            serde_json::json!({ "feePayer": true, "supportedModes": ["pull", "push"] }),
+            &hash,
+            Some("Hash credentials are not supported for a fee-sponsored challenge."),
+        ),
+        (serde_json::json!({ "feePayer": true }), &transaction, None),
+        (serde_json::json!({ "feePayer": false }), &hash, None),
         // Zero-amount proofs ignore the submission mode.
         (
             serde_json::json!({ "supportedModes": ["pull"] }),
