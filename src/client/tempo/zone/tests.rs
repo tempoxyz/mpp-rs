@@ -2542,6 +2542,52 @@ async fn test_unsent_withdrawal_is_not_resumed() {
 }
 
 #[tokio::test]
+async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
+    let (provider, sent, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    let challenge = challenge_with(json!({}), expires_in(600));
+    let signer = TempoPrimitiveSigner::from(payer());
+    let signing_mode = TempoSigningMode::Direct;
+    // A replacement withdrawal stored, and not yet sent, after a retry found a
+    // sent one and skipped its spending checks.
+    let entry = Arc::new(PendingWithdrawal {
+        challenge: challenge.clone(),
+        origin: Some("https://api.example.com".into()),
+        terms: zone.terms_key(&challenge, &signer, &signing_mode),
+        request: OnceCell::new(),
+        derived: Mutex::default(),
+        redeemed_late: Mutex::default(),
+        waiters: Default::default(),
+        sending: Default::default(),
+        settlement_cursor: Mutex::default(),
+    });
+    zone.pending.lock().unwrap().insert(
+        zone.pending_key(&challenge, &signer, &signing_mode),
+        entry.clone(),
+    );
+    let error = resume_only(
+        provider.pay_with_context(&challenge, context_for("https://api.example.com/paid")),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MppError::InvalidChallenge { .. }),
+        "{error}"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+    // The payment that stored it still owns it.
+    assert!(Arc::ptr_eq(
+        zone.pending
+            .lock()
+            .unwrap()
+            .get(&zone.pending_key(&challenge, &signer, &signing_mode))
+            .unwrap(),
+        &entry
+    ));
+    assert_eq!(entry.waiters.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
     let (provider, sent, _) = resumable_provider().await;
     let origin = "https://api.example.com/paid";

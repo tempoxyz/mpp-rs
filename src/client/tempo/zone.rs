@@ -714,6 +714,14 @@ impl TempoZone {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match self.find_pending_in(&mut pending, challenge, signer, signing_mode)? {
                 Some((key, entry)) => {
+                    // A payment that may only resume joins a withdrawal that
+                    // was sent: the one checked earlier may have been replaced
+                    // by one that is not sent yet, which is a new payment.
+                    if !entry.request.initialized()
+                        && !entry.sending.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        ensure_not_resume_only(challenge)?;
+                    }
                     let waiting = Waiting::new(&entry);
                     (key, entry, waiting, false)
                 }
