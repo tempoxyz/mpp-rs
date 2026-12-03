@@ -102,7 +102,7 @@ where
     ///
     /// `bound` says whether the caller already compared the credential's
     /// request with the route's expected request.
-    fn verify_pinned_fields(
+    pub(super) fn verify_pinned_fields(
         &self,
         credential: &PaymentCredential,
         request: &ChargeRequest,

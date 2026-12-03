@@ -216,7 +216,7 @@ pub fn with_private_cache_control(value: Option<&str>) -> String {
 /// Like mppx, this checks the form only, not the calendar, so a value such as
 /// `2025-02-30T12:00:00Z` parses. Expiry checks still parse the value and
 /// treat one they cannot read as expired.
-fn is_iso8601_timestamp(s: &str) -> bool {
+pub(crate) fn is_iso8601_timestamp(s: &str) -> bool {
     fn digits(bytes: &[u8]) -> bool {
         !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
     }

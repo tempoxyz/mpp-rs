@@ -71,9 +71,37 @@ pub fn normalize(digest: &str) -> Option<BodyDigest> {
     Some(format!("sha-256=:{hash}:"))
 }
 
+/// Whether `digest` has the shape of a SHA-256 body digest that some body
+/// could match: `sha-256=` followed by the base64 of 32 bytes, bare or in
+/// the RFC 9530 byte-sequence form, padded or not.
+pub(crate) fn is_sha256(digest: &str) -> bool {
+    normalize(digest).is_some_and(|digest| {
+        let hash = &digest["sha-256=:".len()..digest.len() - 1];
+        STANDARD.decode(hash).is_ok_and(|bytes| bytes.len() == 32)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_sha256() {
+        let hash = compute_hash(b"hello");
+        assert!(is_sha256(&compute(b"hello")));
+        assert!(is_sha256(&format!("sha-256={hash}")));
+        assert!(is_sha256(&format!("sha-256=:{hash}:")));
+        assert!(is_sha256(&format!(
+            "sha-256=:{}:",
+            hash.trim_end_matches('=')
+        )));
+        assert!(!is_sha256("sha-256=abc123"));
+        assert!(!is_sha256("sha-512=abc123"));
+        assert!(!is_sha256(&format!(
+            "sha-256={}",
+            STANDARD.encode([0u8; 31])
+        )));
+    }
 
     #[test]
     fn test_compute() {

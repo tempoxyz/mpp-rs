@@ -221,7 +221,7 @@ pub const FEE_PAYER_MIN_REMAINING_VALIDITY_SECS: u64 = 15;
 /// Reject issuing a fee-sponsored charge challenge that expires less than
 /// [`FEE_PAYER_MIN_REMAINING_VALIDITY_SECS`] after `now`: no client could pay
 /// it before the sponsor's remaining-validity floor rejects the transaction.
-fn ensure_sponsored_expiry_floor(
+pub(crate) fn ensure_sponsored_expiry_floor(
     request: &crate::protocol::intents::ChargeRequest,
     expires: &str,
     now: time::OffsetDateTime,
@@ -274,7 +274,7 @@ fn ensure_sponsored_expiry_floor(
 /// not send and servers must reject for a sponsored charge
 /// (req-tempo-charge-031), so no client could pay it. Handler issuance leaves
 /// `feePayer` out of push-only routes; this catches a request built by hand.
-fn refuse_sponsored_hash_only(
+pub(crate) fn refuse_sponsored_hash_only(
     request: &crate::protocol::intents::ChargeRequest,
 ) -> crate::error::Result<()> {
     if request
@@ -324,7 +324,7 @@ fn refuse_sponsored_hash_only(
 /// `push` mode with a `zone` Credential, which a memo doesn't rule out. It
 /// must still offer `pull`, for payers without the Zone (and for splits,
 /// which no Zone withdrawal pays).
-fn exclude_push_for_server_memo(
+pub(crate) fn exclude_push_for_server_memo(
     request: &mut crate::protocol::intents::ChargeRequest,
 ) -> crate::error::Result<()> {
     if request
