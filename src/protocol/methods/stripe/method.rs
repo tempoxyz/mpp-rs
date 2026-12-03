@@ -221,7 +221,13 @@ impl ChargeMethodTrait for ChargeMethod {
                 .and_then(|details| details.get(key))
                 .filter(|value| !value.is_null())
         }
-        if detail(request, "networkId") != detail(expected, "networkId") {
+        // A caller-built expected request may leave networkId unset; every
+        // Challenge this method issues carries its own Business Network, so
+        // compare against that, as the Tempo Zones check defaults to the
+        // handler's config.
+        let own_network = serde_json::Value::String(self.network_id.clone());
+        let expected_network = detail(expected, "networkId").unwrap_or(&own_network);
+        if detail(request, "networkId") != Some(expected_network) {
             return Err(VerificationError::invalid_challenge(
                 "credential networkId does not match this route's requirements",
             ));

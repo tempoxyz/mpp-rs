@@ -165,6 +165,39 @@ fn test_stripe_composed_twin_offers_dispatch_by_metadata() {
 
 #[cfg(feature = "stripe")]
 #[test]
+fn test_stripe_caller_built_expected_request_defaults_to_own_network() {
+    use crate::protocol::traits::ChargeMethod as _;
+
+    let mpp = test_stripe_mpp();
+    // A hand-built expected request with no methodDetails.
+    let expected = ChargeRequest {
+        amount: "100".into(),
+        currency: "usd".into(),
+        ..Default::default()
+    };
+    let issued = |network: &str| ChargeRequest {
+        amount: "100".into(),
+        currency: "usd".into(),
+        method_details: Some(serde_json::json!({
+            "networkId": network,
+            "paymentMethodTypes": ["card"],
+        })),
+        ..Default::default()
+    };
+
+    assert!(mpp
+        .method
+        .validate_expected_request(&issued("test-net"), &expected)
+        .is_ok());
+    let err = mpp
+        .method
+        .validate_expected_request(&issued("other-net"), &expected)
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+}
+
+#[cfg(feature = "stripe")]
+#[test]
 fn test_stripe_expected_request_binds_network_and_metadata() {
     use crate::protocol::traits::ChargeMethod as _;
 
