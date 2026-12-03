@@ -914,11 +914,9 @@ impl IdentityRejection {
     ///
     /// A 403's body is an RFC 9457 Problem Details object of type
     /// [`ACCESS_DENIED_TYPE`] whose `detail` is the reason, as mppx's
-    /// `Identity.Server.toResponse` does. A request-stage rejection's `detail`
-    /// adds that no payment was settled. A payment-stage rejection always
-    /// answers a paid retry, whose client may have pushed the payment before
-    /// sending its Credential, so it claims nothing about settlement. Other
-    /// codes keep the reason as a plain-text body.
+    /// `Identity.Server.toResponse` does. Unlike mppx, neither rejection stage
+    /// claims anything about settlement: a client may have pushed a payment
+    /// before either check runs. Other codes keep the reason as a plain-text body.
     pub fn into_response(self) -> http_types::Response<String> {
         let code = self.rejection.status.code();
         let reason = self.rejection.reason;
@@ -928,15 +926,7 @@ impl IdentityRejection {
                 "type": ACCESS_DENIED_TYPE,
                 "title": "Access Denied",
                 "status": code.as_u16(),
-                "detail": format!(
-                    "{reason}{}{}",
-                    if ends_sentence { "" } else { "." },
-                    if self.stage == RejectionStage::Request {
-                        " No payment was settled."
-                    } else {
-                        ""
-                    },
-                ),
+                "detail": format!("{reason}{}", if ends_sentence { "" } else { "." }),
             });
             (problem.to_string(), "application/problem+json")
         } else {
@@ -945,9 +935,9 @@ impl IdentityRejection {
         let mut response = http_types::Response::new(body);
         *response.status_mut() = code;
         *response.headers_mut() = self.rejection.headers;
-        // The body is built here, so a verifier's Content-Length no longer
-        // describes it.
+        // The HTTP stack frames the body built here, not the verifier's body.
         response.headers_mut().remove(header::CONTENT_LENGTH);
+        response.headers_mut().remove(header::TRANSFER_ENCODING);
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
