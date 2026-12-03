@@ -140,14 +140,16 @@ impl IntentName {
         &self.0
     }
 
-    /// Check if this is the "charge" intent.
+    /// Check if this is the "charge" intent. Intents are case-sensitive, as
+    /// in mppx: a Challenge for "Charge" is not a charge.
     pub fn is_charge(&self) -> bool {
-        self.0.eq_ignore_ascii_case("charge")
+        self.0 == "charge"
     }
 
-    /// Check if this is the "session" intent.
+    /// Check if this is the "session" intent. Intents are case-sensitive, as
+    /// in mppx.
     pub fn is_session(&self) -> bool {
-        self.0.eq_ignore_ascii_case("session")
+        self.0 == "session"
     }
 }
 
@@ -464,6 +466,13 @@ mod tests {
         let intent2 = IntentName::new("SESSION");
         assert!(intent2.is_session());
         assert_eq!(intent2.as_str(), "session");
+    }
+
+    #[test]
+    fn test_wire_intents_are_case_sensitive() {
+        assert!(!IntentName::from_wire("Charge").is_charge());
+        assert!(!IntentName::from_wire("SESSION").is_session());
+        assert!(IntentName::from_wire("charge").is_charge());
     }
 
     #[test]

@@ -419,13 +419,20 @@ fn read_challenge_flagged(tokens: &mut Tokenizer<'_>) -> Result<(PaymentChalleng
             )));
         }
         // Checked after the length and duplicate checks, which reject cheaply.
-        // An empty unquoted value is still read as "", as mppx reads it.
-        if !tokens.quoted() && !value.is_empty() && !is_token(&value) {
+        // token = 1*tchar, so an empty unquoted value is rejected, as mppx does.
+        if !tokens.quoted() && !is_token(&value) {
             return Err(MppError::invalid_challenge_reason(
                 "Invalid auth-param value: expected a token or quoted-string",
             ));
         }
         params.insert(key, value.into_owned());
+    }
+    // A value ends at OWS, then a comma or the end of the field, as in mppx:
+    // text after a closing quote is not another auth-param or challenge.
+    if !params.is_empty() && tokens.followed_without_comma() {
+        return Err(MppError::invalid_challenge_reason(
+            "Expected ',' after auth-param",
+        ));
     }
 
     let id = require_param!(params, "id").clone();
@@ -2152,17 +2159,41 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_www_authenticate_keeps_empty_trailing_param() {
-        for tail in ["description=", "description=,", "description=,\t"] {
+    fn test_parse_www_authenticate_rejects_empty_unquoted_value() {
+        for tail in [
+            "description=",
+            "description=,",
+            "description=,\t",
+            "ext=, digest=\"x\"",
+        ] {
             let header = format!(
                 r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30", {tail}"#
             );
-            let single = parse_www_authenticate(&header).unwrap();
-            assert_eq!(single.description.as_deref(), Some(""), "{header:?}");
+            assert!(parse_www_authenticate(&header).is_err(), "{header:?}");
             let all = parse_www_authenticate_all([header.as_str()]);
-            let listed = all[0].as_ref().unwrap();
-            assert_eq!(listed.description.as_deref(), Some(""), "{header:?}");
+            assert!(all[0].is_err(), "{header:?}");
         }
+        let quoted = r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30", description="""#;
+        assert_eq!(
+            parse_www_authenticate(quoted)
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_rejects_text_after_last_quote() {
+        for header in [
+            r#"Payment id="abc", method="tempo", intent="charge", request="e30", realm="api"x.example.com""#,
+            r#"Payment id="abc", method="tempo", intent="charge", request="e30", realm="api" x"#,
+        ] {
+            assert!(parse_www_authenticate(header).is_err(), "{header:?}");
+        }
+        // Another challenge after a comma is still read.
+        let two = r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30", Basic realm="x""#;
+        assert!(parse_www_authenticate_all([two])[0].is_ok());
     }
 
     #[test]

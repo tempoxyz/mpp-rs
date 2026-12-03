@@ -47,6 +47,7 @@ pub struct StripeBuilder {
     pub(crate) request_realm_default: bool,
     pub(crate) trusted_request_hosts: Vec<String>,
     pub(crate) hmac_secret_key: Option<String>,
+    pub(crate) previous_secret_keys: Vec<String>,
     pub(crate) stripe_api_base: Option<String>,
     pub(crate) requires_auth: bool,
 }
@@ -77,6 +78,22 @@ impl StripeBuilder {
     /// rejects shorter keys.
     pub fn secret_key(mut self, key: &str) -> Self {
         self.hmac_secret_key = Some(key.to_string());
+        self
+    }
+
+    /// Keep verifying challenges signed with secret keys a rotation retired
+    /// (default: none).
+    ///
+    /// Challenges are issued with [`secret_key`](Self::secret_key) and
+    /// verified against it and these keys, so challenges issued before the
+    /// rotation stay valid until they expire. Each key must be at least 32
+    /// bytes.
+    pub fn previous_secret_keys<I, K>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<String>,
+    {
+        self.previous_secret_keys = keys.into_iter().map(Into::into).collect();
         self
     }
 
@@ -129,6 +146,7 @@ pub fn stripe(config: StripeConfig<'_>) -> StripeBuilder {
         request_realm_default: super::mpp::request_realm_default(),
         trusted_request_hosts: Vec::new(),
         hmac_secret_key: None,
+        previous_secret_keys: Vec::new(),
         stripe_api_base: None,
         requires_auth: false,
     }
