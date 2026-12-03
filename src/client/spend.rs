@@ -433,19 +433,22 @@ impl<P: PaymentProvider> LimitedProvider<P> {
     /// `challenge` normalized, reusing the last normalization of the same
     /// terms.
     fn requirement(&self, challenge: &PaymentChallenge) -> Result<Requirement, MppError> {
-        let cached = self
-            .normalized
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|normalized| normalized.is_for(challenge))
-            .map(|normalized| normalized.requirement.clone());
-        if let Some(requirement) = cached {
+        if let Some(requirement) = self.cached(challenge) {
             return Ok(requirement);
         }
         let requirement = Requirement::from_challenge(challenge)?;
         self.remember(challenge, requirement.clone());
         Ok(requirement)
+    }
+
+    /// The last normalization, when it was of `challenge`'s terms.
+    fn cached(&self, challenge: &PaymentChallenge) -> Option<Requirement> {
+        self.normalized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|normalized| normalized.is_for(challenge))
+            .map(|normalized| normalized.requirement.clone())
     }
 
     fn remember(&self, challenge: &PaymentChallenge, requirement: Requirement) {
@@ -499,8 +502,14 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
                 if self.inner.resumes_payment(challenge) {
                     return true;
                 }
-                let Ok(requirement) = Requirement::from_challenge(challenge) else {
-                    return false;
+                // The flow selects the prepared Challenge again: reuse its
+                // normalization rather than decoding its request a second time.
+                let requirement = match self.cached(challenge) {
+                    Some(requirement) => requirement,
+                    None => match Requirement::from_challenge(challenge) {
+                        Ok(requirement) => requirement,
+                        Err(_) => return false,
+                    },
                 };
                 let allowed = self.limits.check_bounds(challenge, &requirement).is_ok();
                 if allowed {
@@ -1027,6 +1036,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The flow selects the prepared Challenge again before paying it.
+        assert!(limited.select_challenge(&[&prepared]).is_some());
         limited
             .pay_with_context(&prepared, context())
             .await
