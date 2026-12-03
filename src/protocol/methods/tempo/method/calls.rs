@@ -109,6 +109,20 @@ impl<'a> PaymentCalls<'a> {
     pub(super) fn transfer_effects(&self) -> Vec<TransferEffect> {
         self.transfers.iter().filter_map(transfer_effect).collect()
     }
+
+    /// The memo word of every `transferWithMemo` call, including calls whose
+    /// calldata is longer than the ABI encoding: the token decodes those too,
+    /// so their memo still reaches the chain.
+    pub(super) fn transfer_memos(&self) -> Vec<[u8; 32]> {
+        self.transfers
+            .iter()
+            .filter(|call| {
+                call_selector(&call.input) == Some(TRANSFER_WITH_MEMO_SELECTOR)
+                    && call.input.len() >= 100
+            })
+            .map(|call| B256::from_slice(&call.input[68..100]).0)
+            .collect()
+    }
 }
 
 fn transfer_effect(call: &Call) -> Option<TransferEffect> {

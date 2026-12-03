@@ -357,13 +357,10 @@ where
         // same transaction attributed to another Challenge could let that
         // Challenge count this payment too, and receipt matching may pick a
         // different transfer of the same amount than call matching did.
+        // Padded calls count too: they match no expected transfer, but the
+        // token still transfers with their memo.
         if let Some((challenge_id, realm)) = foreign_attribution {
-            let effects = calls.transfer_effects();
-            reject_foreign_attribution(
-                effects.iter().filter_map(|transfer| transfer.memo.as_ref()),
-                challenge_id,
-                realm,
-            )?;
+            reject_foreign_attribution(&calls.transfer_memos(), challenge_id, realm)?;
         }
 
         Ok(None)

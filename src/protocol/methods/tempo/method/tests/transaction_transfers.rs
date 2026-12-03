@@ -1220,6 +1220,11 @@ fn test_server_memo_with_mpp_tag_is_refused() {
 /// Challenge could count the same transaction as its own payment.
 #[test]
 fn test_server_memo_rejects_other_challenge_attribution_on_any_transfer() {
+    let padded = |input: alloy::primitives::Bytes| {
+        let mut input = input.to_vec();
+        input.extend_from_slice(&[0; 32]);
+        alloy::primitives::Bytes::from(input)
+    };
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
@@ -1246,6 +1251,23 @@ fn test_server_memo_rejects_other_challenge_attribution_on_any_transfer() {
                 attribution::encode("challenge-456", "api.example.com", None),
             ),
             false,
+        ),
+        // Calldata longer than the ABI encoding still transfers with its memo.
+        (
+            padded(make_transfer_with_memo_input(
+                other,
+                U256::from(40),
+                attribution::encode("challenge-456", "api.example.com", None),
+            )),
+            false,
+        ),
+        (
+            padded(make_transfer_with_memo_input(
+                other,
+                U256::from(40),
+                [0xcd; 32],
+            )),
+            true,
         ),
     ] {
         let tx_bytes = encode_signed_tx(
