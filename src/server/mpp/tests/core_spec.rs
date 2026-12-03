@@ -617,28 +617,61 @@ fn test_issue_challenge_refuses_charges_the_builtin_issuance_refuses() {
     // A server memo with push only: neither a hash nor a transaction pays it.
     assert!(mpp
         .issue_challenge(built(
-            serde_json::json!({ "memo": memo, "supportedModes": ["push"] })
+            serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push"] })
         ))
         .is_err());
     // Push is dropped from a memo offer, and omitted modes become pull.
     let mixed = mpp
         .issue_challenge(built(
-            serde_json::json!({ "memo": memo, "supportedModes": ["pull", "push"] }),
+            serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["pull", "push"] }),
         ))
         .unwrap();
     assert_eq!(modes(&mixed), serde_json::json!(["pull"]));
     assert!(mixed.verify(TEST_SECRET));
     let omitted = mpp
-        .issue_challenge(built(serde_json::json!({ "memo": memo })))
+        .issue_challenge(built(serde_json::json!({ "feePayer": true, "memo": memo })))
         .unwrap();
     assert_eq!(modes(&omitted), serde_json::json!(["pull"]));
     // A Zone withdrawal pays a memo offer in push mode.
     let zoned = mpp
         .issue_challenge(built(
-            serde_json::json!({ "memo": memo, "supportedModes": ["pull", "push"], "zones": [3] }),
+            serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["pull", "push"], "zones": [3] }),
         ))
         .unwrap();
     assert_eq!(modes(&zoned), serde_json::json!(["pull", "push"]));
+    // Clients pay a server memo in place of the attribution memo, which
+    // verification (as in the mppx server) needs unless the server co-signs
+    // a transaction for a Challenge without a body digest: any other
+    // server-memo offer is refused, as is a memo that is not 32 bytes or
+    // that is in the attribution format, which verification refuses unless
+    // it is bound to the Challenge.
+    let attribution = format!(
+        "0x{}",
+        crate::tempo::attribution::encode_hex("challenge-123", "api.example.com", None)
+    );
+    for details in [
+        serde_json::json!({ "feePayer": true, "memo": attribution }),
+        serde_json::json!({ "memo": memo }),
+        serde_json::json!({ "feePayer": false, "memo": memo }),
+        serde_json::json!({ "memo": memo, "zones": [3] }),
+        serde_json::json!({ "feePayer": true, "memo": "" }),
+        serde_json::json!({ "feePayer": true, "memo": "0x1234" }),
+        serde_json::json!({ "feePayer": true, "memo": 7 }),
+    ] {
+        assert!(
+            mpp.issue_challenge(built(details.clone())).is_err(),
+            "{details}"
+        );
+    }
+    assert!(mpp
+        .issue_challenge_with_body(
+            built(serde_json::json!({ "feePayer": true, "memo": memo })),
+            b"{}"
+        )
+        .is_err());
+    assert!(mpp
+        .issue_challenge_with_body(built(serde_json::json!({ "feePayer": true })), b"{}")
+        .is_ok());
 
     // An empty splits list.
     assert!(mpp

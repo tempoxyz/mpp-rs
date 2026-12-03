@@ -529,6 +529,7 @@ where
                 expected_chain_id,
                 &credential.challenge.id,
                 &credential.challenge.realm,
+                credential.challenge.digest.as_deref(),
             )?;
             ensure_transaction_credential_source(
                 credential.source.as_deref(),
@@ -759,6 +760,7 @@ where
                         &credential.challenge.id,
                         &credential.challenge.realm,
                         credential.challenge.expires.as_deref(),
+                        credential.challenge.digest.as_deref(),
                     )
                     .await?;
                 let receipt = Receipt::success(METHOD_NAME, format!("{:#x}", tx_hash));

@@ -11,6 +11,7 @@ use crate::protocol::core::{ChallengeEcho, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ErrorCode, VerificationError};
 
+use super::super::transfers::sets_server_memo;
 use super::super::zone::IZonePortal;
 use super::super::{proof, TempoChargeExt, METHOD_NAME};
 use super::memo::ChallengeBinding;
@@ -41,13 +42,6 @@ pub(super) fn parse_hash_credential_source(
     }
 
     Ok(Some(parsed.address))
-}
-
-/// Whether a charge request's `methodDetails` sets a server `memo`.
-fn sets_server_memo(method_details: Option<&serde_json::Value>) -> bool {
-    method_details
-        .and_then(|details| details.get("memo"))
-        .is_some_and(|memo| !memo.is_null())
 }
 
 /// Reject a hash credential for a challenge whose request sets

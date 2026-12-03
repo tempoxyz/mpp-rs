@@ -190,6 +190,7 @@ async fn test_under_gassed_transaction_never_reaches_the_fee_payer() {
             "challenge-123",
             "api.example.com",
             None,
+            None,
         )
         .await
         .expect_err("an out-of-gas sender simulation stops sponsorship");
@@ -392,6 +393,7 @@ async fn test_reverting_sender_calls_never_reach_the_fee_payer() {
             "challenge-123",
             "api.example.com",
             None,
+            None,
         )
         .await
         .expect_err("a reverting sender simulation stops sponsorship");
@@ -422,6 +424,7 @@ async fn test_sponsored_transaction_is_not_broadcast_when_final_simulation_rever
             CHAIN_ID,
             "challenge-123",
             "api.example.com",
+            None,
             None,
         )
         .await
@@ -593,6 +596,7 @@ async fn test_local_fee_payer_signs_after_sender_simulation() {
             "challenge-123",
             "api.example.com",
             None,
+            None,
         )
         .await
         .expect_err("the final simulation reverts");
@@ -618,6 +622,7 @@ async fn test_local_fee_payer_never_signs_when_sender_simulation_fails() {
             CHAIN_ID,
             "challenge-123",
             "api.example.com",
+            None,
             None,
         )
         .await
@@ -927,6 +932,7 @@ async fn test_sender_simulation_failure_is_tagged() {
             CHAIN_ID,
             "challenge-123",
             "api.example.com",
+            None,
             None,
         )
         .await
