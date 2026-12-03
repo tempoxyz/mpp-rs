@@ -230,9 +230,9 @@ where
     /// [`with_opaque`](Mpp::with_opaque) replaces the challenge's own.
     ///
     /// Returns an error, rather than a Challenge this handler would refuse to
-    /// verify, for a Challenge that is not a charge, carries its own `opaque`
-    /// on a handler without one, has a `digest` that is not a SHA-256 body
-    /// digest, does not match the handler's method, currencies, recipient,
+    /// verify, for a Challenge that is not a charge, has already expired,
+    /// carries its own `opaque` on a handler without one, has a `digest`
+    /// that is not a SHA-256 body digest, does not match the handler's method, currencies, recipient,
     /// chain or Zones, or is a Tempo charge no Credential could pay.
     #[cfg(any(feature = "tempo", feature = "stripe"))]
     pub fn issue_challenge(&self, mut challenge: PaymentChallenge) -> Result<PaymentChallenge> {
@@ -259,6 +259,13 @@ where
         challenge.expires = Some(match challenge.expires.take() {
             Some(expires) => {
                 crate::expires::ensure_verifiable(&expires)?;
+                // Verification refuses every Credential for an elapsed
+                // Challenge, so a template's stale expires is not signed.
+                if crate::expires::assert(Some(&expires), None).is_err() {
+                    return Err(MppError::InvalidConfig(format!(
+                        "expires {expires} has already passed"
+                    )));
+                }
                 expires
             }
             None => crate::expires::minutes(5),

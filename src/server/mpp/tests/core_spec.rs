@@ -624,6 +624,11 @@ fn test_issue_challenge_refuses_charges_the_builtin_issuance_refuses() {
         .issue_challenge(built(serde_json::json!({ "splits": [] })))
         .is_err());
 
+    // A Challenge that has already expired, sponsored or not.
+    let mut elapsed = built(serde_json::json!({}));
+    elapsed.expires = Some("2020-01-01T00:00:00Z".into());
+    assert!(mpp.issue_challenge(elapsed).is_err());
+
     // A sponsored charge that expires before a sponsor would co-sign it.
     let mut short = built(serde_json::json!({ "feePayer": true }));
     short.expires = Some(crate::expires::seconds(5));
