@@ -267,6 +267,42 @@ fn ensure_sponsored_expiry_floor(
     Ok(())
 }
 
+/// Refuse a non-zero charge that sets `methodDetails.feePayer: true` but
+/// whose `supportedModes` leaves out `pull` and that accepts no Zone.
+///
+/// Such a charge can only be paid with a hash Credential, which clients must
+/// not send and servers must reject for a sponsored charge
+/// (req-tempo-charge-031), so no client could pay it. Handler issuance leaves
+/// `feePayer` out of push-only routes; this catches a request built by hand.
+fn refuse_sponsored_hash_only(
+    request: &crate::protocol::intents::ChargeRequest,
+) -> crate::error::Result<()> {
+    if request
+        .amount_u256()
+        .map_or(true, |amount| amount.is_zero())
+    {
+        return Ok(());
+    }
+    let Some(serde_json::Value::Object(details)) = request.method_details.as_ref() else {
+        return Ok(());
+    };
+    let sponsored = details.get("feePayer").and_then(serde_json::Value::as_bool) == Some(true);
+    let zones = details.get("zones").is_some_and(|value| !value.is_null());
+    let pull = match details.get("supportedModes") {
+        Some(serde_json::Value::Array(modes)) => {
+            modes.iter().any(|mode| mode.as_str() == Some("pull"))
+        }
+        // Omitted, or not a list (left for verification to reject).
+        _ => true,
+    };
+    if sponsored && !pull && !zones {
+        return Err(crate::error::MppError::InvalidConfig(
+            "a charge with methodDetails.feePayer cannot be paid in push mode: supportedModes must include \"pull\"".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Advertise `supportedModes` without `push` on a non-zero charge whose
 /// request sets `methodDetails.memo`.
 ///
@@ -434,6 +470,7 @@ pub fn charge_challenge_with_options(
     let mut request = request.clone().with_base_units()?;
     get_request_transfers(&request)?;
     exclude_push_for_server_memo(&mut request)?;
+    refuse_sponsored_hash_only(&request)?;
 
     let encoded_request = Base64UrlJson::from_typed(&request)?;
 
@@ -729,6 +766,29 @@ mod tests {
         let mut zero = request(serde_json::json!({ "feePayer": true }));
         zero.amount = "0".into();
         issue(&zero, Some(&crate::expires::seconds(5))).unwrap();
+
+        // A sponsored charge that only a hash could pay is refused; one a
+        // Zone withdrawal can pay, or that offers pull, still issues.
+        let error = issue(
+            &request(serde_json::json!({ "feePayer": true, "supportedModes": ["push"] })),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("feePayer"), "{error}");
+        issue(
+            &request(serde_json::json!({
+                "feePayer": true,
+                "supportedModes": ["push"],
+                "zones": [{ "chainId": 4217 }]
+            })),
+            None,
+        )
+        .unwrap();
+        issue(
+            &request(serde_json::json!({ "feePayer": true, "supportedModes": ["push", "pull"] })),
+            None,
+        )
+        .unwrap();
 
         // Unsponsored charges keep any expiry.
         let unsponsored = request(serde_json::json!({ "feePayer": false }));
