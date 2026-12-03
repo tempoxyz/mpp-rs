@@ -72,6 +72,33 @@ fn ensure_no_server_memo(
     Ok(())
 }
 
+/// Whether a charge request's `methodDetails` sets `feePayer: true`.
+fn is_fee_sponsored(method_details: Option<&serde_json::Value>) -> bool {
+    method_details
+        .and_then(|details| details.get("feePayer"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Reject a hash credential for a fee-sponsored challenge, whatever its
+/// `supportedModes` (req-tempo-charge-031). Reads the signed Challenge's
+/// request as well as the one being verified, which can differ.
+fn ensure_not_fee_sponsored(
+    charge: &ChargeRequest,
+    challenge: &ChallengeEcho,
+) -> Result<(), VerificationError> {
+    let signed = challenge.request.decode_value().ok();
+    let signed_details = signed
+        .as_ref()
+        .and_then(|request| request.get("methodDetails"));
+    if is_fee_sponsored(charge.method_details.as_ref()) || is_fee_sponsored(signed_details) {
+        return Err(VerificationError::new(
+            "Hash credentials are not supported for a fee-sponsored challenge.",
+        ));
+    }
+    Ok(())
+}
+
 fn request_settlement_senders(charge: &ChargeRequest, chain_id: u64) -> Vec<Address> {
     if charge.machine_token_enabled() {
         super::super::machine_token::settlement_sender(chain_id)
@@ -96,6 +123,7 @@ where
         reserve: bool,
     ) -> Result<(Receipt, Option<Address>), VerificationError> {
         ensure_no_server_memo(charge, challenge)?;
+        ensure_not_fee_sponsored(charge, challenge)?;
 
         // Validate the source before reserving the hash.
         let source_address = parse_hash_credential_source(source, expected_chain_id)?;
