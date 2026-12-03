@@ -287,7 +287,14 @@ fn refuse_sponsored_hash_only(
         return Ok(());
     };
     let sponsored = details.get("feePayer").and_then(serde_json::Value::as_bool) == Some(true);
-    let zones = details.get("zones").is_some_and(|value| !value.is_null());
+    // Only Zones the verifier reads, on a charge without splits, which no
+    // Zone withdrawal pays.
+    let zones = {
+        use crate::protocol::methods::tempo::charge::TempoChargeExt;
+        request
+            .tempo_method_details()
+            .is_ok_and(|details| details.zones.is_some() && details.splits.is_none())
+    };
     let pull = match details.get("supportedModes") {
         Some(serde_json::Value::Array(modes)) => {
             modes.iter().any(|mode| mode.as_str() == Some("pull"))
@@ -779,11 +786,25 @@ mod tests {
             &request(serde_json::json!({
                 "feePayer": true,
                 "supportedModes": ["push"],
-                "zones": [{ "chainId": 4217 }]
+                "zones": [3]
             })),
             None,
         )
         .unwrap();
+        // Zones the verifier reads as none, or a charge with splits, which no
+        // Zone withdrawal pays.
+        for details in [
+            serde_json::json!({ "feePayer": true, "supportedModes": ["push"], "zones": [{ "chainId": 4217 }] }),
+            serde_json::json!({ "feePayer": true, "supportedModes": ["push"], "zones": false }),
+            serde_json::json!({
+                "feePayer": true,
+                "supportedModes": ["push"],
+                "zones": [3],
+                "splits": [{ "amount": "1", "recipient": "0x0000000000000000000000000000000000000001" }]
+            }),
+        ] {
+            assert!(issue(&request(details.clone()), None).is_err(), "{details}");
+        }
         issue(
             &request(serde_json::json!({ "feePayer": true, "supportedModes": ["push", "pull"] })),
             None,
