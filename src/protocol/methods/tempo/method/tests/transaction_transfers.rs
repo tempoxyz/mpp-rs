@@ -249,6 +249,7 @@ fn test_validate_transaction_transfers_accepts_exact_machine_token_route() {
                 require_exact_calls: true,
                 machine_token_enabled: true,
                 challenge_binding: None,
+                foreign_attribution: None,
                 max_valid_before: None,
             },
         )
@@ -492,6 +493,7 @@ fn test_machine_token_route_checks_challenge_binding() {
                 require_exact_calls: true,
                 machine_token_enabled: true,
                 challenge_binding: Some(("challenge-123", "api.example.com")),
+                foreign_attribution: None,
                 max_valid_before: None,
             },
         );
@@ -565,6 +567,79 @@ fn test_server_memo_is_the_expected_primary_memo() {
             should_accept,
             "memo {memo:?}, validBefore {valid_before:?}, expires {expires:?}: {result:?}"
         );
+    }
+}
+
+/// Paid with the server memo, a transaction's splits may carry no other
+/// Challenge's attribution memo, which that Challenge would accept for the
+/// same transfer.
+#[test]
+fn test_server_memo_split_rejects_other_challenge_attribution() {
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let split = Address::repeat_byte(0x34);
+    let request = ChargeRequest {
+        amount: "100".into(),
+        currency: format!("{currency:#x}"),
+        recipient: Some(format!("{recipient:#x}")),
+        method_details: Some(serde_json::json!({
+            "chainId": CHAIN_ID,
+            "memo": alloy::hex::encode_prefixed([0xab; 32]),
+            "splits": [{ "amount": "40", "recipient": format!("{split:#x}") }]
+        })),
+        ..Default::default()
+    };
+    for (split_input, should_accept) in [
+        (make_transfer_input(split, U256::from(40)), true),
+        (
+            make_transfer_with_memo_input(split, U256::from(40), [0xcd; 32]),
+            true,
+        ),
+        (
+            make_transfer_with_memo_input(
+                split,
+                U256::from(40),
+                attribution::encode("challenge-123", "api.example.com", Some("split")),
+            ),
+            true,
+        ),
+        (
+            make_transfer_with_memo_input(
+                split,
+                U256::from(40),
+                attribution::encode("challenge-456", "api.example.com", None),
+            ),
+            false,
+        ),
+    ] {
+        let tx_bytes = encode_signed_tx(
+            vec![
+                tempo_alloy::primitives::transaction::Call {
+                    to: TxKind::Call(currency),
+                    value: U256::ZERO,
+                    input: make_transfer_with_memo_input(recipient, U256::from(60), [0xab; 32]),
+                },
+                tempo_alloy::primitives::transaction::Call {
+                    to: TxKind::Call(currency),
+                    value: U256::ZERO,
+                    input: split_input,
+                },
+            ],
+            MAX_FEE_PAYER_GAS_LIMIT,
+        );
+        let result = method.validate_transaction_credential(
+            &alloy::hex::encode_prefixed(&tx_bytes),
+            &request,
+            CHAIN_ID,
+            "challenge-123",
+            "api.example.com",
+            None,
+        );
+        assert_eq!(result.is_ok(), should_accept, "{result:?}");
     }
 }
 

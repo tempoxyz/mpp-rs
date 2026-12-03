@@ -19,9 +19,11 @@ use super::fee_payer::FeePayerPolicy;
 use super::matching::{match_transfers, TransferSource};
 use super::memo::{
     assert_challenge_bound_memo, assert_challenge_bound_memos, challenge_bound_memo_error,
-    is_challenge_bound_memo,
+    is_challenge_bound_memo, reject_foreign_attribution,
 };
-use super::receipt_logs::{match_receipt_transfer_logs_with_settlement, ReceiptSenderPolicy};
+use super::receipt_logs::{
+    match_receipt_transfer_logs_with_settlement, MatchedTransferLog, ReceiptSenderPolicy,
+};
 use super::{ensure_challenge_not_expired, ChargeMethod};
 
 /// Check a transaction credential `source` against the recovered transaction
@@ -123,6 +125,9 @@ pub(super) struct TransactionValidationOptions<'a> {
     pub(super) require_exact_calls: bool,
     pub(super) machine_token_enabled: bool,
     pub(super) challenge_binding: Option<(&'a str, &'a str)>,
+    /// The Challenge whose attribution memo is the only one the matched
+    /// transfers may carry, when they need none.
+    pub(super) foreign_attribution: Option<(&'a str, &'a str)>,
     /// The latest `validBefore` (Unix seconds) the transaction may carry;
     /// with it, a transaction without a `validBefore` is rejected too.
     pub(super) max_valid_before: Option<u64>,
@@ -136,6 +141,10 @@ pub(super) struct MemoPlan<'a> {
     pub(super) expected: Vec<Transfer>,
     /// The Challenge whose attribution memo the transfers must carry.
     pub(super) challenge_binding: Option<(&'a str, &'a str)>,
+    /// The Challenge whose attribution memo is the only one the transfers
+    /// may carry, when they need none: a transfer attributed to another
+    /// Challenge could otherwise pay both.
+    pub(super) foreign_attribution: Option<(&'a str, &'a str)>,
     /// The latest `validBefore` the transaction may carry.
     pub(super) max_valid_before: Option<u64>,
 }
@@ -171,12 +180,14 @@ pub(super) fn memo_plans<'a>(
     let mut plans = vec![MemoPlan {
         expected: attribution,
         challenge_binding: Some((challenge_id, realm)),
+        foreign_attribution: None,
         max_valid_before: None,
     }];
     if server_memo.is_some() {
         plans.push(MemoPlan {
             expected,
             challenge_binding: None,
+            foreign_attribution: Some((challenge_id, realm)),
             max_valid_before: expires.map(valid_before_bound).transpose()?,
         });
     }
@@ -237,6 +248,7 @@ where
             require_exact_calls,
             machine_token_enabled,
             challenge_binding,
+            foreign_attribution,
             max_valid_before,
         } = options;
 
@@ -305,6 +317,9 @@ where
                     return Err(challenge_bound_memo_error());
                 }
             }
+            if let Some((challenge_id, realm)) = foreign_attribution {
+                reject_foreign_attribution(route.transfer.memo.as_ref(), challenge_id, realm)?;
+            }
             return Ok(Some(route.settlement_sender));
         }
 
@@ -338,6 +353,13 @@ where
                 realm,
             )?;
         }
+        if let Some((challenge_id, realm)) = foreign_attribution {
+            reject_foreign_attribution(
+                matched.iter().filter_map(|transfer| transfer.memo.as_ref()),
+                challenge_id,
+                realm,
+            )?;
+        }
 
         Ok(None)
     }
@@ -365,6 +387,7 @@ where
                     require_exact_calls,
                     machine_token_enabled,
                     challenge_binding: plan.challenge_binding,
+                    foreign_attribution: plan.foreign_attribution,
                     max_valid_before: plan.max_valid_before,
                 },
             ) {
@@ -698,6 +721,17 @@ where
             )?;
             if let Some((challenge_id, realm)) = plan.challenge_binding {
                 assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            }
+            if let Some((challenge_id, realm)) = plan.foreign_attribution {
+                reject_foreign_attribution(
+                    matched_logs.iter().filter_map(|log| match log {
+                        MatchedTransferLog::Transfer => None,
+                        MatchedTransferLog::Memo(memo) => Some(memo),
+                    }),
+                    challenge_id,
+                    realm,
+                )
+                .map_err(|error| VerificationError::credential_replayed(error.message))?;
             }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the
