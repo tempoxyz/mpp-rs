@@ -427,6 +427,27 @@ fn test_issue_challenge_refuses_a_challenge_its_handler_rejects() {
     let mut invalid = built("charge", serde_json::Value::Null);
     invalid.expires = Some("2025-02-30T12:00:00Z".into());
     assert!(mpp.issue_challenge(invalid).is_err());
+    // An RFC 3339 expiry the WWW-Authenticate formatter refuses.
+    for expires in ["2099-01-01 00:00:00Z", "2099-01-01t00:00:00Z"] {
+        let mut spaced = built("charge", serde_json::Value::Null);
+        spaced.expires = Some(expires.into());
+        assert!(mpp.issue_challenge(spaced).is_err(), "{expires}");
+    }
+    // A positive charge in a currency that is not a token address, on a
+    // handler without a currency allowlist.
+    let mut unlisted = spec_mpp();
+    std::sync::Arc::make_mut(&mut unlisted.config).currencies = Vec::new();
+    let mut ticker = built("charge", serde_json::Value::Null);
+    ticker.request = Base64UrlJson::from_value(&serde_json::json!({
+        "amount": "100000",
+        "currency": "USD",
+        "recipient": TEST_RECIPIENT,
+    }))
+    .unwrap();
+    assert!(unlisted.issue_challenge(ticker).is_err());
+    assert!(unlisted
+        .issue_challenge(built("charge", serde_json::Value::Null))
+        .is_ok());
     // Another recipient.
     let mut other = built("charge", serde_json::Value::Null);
     other.request = Base64UrlJson::from_value(&serde_json::json!({

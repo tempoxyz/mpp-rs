@@ -148,6 +148,13 @@ where
             .map_err(|e| MppError::InvalidConfig(format!("Challenge cannot be verified: {e}")))?;
         tempo::transfers::get_request_transfers(&request)
             .map_err(|e| MppError::InvalidConfig(format!("Challenge cannot be verified: {e}")))?;
+        // The verifier pays a positive charge in a token at an address, even
+        // on a handler without a currency allowlist.
+        if !request.amount_u256().is_ok_and(|amount| amount.is_zero()) {
+            request.currency_address().map_err(|e| {
+                MppError::InvalidConfig(format!("Challenge cannot be verified: {e}"))
+            })?;
+        }
         let modes = request
             .method_details
             .as_ref()
@@ -259,6 +266,13 @@ where
         challenge.expires = Some(match challenge.expires.take() {
             Some(expires) => {
                 crate::expires::ensure_verifiable(&expires)?;
+                // The WWW-Authenticate formatter and Credential parsing
+                // accept only the YYYY-MM-DDTHH:MM:SSZ shape.
+                if !crate::protocol::core::headers::is_iso8601_timestamp(&expires) {
+                    return Err(MppError::InvalidConfig(format!(
+                        "expires {expires} must have the form YYYY-MM-DDTHH:MM:SSZ"
+                    )));
+                }
                 // Verification refuses every Credential for an elapsed
                 // Challenge, so a template's stale expires is not signed.
                 if crate::expires::assert(Some(&expires), None).is_err() {

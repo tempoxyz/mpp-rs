@@ -72,23 +72,13 @@ pub fn normalize(digest: &str) -> Option<BodyDigest> {
 }
 
 /// Whether `digest` has the shape of a SHA-256 body digest that some body
-/// could match: `sha-256=` followed by the base64 of 32 bytes, padded, or
-/// the RFC 9530 byte-sequence form.
+/// could match: `sha-256=` followed by the base64 of 32 bytes, bare or in
+/// the RFC 9530 byte-sequence form, padded or not.
 pub(crate) fn is_sha256(digest: &str) -> bool {
-    let Some(hash) = digest.strip_prefix("sha-256=") else {
-        return false;
-    };
-    let padded = match hash
-        .strip_prefix(':')
-        .and_then(|hash| hash.strip_suffix(':'))
-    {
-        Some(inner) => {
-            let unpadded = inner.trim_end_matches('=');
-            format!("{unpadded}{}", "=".repeat((4 - unpadded.len() % 4) % 4))
-        }
-        None => hash.to_string(),
-    };
-    STANDARD.decode(padded).is_ok_and(|bytes| bytes.len() == 32)
+    normalize(digest).is_some_and(|digest| {
+        let hash = &digest["sha-256=:".len()..digest.len() - 1];
+        STANDARD.decode(hash).is_ok_and(|bytes| bytes.len() == 32)
+    })
 }
 
 #[cfg(test)]
@@ -97,13 +87,13 @@ mod tests {
 
     #[test]
     fn test_is_sha256() {
-        let digest = compute(b"hello");
-        assert!(is_sha256(&digest));
-        let inner = digest.strip_prefix("sha-256=").unwrap();
-        assert!(is_sha256(&format!("sha-256=:{inner}:")));
+        let hash = compute_hash(b"hello");
+        assert!(is_sha256(&compute(b"hello")));
+        assert!(is_sha256(&format!("sha-256={hash}")));
+        assert!(is_sha256(&format!("sha-256=:{hash}:")));
         assert!(is_sha256(&format!(
             "sha-256=:{}:",
-            inner.trim_end_matches('=')
+            hash.trim_end_matches('=')
         )));
         assert!(!is_sha256("sha-256=abc123"));
         assert!(!is_sha256("sha-512=abc123"));
