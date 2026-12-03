@@ -654,9 +654,28 @@ fn test_issue_challenge_refuses_charges_the_builtin_issuance_refuses() {
     let mut short = built(serde_json::json!({ "feePayer": true }));
     short.expires = Some(crate::expires::seconds(5));
     assert!(mpp.issue_challenge(short).is_err());
-    let mut push_only = built(serde_json::json!({ "feePayer": true, "supportedModes": ["push"] }));
-    push_only.expires = Some(crate::expires::seconds(5));
-    assert!(mpp.issue_challenge(push_only).is_ok());
+    // A sponsored push-only charge: only a hash pays it, which a sponsored
+    // charge refuses, so no Credential could.
+    assert!(mpp
+        .issue_challenge(built(
+            serde_json::json!({ "feePayer": true, "supportedModes": ["push"] })
+        ))
+        .is_err());
+    // A Zone withdrawal pays it in push mode, without the fee payer.
+    let mut zoned_push =
+        built(serde_json::json!({ "feePayer": true, "supportedModes": ["push"], "zones": [3] }));
+    zoned_push.expires = Some(crate::expires::seconds(5));
+    assert!(mpp.issue_challenge(zoned_push).is_ok());
+    assert!(mpp
+        .issue_challenge(built(
+            serde_json::json!({ "feePayer": true, "supportedModes": ["pull"] })
+        ))
+        .is_ok());
+    let mut free = built(serde_json::json!({ "feePayer": true, "supportedModes": ["push"] }));
+    let mut value = free.request.decode_value().unwrap();
+    value["amount"] = serde_json::json!("0");
+    free.request = Base64UrlJson::from_value(&value).unwrap();
+    assert!(mpp.issue_challenge(free).is_ok());
 
     // A sponsored charge on a handler that cannot sponsor.
     let mut unsponsored = spec_mpp();

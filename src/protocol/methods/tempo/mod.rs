@@ -274,7 +274,7 @@ pub(crate) fn ensure_sponsored_expiry_floor(
 /// not send and servers must reject for a sponsored charge
 /// (req-tempo-charge-031), so no client could pay it. Handler issuance leaves
 /// `feePayer` out of push-only routes; this catches a request built by hand.
-fn refuse_sponsored_hash_only(
+pub(crate) fn refuse_sponsored_hash_only(
     request: &crate::protocol::intents::ChargeRequest,
 ) -> crate::error::Result<()> {
     if request

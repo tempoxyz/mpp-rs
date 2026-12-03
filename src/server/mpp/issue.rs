@@ -176,6 +176,7 @@ where
             .and_then(|details| details.get("supportedModes"))
             .cloned();
         tempo::exclude_push_for_server_memo(&mut request)?;
+        tempo::refuse_sponsored_hash_only(&request)?;
         let after = request
             .method_details
             .as_ref()
