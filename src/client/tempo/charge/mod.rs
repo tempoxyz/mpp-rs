@@ -1935,47 +1935,50 @@ mod tests {
     }
 
     /// A challenge that sets `methodDetails.memo` is paid by pull, and one
-    /// that offers only push can't be paid (as mppx).
+    /// that offers only push can't be paid (as mppx). An empty memo is a
+    /// server memo too, as the hash verifier reads it, so a push-only offer
+    /// with one is refused before anything is broadcast.
     #[test]
     fn test_from_challenge_never_pushes_a_server_memo_challenge() {
         use serde_json::json;
 
-        let memo = format!("0x{}", "ab".repeat(32));
-        let cases = [
-            ("1000000", json!(null), Some(false)),
-            ("1000000", json!(["pull"]), Some(false)),
-            ("1000000", json!(["push", "pull"]), Some(false)),
-            ("1000000", json!(["push"]), None),
-            // Zero-amount charges are answered with a proof, which has no mode.
-            ("0", json!(["push"]), Some(false)),
-        ];
+        for memo in [format!("0x{}", "ab".repeat(32)), String::new()] {
+            let cases = [
+                ("1000000", json!(null), Some(false)),
+                ("1000000", json!(["pull"]), Some(false)),
+                ("1000000", json!(["push", "pull"]), Some(false)),
+                ("1000000", json!(["push"]), None),
+                // Zero-amount charges are answered with a proof, which has no mode.
+                ("0", json!(["push"]), Some(false)),
+            ];
 
-        for (amount, supported_modes, push) in cases {
-            let request = Base64UrlJson::from_value(&json!({
-                "amount": amount,
-                "currency": "0x20c0000000000000000000000000000000000000",
-                "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
-                "methodDetails": {
-                    "chainId": 42431,
-                    "memo": memo,
-                    "supportedModes": supported_modes,
-                },
-            }))
-            .unwrap();
-            let challenge =
-                PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+            for (amount, supported_modes, push) in cases {
+                let request = Base64UrlJson::from_value(&json!({
+                    "amount": amount,
+                    "currency": "0x20c0000000000000000000000000000000000000",
+                    "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+                    "methodDetails": {
+                        "chainId": 42431,
+                        "memo": memo,
+                        "supportedModes": supported_modes,
+                    },
+                }))
+                .unwrap();
+                let challenge =
+                    PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
 
-            let result = TempoCharge::from_challenge(&challenge);
-            assert_eq!(
-                result.as_ref().ok().map(TempoCharge::is_push),
-                push,
-                "amount {amount}, supportedModes {supported_modes}: {result:?}"
-            );
-            assert_eq!(
-                can_pay_offer(&challenge),
-                push.is_some(),
-                "amount {amount}, supportedModes {supported_modes}"
-            );
+                let result = TempoCharge::from_challenge(&challenge);
+                assert_eq!(
+                    result.as_ref().ok().map(TempoCharge::is_push),
+                    push,
+                    "amount {amount}, supportedModes {supported_modes}: {result:?}"
+                );
+                assert_eq!(
+                    can_pay_offer(&challenge),
+                    push.is_some(),
+                    "amount {amount}, supportedModes {supported_modes}"
+                );
+            }
         }
     }
 

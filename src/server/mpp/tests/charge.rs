@@ -863,7 +863,7 @@ fn test_relay_refuses_explicit_zone_challenges() {
 #[cfg(feature = "tempo")]
 #[test]
 fn test_server_memo_charges_never_offer_push() {
-    let mpp = create_test_mpp();
+    let mpp = create_sponsored_test_mpp(None);
     let memo = format!("0x{}", "ab".repeat(32));
     let modes = |amount: &str, details: serde_json::Value| {
         let request = ChargeRequest {
@@ -886,22 +886,34 @@ fn test_server_memo_charges_never_offer_push() {
 
     let pull = Some(serde_json::json!(["pull"]));
     assert_eq!(
-        modes("1000", serde_json::json!({ "memo": memo })).unwrap(),
+        modes(
+            "1000",
+            serde_json::json!({ "feePayer": true, "memo": memo })
+        )
+        .unwrap(),
         pull
     );
     assert_eq!(
         modes(
             "1000",
-            serde_json::json!({ "memo": memo, "supportedModes": ["push", "pull"] })
+            serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push", "pull"] })
         )
         .unwrap(),
         pull
     );
     let error = modes(
         "1000",
-        serde_json::json!({ "memo": memo, "supportedModes": ["push"] }),
+        serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push"] }),
     )
     .unwrap_err();
+    assert!(
+        matches!(error, crate::error::MppError::InvalidConfig(_)),
+        "{error}"
+    );
+
+    // An unsponsored memo offer is refused: clients pay the memo in place of
+    // the attribution memo an unsponsored transaction needs.
+    let error = modes("1000", serde_json::json!({ "memo": memo })).unwrap_err();
     assert!(
         matches!(error, crate::error::MppError::InvalidConfig(_)),
         "{error}"
@@ -921,18 +933,22 @@ fn test_server_memo_charges_never_offer_push() {
     assert_eq!(
         modes(
             "1000",
-            serde_json::json!({ "memo": memo, "supportedModes": ["push", "pull"], "zones": [3] })
+            serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push", "pull"], "zones": [3] })
         )
         .unwrap(),
         Some(serde_json::json!(["push", "pull"]))
     );
     assert_eq!(
-        modes("1000", serde_json::json!({ "memo": memo, "zones": true })).unwrap(),
+        modes(
+            "1000",
+            serde_json::json!({ "feePayer": true, "memo": memo, "zones": true })
+        )
+        .unwrap(),
         None
     );
     let error = modes(
         "1000",
-        serde_json::json!({ "memo": memo, "supportedModes": ["push"], "zones": [3] }),
+        serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push"], "zones": [3] }),
     )
     .unwrap_err();
     assert!(
@@ -940,7 +956,7 @@ fn test_server_memo_charges_never_offer_push() {
         "{error}"
     );
     assert_eq!(
-        modes("0", serde_json::json!({ "memo": memo })).unwrap(),
+        modes("0", serde_json::json!({ "feePayer": true, "memo": memo })).unwrap(),
         None
     );
 }

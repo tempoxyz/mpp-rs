@@ -38,11 +38,9 @@ pub fn get_request_transfers(charge: &ChargeRequest) -> Result<Vec<Transfer>, Mp
     get_transfers(amount, recipient, None, details.splits.as_deref())
 }
 
-/// The memo a charge request sets in `methodDetails.memo`, if any. An
-/// empty string sets none, as in [`parse_memo_bytes_checked`]. Clients put
-/// it on the primary transfer in place of the attribution memo.
-///
-/// [`parse_memo_bytes_checked`]: super::charge::parse_memo_bytes_checked
+/// The memo string a charge request sets in `methodDetails.memo`, unless it
+/// is empty. Clients put it on the primary transfer in place of the
+/// attribution memo when it is 32 bytes of hex.
 pub(crate) fn server_memo(charge: &ChargeRequest) -> Option<&str> {
     charge
         .method_details
@@ -52,12 +50,15 @@ pub(crate) fn server_memo(charge: &ChargeRequest) -> Option<&str> {
         .filter(|memo| !memo.is_empty())
 }
 
-/// Whether `methodDetails` sets a server memo: any value but null or the
-/// empty string, which sets none.
+/// Whether `methodDetails` sets a server memo: any value but null, the
+/// empty string included, as mppx reads it (`memo !== undefined`).
+///
+/// Issuance, the client's mode selection and the hash and transaction
+/// verifiers all read a server memo through this one predicate.
 pub(crate) fn sets_server_memo(method_details: Option<&serde_json::Value>) -> bool {
     method_details
         .and_then(|details| details.get("memo"))
-        .is_some_and(|memo| !memo.is_null() && memo.as_str() != Some(""))
+        .is_some_and(|memo| !memo.is_null())
 }
 
 /// Compute the ordered list of transfers for a charge.
@@ -375,11 +376,15 @@ mod tests {
             assert_eq!(transfers[0].memo, None);
         }
 
-        // An empty memo sets none, wherever a server memo is read.
+        // An empty memo is still a server memo (as mppx reads it), but has
+        // no bytes to pay.
         assert_eq!(server_memo(&request(&memo)), Some(memo.as_str()));
         assert_eq!(server_memo(&request("")), None);
-        assert!(!sets_server_memo(request("").method_details.as_ref()));
+        assert!(sets_server_memo(request("").method_details.as_ref()));
         assert!(sets_server_memo(request(&memo).method_details.as_ref()));
+        assert!(!sets_server_memo(
+            Some(serde_json::json!({ "memo": null })).as_ref()
+        ));
     }
 
     #[test]

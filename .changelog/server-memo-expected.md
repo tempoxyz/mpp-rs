@@ -2,4 +2,4 @@
 mpp: patch
 ---
 
-Fixed Tempo charges whose request sets `methodDetails.memo`: the client pays the primary transfer with exactly that memo instead of an attribution memo, as mppx clients do. The server matches such pull transactions as the mppx server does: an unsponsored transaction still needs the Challenge's attribution memo, and a sponsored one for a Challenge without a body digest needs none but may carry no other Challenge's.
+Fixed Tempo charges whose request sets `methodDetails.memo`: the client pays the primary transfer with exactly that memo instead of an attribution memo, as mppx clients do, and the server matches such pull transactions as the mppx server does. Servers now refuse to issue a server-memo charge unless it is fee-sponsored, has no body digest and sets a 32-byte memo, and an empty memo counts as a server memo everywhere.

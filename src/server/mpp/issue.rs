@@ -131,7 +131,10 @@ where
     /// `methodDetails` the Tempo verifier cannot read (such as a `chainId`
     /// that is not a number or an empty `splits`), whose `supportedModes` is
     /// not a list of `pull` and `push`, that pairs a server `memo` with
-    /// push-only modes, or that is fee-sponsored with an `expires` under
+    /// push-only modes, sets one that is not 32 bytes of hex or sets one
+    /// without `feePayer: true` or with a body `digest` (see
+    /// [`refuse_unpayable_server_memo`](crate::protocol::methods::tempo::refuse_unpayable_server_memo)),
+    /// or that is fee-sponsored with an `expires` under
     /// [`FEE_PAYER_MIN_REMAINING_VALIDITY_SECS`](crate::protocol::methods::tempo::FEE_PAYER_MIN_REMAINING_VALIDITY_SECS)
     /// away or on a handler that cannot sponsor. A server memo's `push` mode
     /// is dropped without Zones, as the built-in issuance drops it.
@@ -177,6 +180,7 @@ where
             .cloned();
         tempo::exclude_push_for_server_memo(&mut request)?;
         tempo::refuse_sponsored_hash_only(&request)?;
+        tempo::refuse_unpayable_server_memo(&request, challenge.digest.as_deref())?;
         let after = request
             .method_details
             .as_ref()
