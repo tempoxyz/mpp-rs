@@ -255,6 +255,8 @@ struct Config {
     credential_header: Option<String>,
     /// Whether issued challenges carry a random `_mpp_nonce` in `opaque`.
     nonce: bool,
+    /// HTTPS-only mode; `None` follows `MPP_REQUIRE_HTTPS`.
+    require_https: Option<bool>,
 }
 
 impl Config {
@@ -283,6 +285,7 @@ impl Config {
             opaque: None,
             credential_header: None,
             nonce: true,
+            require_https: None,
         }
     }
 }
@@ -470,6 +473,30 @@ where
             .credential_header
             .as_deref()
             .unwrap_or("Authorization")
+    }
+
+    /// Turn HTTPS-only mode on or off, as mppx's `requireHttps` does.
+    ///
+    /// In HTTPS-only mode the Axum extractors and Tower layers answer a
+    /// request that did not arrive over HTTPS with `400` `bad-request`
+    /// instead of issuing a Challenge or accepting a Credential. Loopback
+    /// hosts stay allowed. Behind a TLS-terminating proxy, have it set
+    /// `X-Forwarded-Proto`; a server that terminates TLS itself marks its
+    /// requests with [`crate::https::Tls`], since HTTP/1.1 request URIs carry
+    /// no scheme. Defaults to the `MPP_REQUIRE_HTTPS` environment variable; see
+    /// [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        Arc::make_mut(&mut self.config).require_https = Some(enabled);
+        self
+    }
+
+    /// Whether HTTPS-only mode is on: the value given to
+    /// [`with_require_https`](Self::with_require_https), else whether
+    /// `MPP_REQUIRE_HTTPS` is `1` or `true`.
+    pub fn require_https(&self) -> bool {
+        self.config
+            .require_https
+            .unwrap_or_else(crate::https::required)
     }
 
     /// Get the event registry used by this payment handler.

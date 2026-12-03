@@ -144,6 +144,7 @@ where
         policy: &AcceptPaymentPolicy::Never,
         events: &ClientEvents::default(),
         max_payment_retries,
+        require_https: crate::https::required(),
     };
     flow.run(&mut exchange, request, None)
         .await

@@ -149,6 +149,7 @@ pub async fn send_with_exchange<P: PaymentProvider, X: Exchange>(
         policy,
         events,
         max_payment_retries,
+        require_https: crate::https::required(),
     }
     .run(exchange, request, None)
     .await
@@ -161,6 +162,9 @@ pub(crate) struct PaymentFlow<'a, P> {
     pub(crate) policy: &'a AcceptPaymentPolicy,
     pub(crate) events: &'a ClientEvents,
     pub(crate) max_payment_retries: usize,
+    /// HTTPS-only mode: never send a Credential to a plain `http:` URL
+    /// outside loopback.
+    pub(crate) require_https: bool,
 }
 
 impl<P: PaymentProvider> PaymentFlow<'_, P> {
@@ -219,8 +223,15 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 headers,
             }
         });
+        // In HTTPS-only mode nothing is paid for a plain HTTP URL; this is
+        // the refused origin, for the error.
+        let insecure = (self.require_https
+            && !crate::https::allows_url(request.url().scheme(), request.url().host_str()))
+        .then(|| request.url().origin().ascii_serialization());
         let prepaid = match (&initial_response, &payment_context) {
-            (None, Some(context)) if payment_allowed && exchange.allows_prepaid() => {
+            (None, Some(context))
+                if payment_allowed && insecure.is_none() && exchange.allows_prepaid() =>
+            {
                 self.provider.prepaid_credential(context.clone()).await
             }
             _ => None,
@@ -268,6 +279,19 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
         if resp.status() != StatusCode::PAYMENT_REQUIRED || !payment_allowed {
             return Ok(resp);
+        }
+
+        // Refused before a Challenge is selected, so nothing is signed, as
+        // mppx's requireHttps does.
+        if let Some(url) = insecure {
+            return Err(self
+                .fail(
+                    None,
+                    HttpError::Payment(MppError::Http(format!(
+                        "Refusing to send a payment credential to {url}: HTTPS is required."
+                    ))),
+                )
+                .await);
         }
 
         let (Some(retry), Some(payment_context)) = (retry, payment_context) else {
