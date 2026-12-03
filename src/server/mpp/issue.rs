@@ -22,6 +22,38 @@ fn validate_charge_modes(modes: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a caller-built Tempo charge whose `methodDetails` the Tempo
+/// verifier cannot read, such as a `chainId` that is not a number, or whose
+/// `supportedModes` no Credential can pay, as
+/// [`charge_with_options`](Mpp::charge_with_options) refuses them.
+#[cfg(feature = "tempo")]
+fn check_tempo_request(challenge: &PaymentChallenge) -> Result<()> {
+    use crate::protocol::methods::tempo::TempoChargeExt;
+    if challenge.method.as_str() != crate::protocol::methods::tempo::METHOD_NAME {
+        return Ok(());
+    }
+    let request: ChargeRequest = challenge.request.decode()?;
+    request.tempo_method_details().map_err(|e| {
+        crate::error::MppError::InvalidConfig(format!("Challenge cannot be verified: {e}"))
+    })?;
+    let modes = request
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("supportedModes"))
+        .filter(|modes| !modes.is_null());
+    if let Some(modes) = modes {
+        // A value that is not a list of strings reads as no modes.
+        let modes: Vec<&str> = modes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|mode| mode.as_str().unwrap_or_default())
+            .collect();
+        validate_charge_modes(&modes)?;
+    }
+    Ok(())
+}
+
 /// Add a fresh `_mpp_nonce` (16 random bytes, base64url without padding) to
 /// a route's `opaque`, keeping its other members.
 #[cfg(any(feature = "tempo", feature = "stripe"))]
@@ -156,6 +188,8 @@ where
                 challenge.intent
             )));
         }
+        // Sign the canonical intent: the Tempo verifier compares it exactly.
+        challenge.intent = crate::protocol::intents::INTENT_CHARGE.into();
         #[cfg(feature = "tempo")]
         self.ensure_charge_store()?;
         // Verification compares the echoed opaque with the route's alone.
@@ -173,6 +207,8 @@ where
             None => crate::expires::minutes(5),
         });
         self.pin_request_details(&mut challenge)?;
+        #[cfg(feature = "tempo")]
+        check_tempo_request(&challenge)?;
         #[cfg(feature = "tempo")]
         let expiry_grace = !self.config.zone_credential_grace.is_zero();
         #[cfg(not(feature = "tempo"))]

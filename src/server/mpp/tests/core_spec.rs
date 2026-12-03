@@ -482,3 +482,91 @@ fn test_issue_challenge_refuses_zones_the_handler_does_not_list() {
         .issue_challenge(built(serde_json::json!([3, 4])))
         .is_err());
 }
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_issue_challenge_refuses_tempo_details_the_verifier_cannot_pay() {
+    let built = |details: serde_json::Value| {
+        PaymentChallenge::new(
+            "unsigned",
+            "api.example.com",
+            "tempo",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "100000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": TEST_RECIPIENT,
+                "methodDetails": details,
+            }))
+            .unwrap(),
+        )
+    };
+    let mpp = spec_mpp();
+    for modes in [
+        serde_json::json!([]),
+        serde_json::json!(["Push"]),
+        serde_json::json!("push"),
+        serde_json::json!([1]),
+    ] {
+        assert!(
+            mpp.issue_challenge(built(serde_json::json!({ "supportedModes": modes })))
+                .is_err(),
+            "{modes}"
+        );
+    }
+    assert!(mpp
+        .issue_challenge(built(serde_json::json!({ "supportedModes": ["push"] })))
+        .is_ok());
+
+    // A chainId the Tempo verifier cannot read as a number.
+    let pinned = success_mpp_from(offers_builder().chain_id(CHAIN_ID));
+    let with_chain_id = |chain_id: serde_json::Value| {
+        let mut request = serde_json::to_value(
+            pinned
+                .expected_charge_request("0.10", crate::server::ChargeOptions::default())
+                .unwrap(),
+        )
+        .unwrap();
+        request["methodDetails"]["chainId"] = chain_id;
+        PaymentChallenge::new(
+            "unsigned",
+            "api.example.com",
+            "tempo",
+            "charge",
+            Base64UrlJson::from_value(&request).unwrap(),
+        )
+    };
+    assert!(pinned
+        .issue_challenge(with_chain_id(serde_json::json!(CHAIN_ID.to_string())))
+        .is_err());
+    assert!(pinned
+        .issue_challenge(with_chain_id(serde_json::json!(CHAIN_ID)))
+        .is_ok());
+}
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_issue_challenge_signs_the_canonical_charge_intent() {
+    let mpp = spec_mpp();
+    let mut built = PaymentChallenge::new(
+        "unsigned",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({
+            "amount": "100000",
+            "currency": "0x20c0000000000000000000000000000000000000",
+            "recipient": TEST_RECIPIENT,
+        }))
+        .unwrap(),
+    );
+    // As a template read from JSON keeps it.
+    built.intent = serde_json::from_value(serde_json::json!("CHARGE")).unwrap();
+    assert_eq!(built.intent.as_str(), "CHARGE");
+    let challenge = mpp.issue_challenge(built).unwrap();
+    assert_eq!(challenge.intent.as_str(), "charge");
+    assert!(challenge.verify(TEST_SECRET));
+    let credential =
+        PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+    mpp.verify_charge(&credential, "0.10").await.unwrap();
+}
