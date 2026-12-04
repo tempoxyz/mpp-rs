@@ -965,3 +965,49 @@ async fn test_verify_credential_with_split_memo_routing_mismatch_rejected() {
         err.message
     );
 }
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_previous_secret_keys_verify_challenges_issued_before_rotation() {
+    let rotated_secret = "rotated-test-secret-key-at-least-32-bytes";
+    let before = create_hmac_test_mpp().charge("0.10").unwrap().remove(0);
+    let after_rotation = Mpp::new_with_config(
+        TempoSuccessMethod,
+        "MPP Payment",
+        rotated_secret,
+        "0x20c0000000000000000000000000000000000000",
+        "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+    )
+    .with_previous_secret_keys([TEST_SECRET]);
+    assert_eq!(after_rotation.previous_secret_keys(), [TEST_SECRET]);
+
+    // New challenges are signed with the current key only.
+    let issued = after_rotation.charge("0.10").unwrap().remove(0);
+    assert!(issued.verify(rotated_secret));
+    assert!(!issued.verify(TEST_SECRET));
+
+    for challenge in [before, issued] {
+        let credential =
+            PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+        let receipt = after_rotation.verify_credential(&credential).await.unwrap();
+        assert!(receipt.is_success());
+    }
+
+    // Without the previous key, the old challenge no longer verifies.
+    let without_previous = after_rotation
+        .clone()
+        .with_previous_secret_keys(Vec::<String>::new());
+    let old = create_hmac_test_mpp().charge("0.10").unwrap().remove(0);
+    let credential = PaymentCredential::new(old.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+    assert!(without_previous
+        .verify_credential(&credential)
+        .await
+        .is_err());
+}
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_short_previous_secret_key_refuses_issuance() {
+    let mpp = create_hmac_test_mpp().with_previous_secret_keys(["too-short"]);
+    assert!(mpp.charge("0.10").is_err());
+}

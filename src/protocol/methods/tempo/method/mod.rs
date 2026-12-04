@@ -116,6 +116,20 @@ fn ensure_submission_mode_allowed(
         .as_ref()
         .and_then(|details| details.get("supportedModes"))
         .filter(|modes| !modes.is_null());
+    // A fee-sponsored charge is paid only with a transaction credential the
+    // server co-signs (req-tempo-charge-031).
+    let sponsored = charge
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("feePayer"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if sponsored && payload.is_hash() {
+        return Err(VerificationError::new(
+            "Hash credentials are not supported for a fee-sponsored challenge.",
+        ));
+    }
+
     if let Some(supported_modes) = supported_modes {
         let supported = supported_modes
             .as_array()
@@ -515,6 +529,7 @@ where
                 expected_chain_id,
                 &credential.challenge.id,
                 &credential.challenge.realm,
+                credential.challenge.digest.as_deref(),
             )?;
             ensure_transaction_credential_source(
                 credential.source.as_deref(),
@@ -745,6 +760,7 @@ where
                         &credential.challenge.id,
                         &credential.challenge.realm,
                         credential.challenge.expires.as_deref(),
+                        credential.challenge.digest.as_deref(),
                     )
                     .await?;
                 let receipt = Receipt::success(METHOD_NAME, format!("{:#x}", tx_hash));

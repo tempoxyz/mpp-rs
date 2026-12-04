@@ -733,6 +733,55 @@ async fn test_verify_hash_rejects_challenge_with_server_memo() {
     }
 }
 
+/// An empty `methodDetails.memo` is a server memo too, as the client's mode
+/// selection reads it (and mppx's `memo !== undefined`): a hash credential
+/// can't pay it, and the client never pushes for it.
+#[tokio::test]
+async fn test_verify_hash_rejects_challenge_with_empty_server_memo() {
+    let request = push_request(serde_json::json!({ "memo": "" }));
+    let challenge = push_challenge("challenge-empty-memo", &request);
+    let bound = push_receipt(&[(push_merchant(), 1000, Some(memo_for(&challenge.id)))]);
+    let error = verify_push(&challenge, &request, &bound)
+        .await
+        .expect_err("empty memo");
+    assert!(
+        error
+            .message
+            .contains("Hash credentials are not supported for a challenge with a memo."),
+        "{error}"
+    );
+}
+
+/// A hash credential can't pay a fee-sponsored challenge, whether the
+/// request being verified or the signed Challenge sets `feePayer: true`.
+#[tokio::test]
+async fn test_verify_hash_rejects_fee_sponsored_challenge() {
+    let sponsored_request = push_request(serde_json::json!({
+        "feePayer": true,
+        "supportedModes": ["pull", "push"],
+    }));
+    let plain_request = push_request(serde_json::json!({}));
+    let sponsored = push_challenge("challenge-sponsored", &sponsored_request);
+    let plain = push_challenge("challenge-plain", &plain_request);
+
+    // Read from the request being verified and from the signed Challenge.
+    for (name, challenge, request) in [
+        ("request", &plain, &sponsored_request),
+        ("signed", &sponsored, &plain_request),
+    ] {
+        let bound = push_receipt(&[(push_merchant(), 1000, Some(memo_for(&challenge.id)))]);
+        let error = verify_push(challenge, request, &bound)
+            .await
+            .expect_err(name);
+        assert!(
+            error
+                .message
+                .contains("Hash credentials are not supported for a fee-sponsored challenge."),
+            "{name}: {error}"
+        );
+    }
+}
+
 /// The primary transfer must carry this challenge's attribution memo: one on
 /// a split alone doesn't count.
 #[tokio::test]

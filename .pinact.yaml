@@ -14,3 +14,10 @@ rules:
     conditions:
       - expr: |
           ActionName == "tempoxyz/mpp-tools/.github/workflows/agents-sync.yml"
+  # The shared Dependabot auto-merge workflow is first-party and published
+  # without tags, so skip version-comment and min-age checks for it. Its SHA
+  # pin is still enforced.
+  - ignore: true
+    conditions:
+      - expr: |
+          ActionName == "tempoxyz/mpp-tools/.github/workflows/dependabot.yml"

@@ -339,6 +339,17 @@ pub trait PaymentProvider: Clone + Send + Sync {
         None
     }
 
+    /// Whether paying `challenge` resumes a payment this provider already made, such as a Zone
+    /// withdrawal still settling for it or for an earlier Challenge with the same terms, rather
+    /// than paying anew. [`LimitedProvider`](crate::client::spend::LimitedProvider) pays such a
+    /// Challenge without checking its limits again, as mppx's `resumes` spending hook, so a
+    /// provider that answers `true` must then only resume that payment. Providers that never
+    /// resume a payment answer `false`, the default.
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        let _ = challenge;
+        false
+    }
+
     /// Handle a named server-sent event from a paid response to `url`, such as
     /// an mppx session's `payment-need-voucher`, and return the work it
     /// triggers. Providers without in-stream payments return `None`, the default.
@@ -822,6 +833,16 @@ impl PaymentProvider for MultiProvider {
             .find_map(|provider| provider.dyn_funding_currency(challenge))
     }
 
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        // Asks the provider that pays it.
+        self.providers
+            .iter()
+            .find(|provider| {
+                provider.dyn_supports(challenge.method.as_str(), challenge.intent.as_str())
+            })
+            .is_some_and(|provider| provider.dyn_resumes_payment(challenge))
+    }
+
     fn accept_payment_header(&self) -> Option<String> {
         let mut entries: Vec<Entry> = Vec::new();
         for provider in &self.providers {
@@ -921,6 +942,7 @@ trait DynPaymentProvider: Send + Sync {
         data: &str,
     ) -> Option<PaymentEventFuture>;
     fn dyn_funding_currency(&self, challenge: &PaymentChallenge) -> Option<String>;
+    fn dyn_resumes_payment(&self, challenge: &PaymentChallenge) -> bool;
     fn dyn_accept_payment_header(&self) -> Option<String>;
     fn clone_box(&self) -> Box<dyn DynPaymentProvider>;
 }
@@ -1063,6 +1085,10 @@ impl<P: PaymentProvider + 'static> DynPaymentProvider for P {
 
     fn dyn_funding_currency(&self, challenge: &PaymentChallenge) -> Option<String> {
         PaymentProvider::funding_currency(self, challenge)
+    }
+
+    fn dyn_resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        PaymentProvider::resumes_payment(self, challenge)
     }
 
     fn dyn_accept_payment_header(&self) -> Option<String> {

@@ -160,9 +160,11 @@ async fn resolve_fee_token(
 /// every mode.
 ///
 /// A challenge whose request sets `methodDetails.memo` is never paid in
-/// `push` mode: servers refuse hash credentials for it, after the transfer
-/// has settled. Such a challenge that lists only `push` is an error, raised
-/// before anything is broadcast (as mppx does).
+/// `push` mode: servers refuse hash credentials for it (req-tempo-charge-053),
+/// after the transfer has settled. Such a challenge that lists only `push` is
+/// an error, raised before anything is broadcast (as mppx does). A
+/// fee-sponsored one is refused only on the hash path
+/// ([`ensure_hash_payable`]): a Zone withdrawal still pays it.
 fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
     let supported_modes = charge
         .method_details
@@ -193,19 +195,53 @@ fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
     }
 }
 
-/// Whether a charge request's `methodDetails` sets a server `memo`.
-pub(crate) fn sets_server_memo(charge: &ChargeRequest) -> bool {
+/// Refuse to pay `charge` with a hash when it sets `methodDetails.feePayer:
+/// true`: servers refuse a hash credential for a fee-sponsored charge
+/// (req-tempo-charge-031), after the transfer has settled. `push` is whether
+/// [`resolve_push_mode`] chose a hash; a Zone withdrawal is not checked.
+fn ensure_hash_payable(charge: &ChargeRequest, push: bool) -> Result<(), MppError> {
+    if push && is_fee_sponsored(charge) {
+        return Err(MppError::UnsupportedPaymentMethod(
+            "challenge sponsors fees but does not support pull mode".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a charge request's `methodDetails` sets `feePayer: true`: the
+/// server sponsors fees, so the charge is paid only with a transaction
+/// credential.
+fn is_fee_sponsored(charge: &ChargeRequest) -> bool {
     charge
         .method_details
         .as_ref()
-        .and_then(|details| details.get("memo"))
-        .is_some_and(|memo| !memo.is_null())
+        .and_then(|details| details.get("feePayer"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether a charge request's `methodDetails` sets a server `memo`.
+pub(crate) fn sets_server_memo(charge: &ChargeRequest) -> bool {
+    crate::protocol::methods::tempo::transfers::sets_server_memo(charge.method_details.as_ref())
+}
+
+/// The server memo the primary transfer carries, when the request sets one
+/// that is 32 bytes of hex. Any other memo, which servers on this version
+/// refuse to issue, is left out, and the primary transfer carries the
+/// attribution memo as it did before.
+pub(crate) fn primary_server_memo(charge: &ChargeRequest) -> Option<[u8; 32]> {
+    crate::protocol::methods::tempo::charge::parse_memo_bytes_checked(
+        crate::protocol::methods::tempo::transfers::server_memo(charge),
+    )
+    .ok()
+    .flatten()
 }
 
 /// Whether this client can pay `challenge` in a mode it supports: false for a
-/// non-zero Tempo charge that sets `methodDetails.memo` and lists only
-/// `push` in `supportedModes`, which only a hash credential could pay and
-/// servers refuse one for (mppx `canHandleChallenge`). Providers skip such an
+/// non-zero Tempo charge that sets `methodDetails.memo` or
+/// `methodDetails.feePayer: true` and lists only `push` in `supportedModes`,
+/// which only a hash credential could pay and servers refuse one for (mppx
+/// `canHandleChallenge`). Providers skip such an
 /// offer so another can be chosen. Other challenges, and requests that don't
 /// decode, are left to [`TempoCharge::from_challenge`] to report.
 pub(crate) fn can_pay_offer(challenge: &PaymentChallenge) -> bool {
@@ -217,10 +253,12 @@ pub(crate) fn can_pay_offer(challenge: &PaymentChallenge) -> bool {
     let Ok(charge) = challenge.request.decode::<ChargeRequest>() else {
         return true;
     };
-    if charge.amount_u256().map_or(true, |amount| amount.is_zero()) || !sets_server_memo(&charge) {
+    if charge.amount_u256().map_or(true, |amount| amount.is_zero())
+        || !(sets_server_memo(&charge) || is_fee_sponsored(&charge))
+    {
         return true;
     }
-    resolve_push_mode(&charge).is_ok()
+    resolve_push_mode(&charge).is_ok_and(|push| ensure_hash_payable(&charge, push).is_ok())
 }
 
 /// Resolve the transaction's `validBefore`: the requested timestamp, or
@@ -376,6 +414,21 @@ impl TempoCharge {
     /// transaction and sending its hash, without fee sponsorship (see
     /// [`is_push`](Self::is_push)).
     pub fn from_challenge(challenge: &PaymentChallenge) -> Result<Self, MppError> {
+        let charge = Self::parse(challenge)?;
+        let request: ChargeRequest = challenge.request.decode()?;
+        ensure_hash_payable(&request, charge.push)?;
+        Ok(charge)
+    }
+
+    /// Parse a challenge that a Zone withdrawal pays, with a `zone`
+    /// Credential: as [`from_challenge`](Self::from_challenge), except that a
+    /// fee-sponsored push-only charge is accepted, since only a hash
+    /// credential is refused for one.
+    pub(crate) fn from_zone_challenge(challenge: &PaymentChallenge) -> Result<Self, MppError> {
+        Self::parse(challenge)
+    }
+
+    fn parse(challenge: &PaymentChallenge) -> Result<Self, MppError> {
         challenge.validate_for_charge("tempo")?;
 
         let charge_req: ChargeRequest = challenge.request.decode()?;
@@ -385,11 +438,11 @@ impl TempoCharge {
         let currency = charge_req.currency_address()?;
         let amount = charge_req.amount_u256()?;
         let push = !amount.is_zero() && resolve_push_mode(&charge_req)?;
-        let memo = Some(crate::tempo::attribution::encode(
-            &challenge.id,
-            &challenge.realm,
-            None,
-        ));
+        // A memo the server sets goes on the primary transfer as is;
+        // otherwise the challenge's attribution memo does, as in mppx.
+        let memo = Some(primary_server_memo(&charge_req).unwrap_or_else(|| {
+            crate::tempo::attribution::encode(&challenge.id, &challenge.realm, None)
+        }));
         let chain_id = details.chain_id.unwrap_or(CHAIN_ID);
         // The client broadcasts a push payment itself and pays its own fees.
         let fee_payer = details.fee_payer() && !push;
@@ -1631,7 +1684,7 @@ mod tests {
     }
 
     #[test]
-    fn test_from_challenge_generates_bound_memo() {
+    fn test_from_challenge_uses_the_server_memo() {
         let request_json = serde_json::json!({
             "amount": "1000000",
             "currency": "0x20c0000000000000000000000000000000000000",
@@ -1648,12 +1701,42 @@ mod tests {
 
         assert_eq!(
             charge.memo(),
-            Some(crate::tempo::attribution::encode(
-                "test-id",
-                "api.example.com",
-                None
-            ))
+            Some(
+                alloy::hex::decode(
+                    "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+                )
+                .unwrap()
+                .try_into()
+                .unwrap()
+            )
         );
+    }
+
+    /// An empty memo, or one that is not 32 bytes of hex, sets no server memo:
+    /// the primary transfer carries the attribution memo, as before.
+    #[test]
+    fn test_from_challenge_falls_back_to_attribution_for_other_memos() {
+        for memo in ["", "0x1234", "not hex"] {
+            let request = Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+                "methodDetails": { "chainId": 42431, "memo": memo }
+            }))
+            .unwrap();
+            let challenge =
+                PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+            let charge = TempoCharge::from_challenge(&challenge).unwrap();
+            assert_eq!(
+                charge.memo(),
+                Some(crate::tempo::attribution::encode(
+                    "test-id",
+                    "api.example.com",
+                    None
+                )),
+                "memo {memo:?}"
+            );
+        }
     }
 
     #[test]
@@ -1852,48 +1935,84 @@ mod tests {
     }
 
     /// A challenge that sets `methodDetails.memo` is paid by pull, and one
-    /// that offers only push can't be paid (as mppx).
+    /// that offers only push can't be paid (as mppx). An empty memo is a
+    /// server memo too, as the hash verifier reads it, so a push-only offer
+    /// with one is refused before anything is broadcast.
     #[test]
     fn test_from_challenge_never_pushes_a_server_memo_challenge() {
         use serde_json::json;
 
-        let memo = format!("0x{}", "ab".repeat(32));
-        let cases = [
-            ("1000000", json!(null), Some(false)),
-            ("1000000", json!(["pull"]), Some(false)),
-            ("1000000", json!(["push", "pull"]), Some(false)),
-            ("1000000", json!(["push"]), None),
-            // Zero-amount charges are answered with a proof, which has no mode.
-            ("0", json!(["push"]), Some(false)),
-        ];
+        for memo in [format!("0x{}", "ab".repeat(32)), String::new()] {
+            let cases = [
+                ("1000000", json!(null), Some(false)),
+                ("1000000", json!(["pull"]), Some(false)),
+                ("1000000", json!(["push", "pull"]), Some(false)),
+                ("1000000", json!(["push"]), None),
+                // Zero-amount charges are answered with a proof, which has no mode.
+                ("0", json!(["push"]), Some(false)),
+            ];
 
-        for (amount, supported_modes, push) in cases {
+            for (amount, supported_modes, push) in cases {
+                let request = Base64UrlJson::from_value(&json!({
+                    "amount": amount,
+                    "currency": "0x20c0000000000000000000000000000000000000",
+                    "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+                    "methodDetails": {
+                        "chainId": 42431,
+                        "memo": memo,
+                        "supportedModes": supported_modes,
+                    },
+                }))
+                .unwrap();
+                let challenge =
+                    PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+
+                let result = TempoCharge::from_challenge(&challenge);
+                assert_eq!(
+                    result.as_ref().ok().map(TempoCharge::is_push),
+                    push,
+                    "amount {amount}, supportedModes {supported_modes}: {result:?}"
+                );
+                assert_eq!(
+                    can_pay_offer(&challenge),
+                    push.is_some(),
+                    "amount {amount}, supportedModes {supported_modes}"
+                );
+            }
+        }
+    }
+
+    /// A fee-sponsored charge is never paid with a hash (req-tempo-charge-031):
+    /// one that offers only push is refused on the hash path, while a Zone
+    /// withdrawal, which pays with a `zone` Credential, still takes it.
+    #[test]
+    fn test_fee_sponsored_push_only_challenge_is_paid_only_by_zone() {
+        use serde_json::json;
+
+        let challenge = |supported_modes: serde_json::Value| {
             let request = Base64UrlJson::from_value(&json!({
-                "amount": amount,
+                "amount": "1000000",
                 "currency": "0x20c0000000000000000000000000000000000000",
                 "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
                 "methodDetails": {
                     "chainId": 42431,
-                    "memo": memo,
+                    "feePayer": true,
                     "supportedModes": supported_modes,
                 },
             }))
             .unwrap();
-            let challenge =
-                PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+            PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request)
+        };
 
-            let result = TempoCharge::from_challenge(&challenge);
-            assert_eq!(
-                result.as_ref().ok().map(TempoCharge::is_push),
-                push,
-                "amount {amount}, supportedModes {supported_modes}: {result:?}"
-            );
-            assert_eq!(
-                can_pay_offer(&challenge),
-                push.is_some(),
-                "amount {amount}, supportedModes {supported_modes}"
-            );
-        }
+        let push_only = challenge(json!(["push"]));
+        let error = TempoCharge::from_challenge(&push_only).unwrap_err();
+        assert!(error.to_string().contains("sponsors fees"), "{error}");
+        assert!(!can_pay_offer(&push_only));
+        TempoCharge::from_zone_challenge(&push_only).unwrap();
+
+        let both = challenge(json!(["push", "pull"]));
+        assert!(!TempoCharge::from_challenge(&both).unwrap().is_push());
+        assert!(can_pay_offer(&both));
     }
 
     #[tokio::test]

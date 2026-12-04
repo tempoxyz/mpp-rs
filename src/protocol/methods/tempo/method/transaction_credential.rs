@@ -19,9 +19,11 @@ use super::fee_payer::FeePayerPolicy;
 use super::matching::{match_transfers, TransferSource};
 use super::memo::{
     assert_challenge_bound_memo, assert_challenge_bound_memos, challenge_bound_memo_error,
-    is_challenge_bound_memo,
+    is_challenge_bound_memo, reject_unbound_attribution,
 };
-use super::receipt_logs::{match_receipt_transfer_logs_with_settlement, ReceiptSenderPolicy};
+use super::receipt_logs::{
+    match_receipt_transfer_logs_with_settlement, MatchedTransferLog, ReceiptSenderPolicy,
+};
 use super::{ensure_challenge_not_expired, ChargeMethod};
 
 /// Check a transaction credential `source` against the recovered transaction
@@ -117,6 +119,25 @@ pub(super) struct TransactionValidationOptions<'a> {
     pub(super) require_exact_calls: bool,
     pub(super) machine_token_enabled: bool,
     pub(super) challenge_binding: Option<(&'a str, &'a str)>,
+    /// With `challenge_binding`, the matched transfers need not carry its
+    /// attribution memo, but may carry no other Challenge's: see
+    /// [`bound_memo_optional`].
+    pub(super) bound_memo_optional: bool,
+}
+
+/// Whether a pull transaction for `charge` may pay without the Challenge's
+/// attribution memo, as the mppx server decides it (`isChallengeBound` in
+/// mppx's `tempo/server/Charge.ts`): only a transaction the server co-signs
+/// as fee payer, for a Challenge without a body digest. Every other pull
+/// transaction must carry it.
+///
+/// mpp-rs applies this only to requests that set `methodDetails.memo`, whose
+/// primary transfer carries that memo in place of attribution; other
+/// requests keep requiring the attribution memo.
+pub(super) fn bound_memo_optional(charge: &ChargeRequest, digest: Option<&str>) -> bool {
+    charge.fee_payer()
+        && digest.is_none()
+        && super::super::transfers::sets_server_memo(charge.method_details.as_ref())
 }
 
 impl<P> ChargeMethod<P>
@@ -160,6 +181,7 @@ where
             require_exact_calls,
             machine_token_enabled,
             challenge_binding,
+            bound_memo_optional,
         } = options;
 
         if currency.is_zero() {
@@ -211,9 +233,13 @@ where
 
         if let Some(route) = machine_token_route {
             if let Some((challenge_id, realm)) = challenge_binding {
-                let memo = route.transfer.memo.ok_or_else(challenge_bound_memo_error)?;
-                if !is_challenge_bound_memo(&memo, challenge_id, realm) {
-                    return Err(challenge_bound_memo_error());
+                if bound_memo_optional {
+                    reject_unbound_attribution(route.transfer.memo.as_ref(), challenge_id, realm)?;
+                } else {
+                    let memo = route.transfer.memo.ok_or_else(challenge_bound_memo_error)?;
+                    if !is_challenge_bound_memo(&memo, challenge_id, realm) {
+                        return Err(challenge_bound_memo_error());
+                    }
                 }
             }
             return Ok(Some(route.settlement_sender));
@@ -243,11 +269,12 @@ where
         )?;
 
         if let Some((challenge_id, realm)) = challenge_binding {
-            assert_challenge_bound_memos(
-                matched.iter().filter_map(|transfer| transfer.memo.as_ref()),
-                challenge_id,
-                realm,
-            )?;
+            let memos = matched.iter().filter_map(|transfer| transfer.memo.as_ref());
+            if bound_memo_optional {
+                reject_unbound_attribution(memos, challenge_id, realm)?;
+            } else {
+                assert_challenge_bound_memos(memos, challenge_id, realm)?;
+            }
         }
 
         Ok(None)
@@ -260,6 +287,7 @@ where
         expected_chain_id: u64,
         challenge_id: &str,
         realm: &str,
+        digest: Option<&str>,
     ) -> Result<Address, VerificationError> {
         use alloy::eips::Encodable2718;
 
@@ -290,6 +318,7 @@ where
                     require_exact_calls: true,
                     machine_token_enabled: charge.machine_token_enabled(),
                     challenge_binding: Some((challenge_id, realm)),
+                    bound_memo_optional: bound_memo_optional(charge, digest),
                 },
             )?;
             return Ok(sender);
@@ -339,6 +368,7 @@ where
         challenge_id: &str,
         realm: &str,
         expires: Option<&str>,
+        digest: Option<&str>,
     ) -> Result<B256, VerificationError> {
         let tx_bytes = signed_tx
             .parse::<Bytes>()
@@ -359,6 +389,7 @@ where
                 expected_chain_id,
                 challenge_id,
                 realm,
+                digest,
             )?;
             ensure_transaction_credential_source(source, sender, expected_chain_id)?;
         }
@@ -442,6 +473,7 @@ where
                 require_exact_calls: charge.fee_payer(),
                 machine_token_enabled: charge.machine_token_enabled(),
                 challenge_binding: Some((challenge_id, realm)),
+                bound_memo_optional: bound_memo_optional(charge, digest),
             },
         )?;
 
@@ -579,7 +611,19 @@ where
                     settlement_senders: &settlement_senders,
                 },
             )?;
-            assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            if bound_memo_optional(charge, digest) {
+                reject_unbound_attribution(
+                    matched_logs.iter().filter_map(|log| match log {
+                        MatchedTransferLog::Transfer => None,
+                        MatchedTransferLog::Memo(memo) => Some(memo),
+                    }),
+                    challenge_id,
+                    realm,
+                )
+                .map_err(|error| VerificationError::credential_replayed(error.message))?;
+            } else {
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the
             // atomic claim so a concurrent hash credential for the same tx cannot

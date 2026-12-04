@@ -174,7 +174,12 @@ async fn request_verifier_rejects_before_any_402() {
     let response = result.unwrap_err().into_response();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"Unknown API key.");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["type"],
+        "https://paymentauth.org/problems/access-denied"
+    );
+    assert_eq!(body["detail"], "Unknown API key. No payment was settled.");
 }
 
 #[tokio::test]
@@ -206,7 +211,8 @@ async fn verifiers_see_the_uri_before_router_nesting() {
         .await
         .unwrap()
         .to_bytes();
-    assert_eq!(&body[..], b"/api/paid");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["detail"], "/api/paid. No payment was settled.");
 }
 
 #[tokio::test]

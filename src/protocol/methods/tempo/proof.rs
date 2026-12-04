@@ -170,11 +170,31 @@ pub fn recover_proof_signer(
                 "proof keychain envelope names a different account",
             ));
         }
+        if !is_primitive_signature_type(signature.signature.signature_type()) {
+            return Err(MppError::invalid_payload("unsupported proof signature"));
+        }
         signature.key_id(&hash)
     } else {
         return Err(MppError::invalid_payload("unsupported proof signature"));
     };
     recovered.map_err(|_| MppError::invalid_payload("proof signature recovery failed"))
+}
+
+/// Whether a Keychain envelope's inner signature is a primitive one (secp256k1,
+/// P256 or WebAuthn). From T14 it can also be a configurable account approval,
+/// whose `key_id` verifies the owner quorum only against the config it
+/// carries, so it does not authenticate the access key it names. Comparing
+/// types rather than matching variants compiles against tempo-primitives 1.11,
+/// which has no configurable account variant.
+#[cfg(feature = "evm")]
+pub(crate) fn is_primitive_signature_type(
+    signature_type: tempo_alloy::primitives::transaction::SignatureType,
+) -> bool {
+    use tempo_alloy::primitives::transaction::SignatureType;
+    matches!(
+        signature_type,
+        SignatureType::Secp256k1 | SignatureType::P256 | SignatureType::WebAuthn
+    )
 }
 
 #[cfg(feature = "evm")]
@@ -292,6 +312,42 @@ mod tests {
             "challenge-123",
             "api.example.com",
             &envelope(other)
+        )
+        .is_err());
+    }
+
+    /// A Keychain V2 envelope whose inner signature is a configurable account
+    /// approval names any address its own config approves, such as one of the
+    /// account's active access keys, so it never yields a key to look up.
+    /// tempo-primitives 1.11 rejects it while decoding; 1.16 decodes it.
+    #[cfg(feature = "tempo")]
+    #[test]
+    fn test_recover_proof_signer_rejects_nested_configurable_account() {
+        use crate::protocol::methods::tempo::configurable_account::tests::{config, owners, sign};
+        use tempo_alloy::primitives::transaction::KeychainSignature;
+
+        let account = alloy::signers::local::PrivateKeySigner::random().address();
+        let access_key = alloy::signers::local::PrivateKeySigner::random().address();
+        let attacker = owners(1);
+        let mut cfg = config(&attacker, 1);
+        cfg.version = 1;
+        let hash = signing_hash(account, 4217, "challenge-123", "api.example.com");
+        let inner = sign(
+            &[&attacker[0]],
+            access_key,
+            &cfg,
+            KeychainSignature::signing_hash(hash, account),
+        );
+        let mut envelope = vec![0x04];
+        envelope.extend_from_slice(account.as_slice());
+        envelope.extend_from_slice(&inner.to_bytes());
+
+        assert!(recover_proof_signer(
+            account,
+            4217,
+            "challenge-123",
+            "api.example.com",
+            &alloy::hex::encode_prefixed(envelope),
         )
         .is_err());
     }
