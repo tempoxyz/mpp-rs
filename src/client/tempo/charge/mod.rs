@@ -190,7 +190,7 @@ fn resolve_push_mode(charge: &ChargeRequest) -> Result<bool, MppError> {
         Ok(true)
     } else {
         Err(MppError::UnsupportedPaymentMethod(
-            "challenge supports neither pull nor push mode".into(),
+            "challenge supports no payment mode".into(),
         ))
     }
 }
@@ -221,7 +221,7 @@ fn is_fee_sponsored(charge: &ChargeRequest) -> bool {
 }
 
 /// Whether a charge request's `methodDetails` sets a server `memo`.
-fn sets_server_memo(charge: &ChargeRequest) -> bool {
+pub(crate) fn sets_server_memo(charge: &ChargeRequest) -> bool {
     crate::protocol::methods::tempo::transfers::sets_server_memo(charge.method_details.as_ref())
 }
 
