@@ -1391,6 +1391,7 @@ mod tests {
             policy: &crate::client::AcceptPaymentPolicy::Always,
             events: &events,
             max_payment_retries: 1,
+            require_https: false,
             waiting: Some(exchange.waiting()),
         };
         tokio::select! {

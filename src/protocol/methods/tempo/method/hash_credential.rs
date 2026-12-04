@@ -11,10 +11,11 @@ use crate::protocol::core::{ChallengeEcho, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ErrorCode, VerificationError};
 
+use super::super::transfers::sets_server_memo;
 use super::super::zone::IZonePortal;
 use super::super::{proof, TempoChargeExt, METHOD_NAME};
-use super::memo::assert_challenge_bound_memos;
-use super::receipt_logs::{match_receipt_transfers, ReceiptSenderPolicy};
+use super::memo::ChallengeBinding;
+use super::receipt_logs::{match_push_receipt_transfers, ReceiptSenderPolicy};
 use super::transaction_credential::funding_currency;
 use super::ChargeMethod;
 
@@ -43,6 +44,55 @@ pub(super) fn parse_hash_credential_source(
     Ok(Some(parsed.address))
 }
 
+/// Reject a hash credential for a challenge whose request sets
+/// `methodDetails.memo`, whatever its `supportedModes`.
+///
+/// A server memo is shared by every payer of a route, so it can't bind a
+/// pushed transfer to the client that claims it. Reads the signed
+/// Challenge's request as well as the one being verified, which can differ.
+fn ensure_no_server_memo(
+    charge: &ChargeRequest,
+    challenge: &ChallengeEcho,
+) -> Result<(), VerificationError> {
+    let signed = challenge.request.decode_value().ok();
+    let signed_details = signed
+        .as_ref()
+        .and_then(|request| request.get("methodDetails"));
+    if sets_server_memo(charge.method_details.as_ref()) || sets_server_memo(signed_details) {
+        return Err(VerificationError::new(
+            "Hash credentials are not supported for a challenge with a memo.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a charge request's `methodDetails` sets `feePayer: true`.
+fn is_fee_sponsored(method_details: Option<&serde_json::Value>) -> bool {
+    method_details
+        .and_then(|details| details.get("feePayer"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Reject a hash credential for a fee-sponsored challenge, whatever its
+/// `supportedModes` (req-tempo-charge-031). Reads the signed Challenge's
+/// request as well as the one being verified, which can differ.
+fn ensure_not_fee_sponsored(
+    charge: &ChargeRequest,
+    challenge: &ChallengeEcho,
+) -> Result<(), VerificationError> {
+    let signed = challenge.request.decode_value().ok();
+    let signed_details = signed
+        .as_ref()
+        .and_then(|request| request.get("methodDetails"));
+    if is_fee_sponsored(charge.method_details.as_ref()) || is_fee_sponsored(signed_details) {
+        return Err(VerificationError::new(
+            "Hash credentials are not supported for a fee-sponsored challenge.",
+        ));
+    }
+    Ok(())
+}
+
 fn request_settlement_senders(charge: &ChargeRequest, chain_id: u64) -> Vec<Address> {
     if charge.machine_token_enabled() {
         super::super::machine_token::settlement_sender(chain_id)
@@ -66,6 +116,9 @@ where
         challenge: &ChallengeEcho,
         reserve: bool,
     ) -> Result<(Receipt, Option<Address>), VerificationError> {
+        ensure_no_server_memo(charge, challenge)?;
+        ensure_not_fee_sponsored(charge, challenge)?;
+
         // Validate the source before reserving the hash.
         let source_address = parse_hash_credential_source(source, expected_chain_id)?;
 
@@ -121,7 +174,13 @@ where
 
         // Tempo uses TIP-20 tokens exclusively (no native token transfers)
         let settlement_senders = request_settlement_senders(charge, expected_chain_id);
-        let matched = match_receipt_transfers(
+        // The primary transfer must carry this challenge's attribution memo,
+        // and transfers paying other challenges in the same transaction are
+        // skipped. The receipt is settled, so a memo that is not bound to
+        // this challenge is final: it fails as a replay, not a retryable
+        // failure.
+        let binding = ChallengeBinding::new(&challenge.id, &challenge.realm);
+        let matched = match_push_receipt_transfers(
             receipt.logs(),
             currency,
             &expected,
@@ -132,16 +191,8 @@ where
                 transaction_sender: receipt.from(),
                 settlement_senders: &settlement_senders,
             },
+            &binding,
         )?;
-
-        // The receipt is settled, so a memo that is not bound to this
-        // challenge is final: answer it as a replay, not a retryable failure.
-        assert_challenge_bound_memos(
-            matched.iter().filter_map(|transfer| transfer.memo.as_ref()),
-            &challenge.id,
-            &challenge.realm,
-        )
-        .map_err(|error| VerificationError::credential_replayed(error.message))?;
 
         // The payer is the account the matched transfers debited, not the
         // submitter. Settlement-contract transfers are funded by the

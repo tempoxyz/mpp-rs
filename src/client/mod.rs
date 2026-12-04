@@ -43,6 +43,8 @@ mod fetch;
 pub(crate) mod flow;
 #[cfg(feature = "forward-proxy")]
 mod forward_proxy;
+#[cfg(feature = "client")]
+pub mod spend;
 
 #[cfg(feature = "middleware")]
 mod middleware;

@@ -26,11 +26,39 @@ pub struct Transfer {
 }
 
 /// Compute the validated transfer plan for a charge request.
+///
+/// The primary transfer names no memo, even when the request sets
+/// `methodDetails.memo`: as in the mppx server (`getExpectedTransfers` in
+/// mppx's `tempo/server/Charge.ts`), the primary transfer may carry any memo,
+/// and attribution is checked separately.
 pub fn get_request_transfers(charge: &ChargeRequest) -> Result<Vec<Transfer>, MppError> {
     let recipient = charge.recipient_address()?;
     let amount = charge.amount_u256()?;
     let details = charge.tempo_method_details()?;
     get_transfers(amount, recipient, None, details.splits.as_deref())
+}
+
+/// The memo string a charge request sets in `methodDetails.memo`, unless it
+/// is empty. Clients put it on the primary transfer in place of the
+/// attribution memo when it is 32 bytes of hex.
+pub(crate) fn server_memo(charge: &ChargeRequest) -> Option<&str> {
+    charge
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("memo"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|memo| !memo.is_empty())
+}
+
+/// Whether `methodDetails` sets a server memo: any value but null, the
+/// empty string included, as mppx reads it (`memo !== undefined`).
+///
+/// Issuance, the client's mode selection and the hash and transaction
+/// verifiers all read a server memo through this one predicate.
+pub(crate) fn sets_server_memo(method_details: Option<&serde_json::Value>) -> bool {
+    method_details
+        .and_then(|details| details.get("memo"))
+        .is_some_and(|memo| !memo.is_null())
 }
 
 /// Compute the ordered list of transfers for a charge.
@@ -332,20 +360,31 @@ mod tests {
     }
 
     #[test]
-    fn test_get_request_transfers_ignores_legacy_top_level_memo() {
-        let request = ChargeRequest {
+    fn test_get_request_transfers_ignores_the_server_memo() {
+        let memo = format!("0x{}", "ab".repeat(32));
+        let request = |memo: &str| ChargeRequest {
             amount: "1000000".to_string(),
             currency: format!("{:#x}", addr(0x20)),
             recipient: Some(format!("{:#x}", addr(0x01))),
-            method_details: Some(serde_json::json!({
-                "memo": "0x1234",
-            })),
+            method_details: Some(serde_json::json!({ "memo": memo })),
             ..Default::default()
         };
 
-        let transfers = get_request_transfers(&request).unwrap();
-        assert_eq!(transfers.len(), 1);
-        assert_eq!(transfers[0].memo, None);
+        for memo in [memo.as_str(), "0x1234", ""] {
+            let transfers = get_request_transfers(&request(memo)).unwrap();
+            assert_eq!(transfers.len(), 1);
+            assert_eq!(transfers[0].memo, None);
+        }
+
+        // An empty memo is still a server memo (as mppx reads it), but has
+        // no bytes to pay.
+        assert_eq!(server_memo(&request(&memo)), Some(memo.as_str()));
+        assert_eq!(server_memo(&request("")), None);
+        assert!(sets_server_memo(request("").method_details.as_ref()));
+        assert!(sets_server_memo(request(&memo).method_details.as_ref()));
+        assert!(!sets_server_memo(
+            Some(serde_json::json!({ "memo": null })).as_ref()
+        ));
     }
 
     #[test]

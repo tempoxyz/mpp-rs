@@ -51,6 +51,7 @@ pub struct PaymentMiddleware<P> {
     max_payment_retries: usize,
     http_client: Option<reqwest::Client>,
     redirects_disabled: bool,
+    require_https: Option<bool>,
 }
 
 impl<P> PaymentMiddleware<P> {
@@ -61,6 +62,7 @@ impl<P> PaymentMiddleware<P> {
             provider,
             http_client: None,
             redirects_disabled: false,
+            require_https: None,
             accept_payment_policy: AcceptPaymentPolicy::default(),
             events: ClientEvents::default(),
             max_payment_retries: DEFAULT_MAX_PAYMENT_RETRIES,
@@ -115,6 +117,16 @@ impl<P> PaymentMiddleware<P> {
     /// 402 response.
     pub fn with_max_payment_retries(mut self, max_payment_retries: usize) -> Self {
         self.max_payment_retries = max_payment_retries;
+        self
+    }
+
+    /// Turn HTTPS-only mode on or off, as mppx's `requireHttps` does: the
+    /// middleware then refuses to pay a `402` from a plain `http:` URL
+    /// outside loopback and returns an error before anything is signed.
+    /// Defaults to the `MPP_REQUIRE_HTTPS` environment variable; see
+    /// [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        self.require_https = Some(enabled);
         self
     }
 
@@ -179,6 +191,7 @@ where
             events: &self.events,
             max_payment_retries: self.max_payment_retries,
             waiting: None,
+            require_https: self.require_https.unwrap_or_else(crate::https::required),
         };
         flow.run(
             &mut NextExchange {

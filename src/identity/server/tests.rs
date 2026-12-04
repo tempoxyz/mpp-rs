@@ -317,7 +317,66 @@ async fn rejected_payment_check_rejects_the_paid_retry() {
         response.headers().get(header::CACHE_CONTROL).unwrap(),
         "no-store"
     );
-    assert_eq!(response.body(), "Not this payer.");
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/problem+json"
+    );
+    assert!(response.headers().get(WWW_AUTHENTICATE).is_none());
+    let body: serde_json::Value = serde_json::from_str(response.body()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "type": crate::identity::ACCESS_DENIED_TYPE,
+            "title": "Access Denied",
+            "status": 403,
+            // A payment-stage rejection answers a paid retry, whose client may
+            // have pushed the payment, so it claims nothing about settlement.
+            "detail": "Not this payer.",
+        })
+    );
+}
+
+#[test]
+fn only_a_403_rejection_gets_a_problem_details_body() {
+    let reject = |rejection: Rejection| IdentityRejection {
+        stage: RejectionStage::Request,
+        rejection,
+    };
+
+    let invalid = reject(Rejection::invalid("invalid proof")).into_response();
+    assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        invalid.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(invalid.body(), "invalid proof");
+
+    let forbidden = reject(
+        Rejection::forbidden("forbidden proof")
+            .with_header(
+                HeaderName::from_static("x-why"),
+                HeaderValue::from_static("nope"),
+            )
+            .with_header(header::CONTENT_LENGTH, HeaderValue::from_static("15")),
+    )
+    .into_response();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    assert_eq!(forbidden.headers().get("x-why").unwrap(), "nope");
+    // The verifier's Content-Length described its own body, not this one.
+    assert!(forbidden.headers().get(header::CONTENT_LENGTH).is_none());
+    assert_eq!(
+        forbidden.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let body: serde_json::Value = serde_json::from_str(forbidden.body()).unwrap();
+    assert_eq!(body["detail"], "forbidden proof. No payment was settled.");
+
+    let unavailable = reject(Rejection::new(RejectionStatus::Unavailable)).into_response();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unavailable.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
 }
 
 #[test]

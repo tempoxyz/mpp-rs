@@ -214,6 +214,7 @@ async fn send_with_payment<P: PaymentProvider>(
         events: &events,
         max_payment_retries,
         waiting: None,
+        require_https: crate::https::required(),
     };
     flow.run(&mut client, request, initial_response)
         .await

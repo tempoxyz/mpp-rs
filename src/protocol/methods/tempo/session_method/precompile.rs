@@ -663,15 +663,27 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
         return Ok(false);
     };
     let sig_hash = signed.signature_hash();
-    let keychain = match signed.signature() {
-        TempoSignature::Primitive(signature) => {
-            return Ok(signature
-                .recover_signer(&sig_hash)
-                .is_ok_and(|signer| signer == payer));
-        }
-        TempoSignature::Keychain(keychain) => keychain,
+    if let TempoSignature::Primitive(signature) = signed.signature() {
+        return Ok(signature
+            .recover_signer(&sig_hash)
+            .is_ok_and(|signer| signer == payer));
+    }
+    // Any other signature fails closed, including T14's TIP-1107 configurable
+    // account signature: it names its account without proving it, and only
+    // the account's on-chain configuration commitment does, which this check
+    // does not read. mppx verifies it against `getConfigCommitment` instead, so
+    // a configurable payer (which can open from T14 with a separate
+    // `authorizedSigner`) cannot bind a credential source here yet.
+    let TempoSignature::Keychain(keychain) = signed.signature() else {
+        return Ok(false);
     };
-    if keychain.user_address != payer {
+    // The same holds for a configurable account approval nested in a Keychain
+    // envelope (from T14): `key_id` checks its quorum only against the config
+    // the signature carries.
+    if !crate::protocol::methods::tempo::proof::is_primitive_signature_type(
+        keychain.signature.signature_type(),
+    ) || keychain.user_address != payer
+    {
         return Ok(false);
     }
     let Ok(access_key) = keychain.key_id(&sig_hash) else {
