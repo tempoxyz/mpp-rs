@@ -367,7 +367,8 @@ const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// The request body is buffered, used for body-digest challenge/verification,
 /// and then replayed to the inner service as `http_body_util::Full<Bytes>`.
 /// A request without a body binds no digest: it gets the verifier's unbound
-/// challenge and is verified without a body.
+/// Challenge and is verified without a body, unless its Credential echoes a
+/// digest, which must match the empty body.
 ///
 /// Buffering happens before any payment is made, so bodies larger than
 /// [`max_body_bytes`](Self::max_body_bytes) (2 MiB by default) are rejected
@@ -532,7 +533,9 @@ where
                 }
             };
 
-            let receipt_header = match verifier.verify_credential(&credential, bound).await {
+            let verified_body = crate::server::verified_body(&credential, &body);
+            let receipt_header = match verifier.verify_credential(&credential, verified_body).await
+            {
                 Ok(r) => r,
                 Err(error) => {
                     return Ok(rejection_response(&error, || challenge_for(bound)));
@@ -1953,6 +1956,40 @@ mod tests {
             assert!(challenges
                 .iter()
                 .all(|c| c.digest.as_deref() == Some(digest.as_str())));
+        }
+
+        /// A Credential on an empty body that echoes a digest is checked
+        /// against the empty body, so a Challenge bound to the empty body
+        /// (as earlier releases issued) still verifies.
+        #[tokio::test]
+        async fn test_body_layer_checks_an_echoed_digest_against_an_empty_body() {
+            let layer = PaymentBodyLayer::charge(&create_mpp_with_mock(), "0.10").unwrap();
+            let status_for = |challenge: String| {
+                let mut svc = layer.layer(BodyEchoService);
+                async move {
+                    let challenge = parse_www_authenticate(&challenge).unwrap();
+                    let credential = PaymentCredential::new(
+                        challenge.to_echo(),
+                        PaymentPayload::hash("0xdeadbeef"),
+                    );
+                    let req = Request::builder()
+                        .uri("/premium")
+                        .header(
+                            header::AUTHORIZATION,
+                            format_authorization(&credential).unwrap(),
+                        )
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .unwrap();
+                    svc.call(req).await.unwrap().status()
+                }
+            };
+
+            let unbound = layer.verifier.challenge().unwrap();
+            assert_eq!(status_for(unbound).await, StatusCode::OK);
+            let empty_bound = layer.verifier.challenge_with_body(b"").unwrap();
+            assert_eq!(status_for(empty_bound).await, StatusCode::OK);
+            let other_bound = layer.verifier.challenge_with_body(b"{}").unwrap();
+            assert_eq!(status_for(other_bound).await, StatusCode::PAYMENT_REQUIRED);
         }
 
         #[tokio::test]
