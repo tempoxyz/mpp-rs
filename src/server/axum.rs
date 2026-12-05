@@ -313,6 +313,9 @@ pub struct MppCharge<C: ChargeConfig> {
 /// This extractor consumes the request body, binds issued challenges to the
 /// body digest, verifies submitted credentials against the same bytes, and
 /// exposes the preserved bytes to the handler.
+/// A request without a body binds no digest: it gets the route's unbound
+/// Challenge and is verified as [`MppCharge`] verifies it, unless its
+/// Credential echoes a digest, which must match the empty body.
 ///
 /// The body is buffered before any payment is made, so its size is capped by
 /// axum's `DefaultBodyLimit` (2 MiB unless configured otherwise). Larger
@@ -1312,6 +1315,12 @@ async fn verify_route(
     body: Option<&[u8]>,
     identity: RouteIdentityInput,
 ) -> Result<(Receipt, Identified), MppChargeRejection> {
+    // A request without a body binds no digest, as mppx's `digest` route option does.
+    let body_bound = body.filter(|body| !body.is_empty());
+    let verified_body = match (&credential, body) {
+        (Ok(Some(credential)), Some(body)) => super::verified_body(credential, body),
+        _ => body_bound,
+    };
     let mppx_scope = options.mppx_scope.clone();
     let request_realm = options.request_realm.clone();
 
@@ -1352,7 +1361,7 @@ async fn verify_route(
         Ok(credential_str) => credential_str,
     };
     let Some(credential_str) = credential_str else {
-        let offers = route_offers(challenger.as_ref(), amount, options, body)
+        let offers = route_offers(challenger.as_ref(), amount, options, body_bound)
             .map_err(MppChargeRejection::InternalError)?;
         let rejection = MppChargeRejection::from_offers(offers);
         #[cfg(feature = "identity")]
@@ -1370,7 +1379,7 @@ async fn verify_route(
             Ok(credential) => Some(credential),
             Err(error) => {
                 let rejection = MppChargeRejection::from_error(error, || {
-                    route_offers(challenger.as_ref(), amount, options, body)
+                    route_offers(challenger.as_ref(), amount, options, body_bound)
                 });
                 return Err(identity_required(rejection, &mut call));
             }
@@ -1388,7 +1397,7 @@ async fn verify_route(
                     &credential_str,
                     amount,
                     mppx_scope,
-                    body,
+                    verified_body,
                     request_realm.as_deref(),
                     gate,
                 )
@@ -1399,7 +1408,7 @@ async fn verify_route(
                 &credential_str,
                 amount,
                 mppx_scope,
-                body,
+                verified_body,
                 request_realm.as_deref(),
             )
             .await
@@ -1411,7 +1420,7 @@ async fn verify_route(
             &credential_str,
             amount,
             mppx_scope,
-            body,
+            verified_body,
             request_realm.as_deref(),
         )
         .await
@@ -1421,7 +1430,7 @@ async fn verify_route(
         Ok(receipt) => receipt,
         Err(error) => {
             let rejection = MppChargeRejection::from_error(error, || {
-                route_offers(challenger.as_ref(), amount, options, body)
+                route_offers(challenger.as_ref(), amount, options, body_bound)
             });
             #[cfg(feature = "identity")]
             let rejection = identity_required(rejection, &mut call);
