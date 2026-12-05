@@ -1596,6 +1596,13 @@ mod tests {
         // Through a MultiProvider, the provider that pays it releases it.
         drop_unsent(MultiProvider::new().with(provider.clone()));
         assert_eq!(provider.counts(), (0, 0, 2));
+
+        // Through a LimitedProvider, the wrapped provider releases it.
+        drop_unsent(crate::client::spend::LimitedProvider::new(
+            provider.clone(),
+            crate::client::spend::SpendingLimits::new(),
+        ));
+        assert_eq!(provider.counts(), (0, 0, 3));
     }
 
     #[test]
