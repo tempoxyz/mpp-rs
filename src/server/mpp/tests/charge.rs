@@ -1265,13 +1265,13 @@ fn grace_mpp(grace: std::time::Duration) -> Mpp<TempoSuccessMethod> {
         offers_builder()
             .chain_id(CHAIN_ID)
             .zones(Zones::ids([3]).unwrap())
-            .zone_credential_grace(grace),
+            .credential_grace(grace),
     )
 }
 
 #[cfg(feature = "tempo")]
 #[tokio::test]
-async fn test_zone_credential_grace_applies_only_to_zone_credentials() {
+async fn test_credential_grace_applies_only_to_hash_and_zone_credentials() {
     let grace = std::time::Duration::from_secs(60);
     let mpp = grace_mpp(grace);
     let (credential, expected) = expired_offer(&mpp, time::Duration::seconds(1), zone_payload());
@@ -1279,10 +1279,33 @@ async fn test_zone_credential_grace_applies_only_to_zone_credentials() {
         .await
         .unwrap();
 
-    // A hash credential for an expired challenge gets no grace.
+    // As in mppx, a hash credential for an expired challenge gets the grace
+    // too: the method then requires its transaction to predate the expiry.
     let (credential, expected) = expired_offer(
         &mpp,
         time::Duration::seconds(1),
+        PaymentPayload::hash(format!("0x{}", "cd".repeat(32))),
+    );
+    mpp.verify_credential_with_expected_request(&credential, &expected)
+        .await
+        .unwrap();
+
+    // A transaction credential, broadcast only now, gets none.
+    let (credential, expected) = expired_offer(
+        &mpp,
+        time::Duration::seconds(1),
+        PaymentPayload::transaction("0x76"),
+    );
+    let error = mpp
+        .verify_credential_with_expected_request(&credential, &expected)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
+
+    // Nor does a hash credential past the grace.
+    let (credential, expected) = expired_offer(
+        &mpp,
+        time::Duration::seconds(61),
         PaymentPayload::hash(format!("0x{}", "cd".repeat(32))),
     );
     let error = mpp
@@ -1343,7 +1366,19 @@ async fn test_zone_credential_grace_needs_a_challenge_issued_with_it() {
 
 #[cfg(feature = "tempo")]
 #[test]
-fn test_zone_credential_grace_is_refused_with_a_relay() {
+fn test_credential_grace_is_refused_with_a_relay() {
+    let error = Mpp::create(
+        offers_builder()
+            .credential_grace(std::time::Duration::from_secs(60))
+            .relay(crate::server::TempoRelayConfig::new("test-api-key")),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Invalid configuration: credential_grace is not supported with relay(...)"
+    );
+    #[allow(deprecated)]
     let error = Mpp::create(
         offers_builder()
             .zone_credential_grace(std::time::Duration::from_secs(60))
@@ -1354,24 +1389,52 @@ fn test_zone_credential_grace_is_refused_with_a_relay() {
     assert!(error.to_string().contains("relay"), "{error}");
 }
 
+/// The deprecated `zone_credential_grace` still sets the grace, and
+/// `credential_grace` wins when both are set, as in mppx.
 #[cfg(feature = "tempo")]
 #[test]
-fn test_zone_credential_grace_rejects_more_than_five_minutes() {
-    let error = Mpp::create(
-        offers_builder().zone_credential_grace(std::time::Duration::from_millis(300_001)),
+#[allow(deprecated)]
+fn test_zone_credential_grace_is_a_deprecated_alias() {
+    let grace = std::time::Duration::from_secs(60);
+    let mpp = Mpp::create(offers_builder().zone_credential_grace(grace)).unwrap();
+    assert_eq!(mpp.config.credential_grace, grace);
+    let mpp = Mpp::create(
+        offers_builder()
+            .zone_credential_grace(grace)
+            .credential_grace(std::time::Duration::ZERO),
     )
-    .err()
     .unwrap();
+    assert!(mpp.config.credential_grace.is_zero());
+    let mpp = Mpp::create(
+        offers_builder()
+            .credential_grace(std::time::Duration::from_secs(30))
+            .zone_credential_grace(grace),
+    )
+    .unwrap();
+    assert_eq!(
+        mpp.config.credential_grace,
+        std::time::Duration::from_secs(30)
+    );
+}
+
+#[cfg(feature = "tempo")]
+#[test]
+fn test_credential_grace_rejects_more_than_five_minutes() {
+    let error =
+        Mpp::create(offers_builder().credential_grace(std::time::Duration::from_millis(300_001)))
+            .err()
+            .unwrap();
     assert!(
-        error.to_string().contains("zone_credential_grace"),
+        error
+            .to_string()
+            .contains("credential_grace must be at most"),
         "{error}"
     );
-    Mpp::create(offers_builder().zone_credential_grace(std::time::Duration::from_secs(300)))
-        .unwrap();
+    Mpp::create(offers_builder().credential_grace(std::time::Duration::from_secs(300))).unwrap();
 }
 
 /// `Mpp::new` honors the method's own Zone settings, as `Mpp::create` does:
-/// its `zone_credential_grace`, and a relay's refusal of Zone Challenges.
+/// its `credential_grace`, and a relay's refusal of Zone Challenges.
 #[cfg(feature = "tempo")]
 #[test]
 fn test_mpp_new_honors_the_method_zone_settings() {
@@ -1394,17 +1457,17 @@ fn test_mpp_new_honors_the_method_zone_settings() {
     let grace = std::time::Duration::from_secs(60);
     let mpp = new_mpp(
         TempoChargeMethod::new(provider.clone())
-            .with_zone_credential_grace(grace)
+            .with_credential_grace(grace)
             .unwrap(),
     );
-    assert_eq!(mpp.config.zone_credential_grace, grace);
+    assert_eq!(mpp.config.credential_grace, grace);
     let challenges = mpp
         .charge_with_options("0.10", ChargeOptions::default())
         .unwrap();
     assert!(has_expiry_grace(challenges[0].opaque.as_ref()));
 
     let mpp = new_mpp(TempoChargeMethod::new(provider.clone()));
-    assert!(mpp.config.zone_credential_grace.is_zero());
+    assert!(mpp.config.credential_grace.is_zero());
     let challenges = mpp
         .charge_with_options("0.10", ChargeOptions::default())
         .unwrap();

@@ -501,11 +501,19 @@ where
                 Some(previous) if previous.challenge().id == challenge.id => previous,
                 Some(previous) => {
                     // A refused hash or Zone credential's payment is already
-                    // on chain: paying a new challenge would pay twice.
+                    // on chain: paying a new challenge would pay twice, so, as
+                    // mppx does, hand back its transaction hash to reconcile.
                     let settled = crate::client::flow::already_settled(previous.credential());
+                    let transaction_hash = previous
+                        .credential()
+                        .payload
+                        .get("hash")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
                     previous.rollback().await?;
                     if settled {
-                        return response.map_err(McpClientError::Transport);
+                        return Err(MppError::PaymentOutcomeUnknown { transaction_hash }.into());
                     }
                     let management = McpManagement::new(&self.caller, params.clone());
                     self.payment.pay(challenge, Some(&management)).await?
@@ -2078,9 +2086,16 @@ mod tests {
         let provider = TestProvider::new();
         let client = McpClient::new(caller.clone(), provider.clone(), context());
 
-        let result = client.call_tool(params()).await.unwrap();
+        // As in mppx, the push payment's hash comes back to reconcile.
+        let error = client.call_tool(params()).await.unwrap_err();
 
-        assert_eq!(result["isError"], true);
+        assert!(
+            matches!(
+                error,
+                McpClientError::Payment(MppError::PaymentOutcomeUnknown { .. })
+            ),
+            "{error}"
+        );
         assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
         assert_eq!(caller.calls.lock().unwrap().len(), 2);
     }

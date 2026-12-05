@@ -801,6 +801,29 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             }
 
             if settled {
+                // As mppx does, a 402 offering a Challenge this client could
+                // pay is not paid: the push payment already moved funds, so
+                // hand back its transaction hash to reconcile instead. A 402
+                // without one is the server's final answer.
+                if status == StatusCode::PAYMENT_REQUIRED && self.offers_payable_challenge(&resp) {
+                    let error = HttpError::Payment(MppError::PaymentOutcomeUnknown {
+                        transaction_hash: credential
+                            .payload
+                            .get("hash")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                    });
+                    let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
+                    self.events
+                        .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
+                            challenge: Some(challenge),
+                            error: error.to_string(),
+                            reason,
+                        }))
+                        .await;
+                    return Err(error.into());
+                }
                 return Ok(resp);
             }
 
@@ -814,6 +837,22 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         }
 
         Ok(resp)
+    }
+
+    /// Whether `resp` offers a Challenge the provider supports.
+    fn offers_payable_challenge(&self, resp: &Response) -> bool {
+        parse_payable_challenges(
+            resp.headers()
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .map(|v| v.as_bytes()),
+        )
+        .into_iter()
+        .flatten()
+        .any(|challenge| {
+            self.provider
+                .supports(challenge.method.as_str(), challenge.intent.as_str())
+        })
     }
 
     /// Neither provider selection nor preparation can expand transport or
