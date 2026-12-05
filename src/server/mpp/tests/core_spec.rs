@@ -353,7 +353,7 @@ async fn test_issue_challenge_gives_a_custom_challenge_the_handlers_terms() {
         offers_builder()
             .chain_id(CHAIN_ID)
             .zones(Zones::ids([3]).unwrap())
-            .zone_credential_grace(std::time::Duration::from_secs(60)),
+            .credential_grace(std::time::Duration::from_secs(60)),
     );
     // A request built without the handler's chainId and Zones.
     let mut request = serde_json::to_value(

@@ -272,12 +272,21 @@ pub trait ChargeMethod: Clone + Send + Sync {
     }
 
     /// How long after its Challenge expires this method still accepts a
-    /// `zone` Credential, as mppx's `zoneCredentialGraceMs`.
+    /// `hash` or `zone` Credential, as mppx's `credentialGraceMs`.
     ///
     /// [`crate::server::Mpp`] issues charge Challenges with the expiry grace
-    /// marker while this is nonzero and lets a `zone` Credential for an
-    /// expired Challenge reach the method within it. The default is zero: no
+    /// marker while this is nonzero and lets such a Credential for an expired
+    /// Challenge reach the method within it. The default is
+    /// [`zone_credential_grace`](Self::zone_credential_grace), itself zero: no
     /// grace.
+    fn credential_grace(&self) -> std::time::Duration {
+        #[allow(deprecated)]
+        self.zone_credential_grace()
+    }
+
+    /// Deprecated: implement [`credential_grace`](Self::credential_grace),
+    /// which also covers `hash` Credentials. Read only by its default.
+    #[deprecated(note = "implement `credential_grace`, which also covers `hash` Credentials")]
     fn zone_credential_grace(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
