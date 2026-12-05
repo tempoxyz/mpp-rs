@@ -313,6 +313,8 @@ pub struct MppCharge<C: ChargeConfig> {
 /// This extractor consumes the request body, binds issued challenges to the
 /// body digest, verifies submitted credentials against the same bytes, and
 /// exposes the preserved bytes to the handler.
+/// A request without a body binds no digest: it gets the route's unbound
+/// challenge and is verified as [`MppCharge`] verifies it.
 ///
 /// The body is buffered before any payment is made, so its size is capped by
 /// axum's `DefaultBodyLimit` (2 MiB unless configured otherwise). Larger
@@ -1536,13 +1538,15 @@ where
                 mppx_scope,
                 request_realm,
             };
+            // A request without a body binds no digest, as mppx's `digest` route option does.
+            let bound = (!body.is_empty()).then_some(&body[..]);
             #[allow(clippy::let_unit_value)]
             let (receipt, identified) = verify_route(
                 challenger,
                 C::amount(),
                 options,
                 credential,
-                Some(&body),
+                bound,
                 identity,
             )
             .await?;

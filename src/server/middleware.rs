@@ -366,6 +366,8 @@ const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 ///
 /// The request body is buffered, used for body-digest challenge/verification,
 /// and then replayed to the inner service as `http_body_util::Full<Bytes>`.
+/// A request without a body binds no digest: it gets the verifier's unbound
+/// challenge and is verified without a body.
 ///
 /// Buffering happens before any payment is made, so bodies larger than
 /// [`max_body_bytes`](Self::max_body_bytes) (2 MiB by default) are rejected
@@ -505,12 +507,19 @@ where
                 verifier.credential_header(),
             );
 
+            // A request without a body binds no digest, as mppx's `digest` route option does.
+            let bound = (!body.is_empty()).then_some(&body[..]);
+            let challenge_for = |bound: Option<&[u8]>| match bound {
+                Some(body) => verifier.challenge_with_body(body),
+                None => verifier.challenge(),
+            };
+
             let credential = match auth_header {
                 // More than one Payment credential: 400 without a challenge.
                 Err(error) => return Ok(rejection_response(&error, || Err(String::new()))),
                 Ok(Some(c)) => c,
                 Ok(None) => {
-                    let challenge = match verifier.challenge_with_body(&body) {
+                    let challenge = match challenge_for(bound) {
                         Ok(c) => c,
                         Err(e) => {
                             return Ok(error_response(
@@ -523,12 +532,10 @@ where
                 }
             };
 
-            let receipt_header = match verifier.verify_credential(&credential, Some(&body)).await {
+            let receipt_header = match verifier.verify_credential(&credential, bound).await {
                 Ok(r) => r,
                 Err(error) => {
-                    return Ok(rejection_response(&error, || {
-                        verifier.challenge_with_body(&body)
-                    }));
+                    return Ok(rejection_response(&error, || challenge_for(bound)));
                 }
             };
 
@@ -1350,6 +1357,58 @@ mod tests {
             verify_body.lock().unwrap().as_deref(),
             Some(br#"{"query":"paid"}"#.as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn test_body_service_binds_no_digest_without_a_body() {
+        use tower_service::Service;
+
+        let challenge_body = Arc::new(std::sync::Mutex::new(None));
+        let layer = PaymentBodyLayer::new(BodyAwareVerifier {
+            challenge_body: challenge_body.clone(),
+            verify_body: Arc::new(std::sync::Mutex::new(None)),
+        });
+        let mut svc = layer.layer(BodyEchoService);
+
+        let req = Request::builder()
+            .uri("/premium")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+
+        let resp = svc.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE_HEADER).unwrap(),
+            "Payment id=\"legacy\""
+        );
+        assert_eq!(challenge_body.lock().unwrap().as_deref(), None);
+    }
+
+    #[tokio::test]
+    async fn test_body_service_verifies_without_a_body_unbound() {
+        use tower_service::Service;
+
+        let verify_body = Arc::new(std::sync::Mutex::new(None));
+        let layer = PaymentBodyLayer::new(BodyAwareVerifier {
+            challenge_body: Arc::new(std::sync::Mutex::new(None)),
+            verify_body: verify_body.clone(),
+        });
+        let mut svc = layer.layer(BodyEchoService);
+
+        let req = Request::builder()
+            .uri("/premium")
+            .header(header::AUTHORIZATION, "Payment eyJmYWtlIjp0cnVlfQ")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+
+        // The unbound verifier runs (this mock rejects), and the retry Challenge binds no body.
+        let resp = svc.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE_HEADER).unwrap(),
+            "Payment id=\"legacy\""
+        );
+        assert_eq!(verify_body.lock().unwrap().as_deref(), None);
     }
 
     fn body_aware_layer() -> PaymentBodyLayer<BodyAwareVerifier> {
