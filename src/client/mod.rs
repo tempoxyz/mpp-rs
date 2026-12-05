@@ -107,3 +107,78 @@ pub(crate) fn payment_credential_header_name(
     reqwest::header::HeaderName::from_bytes(challenge.credential_header().as_bytes())
         .unwrap_or(reqwest::header::AUTHORIZATION)
 }
+
+/// Credential fields a server reads a Payment credential from.
+const PAYMENT_CREDENTIAL_FIELDS: [reqwest::header::HeaderName; 2] = [
+    reqwest::header::AUTHORIZATION,
+    reqwest::header::HeaderName::from_static("payment-authorization"),
+];
+
+/// Attaches a Payment credential to `name`, as mppx's `setCredentialHeader`
+/// does: first drops the Payment members of `Authorization` and
+/// `Payment-Authorization`, so a retry never carries a stale credential in the
+/// field the new challenge does not select. Other members, such as an
+/// application's `Bearer` token, are kept.
+pub(crate) fn set_payment_credential(
+    headers: &mut reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+    value: reqwest::header::HeaderValue,
+) {
+    for field in &PAYMENT_CREDENTIAL_FIELDS {
+        let values: Vec<_> = headers.get_all(field).iter().cloned().collect();
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(values.len());
+        for value in values {
+            let Ok(text) = value.to_str() else {
+                kept.push(value);
+                continue;
+            };
+            match without_payment_members(text) {
+                None => kept.push(value),
+                Some(rest) => {
+                    changed = true;
+                    if let Ok(rest) = reqwest::header::HeaderValue::from_str(&rest) {
+                        if !rest.is_empty() {
+                            kept.push(rest);
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            headers.remove(field);
+            for value in kept {
+                headers.append(field, value);
+            }
+        }
+    }
+    headers.insert(name, value);
+}
+
+/// Removes the Payment members of a credential field value, matched as servers
+/// match them (comma-separated, scheme compared case-insensitively). Returns
+/// `None` when the value holds none.
+fn without_payment_members(value: &str) -> Option<String> {
+    let members: Vec<&str> = value.split(',').map(str::trim).collect();
+    let is_payment = |member: &&str| {
+        member
+            .get(..crate::protocol::core::PAYMENT_SCHEME.len())
+            .is_some_and(|scheme| {
+                scheme.eq_ignore_ascii_case(crate::protocol::core::PAYMENT_SCHEME)
+            })
+            && member[crate::protocol::core::PAYMENT_SCHEME.len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+    };
+    if !members.iter().any(is_payment) {
+        return None;
+    }
+    Some(
+        members
+            .into_iter()
+            .filter(|member| !member.is_empty() && !is_payment(member))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}

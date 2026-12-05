@@ -52,9 +52,10 @@ pub trait Transport: Send + Sync {
 
     /// Attach a credential string to a request.
     ///
-    /// When `challenge` is provided, the credential is placed in the HTTP field
-    /// selected by that challenge (`Authorization` by default, or
-    /// `Payment-Authorization` when advertised).
+    /// The credential is placed in the HTTP field selected by `challenge`
+    /// (`Authorization` by default, or `Payment-Authorization` when
+    /// advertised). Without `challenge`, a Payment credential's own echoed
+    /// challenge selects the field, as in mppx.
     fn set_credential(
         &self,
         request: Self::Request,
@@ -67,7 +68,8 @@ pub trait Transport: Send + Sync {
 ///
 /// - Detects payment required via 402 status
 /// - Selects the first valid Payment challenge across repeated or combined headers
-/// - Sends credentials via `Authorization` header
+/// - Sends credentials in the field their challenge selects (`Authorization`
+///   by default), dropping any stale Payment credential first
 ///
 /// This is the default transport, matching mppx's `Transport.http()`.
 pub struct HttpTransport;
@@ -121,16 +123,145 @@ impl Transport for HttpTransport {
         credential: &str,
         challenge: Option<&PaymentChallenge>,
     ) -> Self::Request {
-        let header = challenge
-            .map(PaymentChallenge::credential_header)
-            .unwrap_or("Authorization");
-        request.header(header, credential)
+        // A Payment credential echoes its challenge, so callers that attach one
+        // without passing the challenge still send it in the field that
+        // challenge selects (`Payment-Authorization`).
+        let header = match challenge {
+            Some(challenge) => challenge.credential_header(),
+            None => credential_header(credential),
+        };
+        // Retries need a clonable request; one that cannot be cloned or built
+        // gets the field as before, and reports any build error when sent.
+        let Some((client, Ok(mut built))) = request.try_clone().map(|clone| clone.build_split())
+        else {
+            return request.header(header, credential);
+        };
+        let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(header.as_bytes()),
+            reqwest::header::HeaderValue::from_str(credential),
+        ) else {
+            return request.header(header, credential);
+        };
+        crate::client::set_payment_credential(built.headers_mut(), name, value);
+        reqwest::RequestBuilder::from_parts(client, built)
+    }
+}
+
+/// Returns the field the challenge a serialized Payment credential echoes
+/// selects, or `Authorization` for any other value.
+fn credential_header(credential: &str) -> &'static str {
+    match crate::protocol::core::parse_authorization(credential) {
+        Ok(parsed)
+            if crate::protocol::core::advertised_credential_header(
+                parsed.challenge.header.as_deref(),
+            )
+            .is_some() =>
+        {
+            crate::protocol::core::PAYMENT_AUTHORIZATION_HEADER
+        }
+        _ => "Authorization",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn serialized_credential(header: Option<&str>) -> String {
+        use crate::protocol::core::{format_authorization, Base64UrlJson, PaymentCredential};
+        let request = Base64UrlJson::from_value(&serde_json::json!({"amount": "1000"})).unwrap();
+        let mut challenge = PaymentChallenge::new("id", "api", "tempo", "charge", request);
+        if let Some(header) = header {
+            challenge = challenge.with_header(header);
+        }
+        let credential =
+            PaymentCredential::new(challenge.to_echo(), serde_json::json!({"hash": "0x01"}));
+        format_authorization(&credential).unwrap()
+    }
+
+    fn sent_headers(request: reqwest::RequestBuilder) -> reqwest::header::HeaderMap {
+        request.build().unwrap().headers().clone()
+    }
+
+    #[test]
+    fn test_set_credential_uses_header_its_challenge_selects() {
+        let client = reqwest::Client::new();
+        let credential = serialized_credential(Some("Payment-Authorization"));
+        let headers =
+            sent_headers(http().set_credential(client.get("http://localhost/"), &credential, None));
+        assert_eq!(headers["payment-authorization"], credential.as_str());
+        assert!(headers.get("authorization").is_none());
+
+        let credential = serialized_credential(None);
+        let headers =
+            sent_headers(http().set_credential(client.get("http://localhost/"), &credential, None));
+        assert_eq!(headers["authorization"], credential.as_str());
+
+        let credential = serialized_credential(Some("Authorization"));
+        let headers =
+            sent_headers(http().set_credential(client.get("http://localhost/"), &credential, None));
+        assert_eq!(headers["authorization"], credential.as_str());
+        assert!(headers.get("payment-authorization").is_none());
+
+        let headers = sent_headers(http().set_credential(
+            client.get("http://localhost/"),
+            "custom-credential",
+            None,
+        ));
+        assert_eq!(headers["authorization"], "custom-credential");
+    }
+
+    #[test]
+    fn test_set_credential_clears_stale_payment_credential() {
+        let client = reqwest::Client::new();
+        let stale = serialized_credential(Some("Payment-Authorization"));
+        let fresh = serialized_credential(None);
+        let headers = sent_headers(
+            http().set_credential(
+                client
+                    .get("http://localhost/")
+                    .header("Payment-Authorization", &stale),
+                &fresh,
+                None,
+            ),
+        );
+        assert_eq!(headers["authorization"], fresh.as_str());
+        assert!(headers.get("payment-authorization").is_none());
+    }
+
+    #[test]
+    fn test_set_credential_drops_only_payment_members_in_any_case() {
+        let client = reqwest::Client::new();
+        let fresh = serialized_credential(None);
+        let headers = sent_headers(
+            http().set_credential(
+                client
+                    .get("http://localhost/")
+                    .header("Authorization", "payment stale")
+                    .header("Payment-Authorization", "Bearer app, PAYMENT stale"),
+                &fresh,
+                None,
+            ),
+        );
+        assert_eq!(headers["authorization"], fresh.as_str());
+        assert_eq!(headers.get_all("authorization").iter().count(), 1);
+        assert_eq!(headers["payment-authorization"], "Bearer app");
+    }
+
+    #[test]
+    fn test_set_credential_keeps_non_payment_payment_authorization() {
+        let client = reqwest::Client::new();
+        let headers = sent_headers(
+            http().set_credential(
+                client
+                    .get("http://localhost/")
+                    .header("Payment-Authorization", "Bearer app"),
+                &serialized_credential(None),
+                None,
+            ),
+        );
+        assert_eq!(headers["payment-authorization"], "Bearer app");
+    }
 
     #[test]
     fn test_http_transport_name() {
