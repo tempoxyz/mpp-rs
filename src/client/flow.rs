@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use reqwest::header::{HeaderMap, HeaderValue, HOST, WWW_AUTHENTICATE};
 use reqwest::{Method, Request, Response, StatusCode};
@@ -149,10 +151,30 @@ pub async fn send_with_exchange<P: PaymentProvider, X: Exchange>(
         policy,
         events,
         max_payment_retries,
+        waiting: None,
         require_https: crate::https::required(),
     }
     .run(exchange, request, None)
     .await
+}
+
+/// Set by an exchange while its send waits with nothing in flight, such as
+/// identity provers refreshing a proof after a `401` before a paid attempt
+/// leaves again. A paid attempt dropped while it is set is rolled back, as one
+/// whose send failed before it left.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Waiting(Arc<AtomicBool>);
+
+impl Waiting {
+    /// Marks whether the send now waits with nothing in flight.
+    pub(crate) fn set(&self, waiting: bool) {
+        self.0.store(waiting, Ordering::SeqCst);
+    }
+
+    /// Whether the send waits with nothing in flight.
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// Answers `402 Payment Required` responses by paying a challenge and
@@ -162,6 +184,9 @@ pub(crate) struct PaymentFlow<'a, P> {
     pub(crate) policy: &'a AcceptPaymentPolicy,
     pub(crate) events: &'a ClientEvents,
     pub(crate) max_payment_retries: usize,
+    /// The exchange's [`Waiting`] signal, when it can wait before a paid
+    /// attempt leaves.
+    pub(crate) waiting: Option<Waiting>,
     /// HTTPS-only mode: never send a Credential to a plain `http:` URL
     /// outside loopback.
     pub(crate) require_https: bool,
@@ -454,7 +479,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 }
                 None => None,
             };
-            let (challenge, credential, pending) = match reused {
+            let (challenge, credential, mut pending) = match reused {
                 Some(pending) => {
                     if is_cross_realm_proof_with_trust(
                         &challenge,
@@ -665,7 +690,16 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 auth_header,
             );
 
-            resp = match exchange.send(paid).await {
+            // Cancelled while the exchange waits with nothing in flight, the
+            // Credential is released as unused, as after an unsent failure.
+            let unsent_on_drop = self
+                .waiting
+                .clone()
+                .filter(|_| !already_settled(&credential));
+            pending.roll_back_if_dropped_while(unsent_on_drop);
+            let sent = exchange.send(paid).await;
+            pending.roll_back_if_dropped_while(None);
+            resp = match sent {
                 Ok(resp) => resp,
                 Err(err) if exchange.unsent() && !already_settled(&credential) => {
                     // The Credential never left: release it as unused. A hash
