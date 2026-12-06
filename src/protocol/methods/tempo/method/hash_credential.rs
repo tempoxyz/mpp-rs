@@ -134,18 +134,25 @@ where
         // release's marker came with replay claims that ended at the expiry.
         let expired = super::zone_credential::expired_at(challenge.expires.as_deref())?;
         if let Some(expires_at) = expired {
-            let grace = if crate::protocol::core::expiry_grace::has_hash_expiry_grace(
-                challenge.opaque.as_ref(),
-            ) {
-                self.credential_grace
-            } else {
-                std::time::Duration::ZERO
-            };
-            if time::OffsetDateTime::now_utc() >= expires_at + grace {
-                return Err(VerificationError::expired(format!(
-                    "Challenge expired at {}",
-                    challenge.expires.as_deref().unwrap_or_default()
-                )));
+            // As mppx checks the grace once before verifying, only a direct
+            // `verify` checks it here, before any RPC call. `Mpp` already
+            // checked it before `validate` and `broadcast_authenticated`, so a
+            // Credential that expires during their RPC calls is still accepted
+            // when its transaction was mined before the expiry.
+            if reserve && !self.authenticated_expiry {
+                let grace = if crate::protocol::core::expiry_grace::has_hash_expiry_grace(
+                    challenge.opaque.as_ref(),
+                ) {
+                    self.credential_grace
+                } else {
+                    std::time::Duration::ZERO
+                };
+                if time::OffsetDateTime::now_utc() - expires_at >= grace {
+                    return Err(VerificationError::expired(format!(
+                        "Challenge expired at {}",
+                        challenge.expires.as_deref().unwrap_or_default()
+                    )));
+                }
             }
             // Accepting a late Credential needs a block lookup: refuse one
             // whose transaction hash is already claimed before reading the

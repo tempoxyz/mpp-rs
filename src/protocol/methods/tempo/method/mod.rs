@@ -615,6 +615,13 @@ where
         self.credential_grace
     }
 
+    /// The same grace as [`credential_grace`](Self::credential_grace), so
+    /// wrappers that still forward the deprecated accessor keep it.
+    #[allow(deprecated)]
+    fn zone_credential_grace(&self) -> std::time::Duration {
+        self.credential_grace
+    }
+
     fn verifies_zone_credentials(&self) -> bool {
         self.relay.is_none()
     }

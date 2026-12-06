@@ -666,6 +666,34 @@ async fn test_credential_grace_needs_a_grace_and_this_release_marker() {
     }
 }
 
+/// After `Mpp` checked the expiry, a hash Credential whose challenge expires
+/// during verification's RPC calls is still accepted, even with no grace,
+/// when its transaction was mined before the expiry.
+#[tokio::test]
+async fn test_hash_expiring_after_the_server_check_is_accepted() {
+    use super::zone_credential::block_at;
+    let (request, credential, receipt, expires) =
+        expired_hash_fixture(time::Duration::seconds(1), None);
+    let mut method = grace_hash_method(
+        &[receipt.clone(), block_at(expires - 30)],
+        std::time::Duration::ZERO,
+    );
+    method.authenticated_expiry = true;
+    method.verify(&credential, &request).await.unwrap();
+
+    // It still has to be mined before the expiry.
+    let (request, credential, receipt, expires) =
+        expired_hash_fixture(time::Duration::seconds(1), None);
+    let mut method = grace_hash_method(&[receipt, block_at(expires)], std::time::Duration::ZERO);
+    method.authenticated_expiry = true;
+    let error = method.verify(&credential, &request).await.unwrap_err();
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Expired),
+        "{error}"
+    );
+}
+
 // ==================== Push payments and attribution ====================
 
 const PUSH_REALM: &str = "api.example.com";

@@ -1330,6 +1330,27 @@ async fn test_credential_grace_applies_only_to_hash_and_zone_credentials() {
     assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
 }
 
+/// A grace too large to add to the expiry (a custom method's is unbounded)
+/// still refuses an ineligible Credential as expired instead of panicking.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_unbounded_credential_grace_does_not_overflow() {
+    let mut mpp = grace_mpp(std::time::Duration::from_secs(60));
+    std::sync::Arc::get_mut(&mut mpp.config)
+        .unwrap()
+        .credential_grace = std::time::Duration::MAX;
+    let (credential, expected) = expired_offer(
+        &mpp,
+        time::Duration::seconds(1),
+        PaymentPayload::transaction("0x76"),
+    );
+    let error = mpp
+        .verify_credential_with_expected_request(&credential, &expected)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
+}
+
 #[cfg(feature = "tempo")]
 #[tokio::test]
 async fn test_zone_credential_grace_needs_a_challenge_issued_with_it() {
@@ -1455,11 +1476,15 @@ fn test_mpp_new_honors_the_method_zone_settings() {
     };
 
     let grace = std::time::Duration::from_secs(60);
-    let mpp = new_mpp(
-        TempoChargeMethod::new(provider.clone())
-            .with_credential_grace(grace)
-            .unwrap(),
-    );
+    let method = TempoChargeMethod::new(provider.clone())
+        .with_credential_grace(grace)
+        .unwrap();
+    // The deprecated accessor reports the same grace, for wrappers that
+    // still forward it.
+    #[allow(deprecated)]
+    let forwarded = crate::protocol::traits::ChargeMethod::zone_credential_grace(&method);
+    assert_eq!(forwarded, grace);
+    let mpp = new_mpp(method);
     assert_eq!(mpp.config.credential_grace, grace);
     let challenges = mpp
         .charge_with_options("0.10", ChargeOptions::default())

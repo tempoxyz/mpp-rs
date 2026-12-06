@@ -324,17 +324,21 @@ where
     ) -> bool {
         use crate::protocol::core::expiry_grace::{has_expiry_grace, has_hash_expiry_grace};
         let grace = self.config.credential_grace;
-        if grace.is_zero() || time::OffsetDateTime::now_utc() >= expires_at + grace {
+        if grace.is_zero() {
             return false;
         }
         // Only a challenge issued with the grace on, which carries the
         // HMAC-bound marker, gets it; a `hash` Credential only for the marker
         // this release issues.
         let opaque = credential.challenge.opaque.as_ref();
-        credential.charge_payload().is_ok_and(|payload| {
+        let eligible = credential.charge_payload().is_ok_and(|payload| {
             (payload.is_zone() && has_expiry_grace(opaque))
                 || (payload.is_hash() && has_hash_expiry_grace(opaque))
-        })
+        });
+        // Compare the time since expiry with the grace instead of adding the
+        // grace to the expiry: a custom method's grace is unbounded, and the
+        // sum can overflow.
+        eligible && time::OffsetDateTime::now_utc() - expires_at < grace
     }
 
     #[cfg(not(feature = "tempo"))]
