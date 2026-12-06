@@ -130,7 +130,7 @@ impl Transport for HttpTransport {
             Some(challenge) => challenge.credential_header(),
             None => credential_header(credential),
         };
-        // Retries need a clonable request; one that cannot be cloned or built
+        // Retries need a cloneable request; one that cannot be cloned or built
         // gets the field as before, and reports any build error when sent.
         let Some((client, Ok(mut built))) = request.try_clone().map(|clone| clone.build_split())
         else {
@@ -261,6 +261,61 @@ mod tests {
             ),
         );
         assert_eq!(headers["payment-authorization"], "Bearer app");
+    }
+
+    #[test]
+    fn test_set_credential_keeps_sensitive_flag_of_kept_members() {
+        let client = reqwest::Client::new();
+        let mut mixed = reqwest::header::HeaderValue::from_static("Bearer app, Payment stale");
+        mixed.set_sensitive(true);
+        let headers = sent_headers(
+            http().set_credential(
+                client
+                    .get("http://localhost/")
+                    .header("Payment-Authorization", mixed),
+                &serialized_credential(None),
+                None,
+            ),
+        );
+        assert_eq!(headers["payment-authorization"], "Bearer app");
+        assert!(headers["payment-authorization"].is_sensitive());
+    }
+
+    #[test]
+    fn test_set_credential_replaces_selected_field_in_place() {
+        let client = reqwest::Client::new();
+        let stale = serialized_credential(None);
+        let other = serialized_credential(Some("Payment-Authorization"));
+        let fresh = serialized_credential(None);
+        let headers = sent_headers(
+            http().set_credential(
+                client
+                    .get("http://localhost/")
+                    .header("Authorization", &stale)
+                    .header("X-Other", &other),
+                &fresh,
+                None,
+            ),
+        );
+        let (first, value) = headers.iter().next().unwrap();
+        assert_eq!(first, reqwest::header::AUTHORIZATION);
+        assert_eq!(value, fresh.as_str());
+    }
+
+    #[test]
+    fn test_set_credential_keeps_field_without_payment_members() {
+        let client = reqwest::Client::new();
+        let commas = ",".repeat(1024);
+        let headers = sent_headers(
+            http().set_credential(
+                client
+                    .get("http://localhost/")
+                    .header("Payment-Authorization", &commas),
+                &serialized_credential(None),
+                None,
+            ),
+        );
+        assert_eq!(headers["payment-authorization"], commas.as_str());
     }
 
     #[test]

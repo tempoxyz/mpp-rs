@@ -115,16 +115,22 @@ const PAYMENT_CREDENTIAL_FIELDS: [reqwest::header::HeaderName; 2] = [
 ];
 
 /// Attaches a Payment credential to `name`, as mppx's `setCredentialHeader`
-/// does: first drops the Payment members of `Authorization` and
-/// `Payment-Authorization`, so a retry never carries a stale credential in the
-/// field the new challenge does not select. Other members, such as an
-/// application's `Bearer` token, are kept.
+/// does: first drops the Payment members of whichever of `Authorization` and
+/// `Payment-Authorization` the credential does not go to, so a retry never
+/// carries a stale credential in the field the new challenge does not select.
+/// Other members of that field, such as an application's `Bearer` token, are
+/// kept. The selected field is replaced, as mppx's `Headers.set` does.
 pub(crate) fn set_payment_credential(
     headers: &mut reqwest::header::HeaderMap,
     name: reqwest::header::HeaderName,
     value: reqwest::header::HeaderValue,
 ) {
     for field in &PAYMENT_CREDENTIAL_FIELDS {
+        // `insert` below replaces the selected field in place, keeping its
+        // position among the request's headers.
+        if *field == name {
+            continue;
+        }
         let values: Vec<_> = headers.get_all(field).iter().cloned().collect();
         let mut changed = false;
         let mut kept = Vec::with_capacity(values.len());
@@ -137,8 +143,9 @@ pub(crate) fn set_payment_credential(
                 None => kept.push(value),
                 Some(rest) => {
                     changed = true;
-                    if let Ok(rest) = reqwest::header::HeaderValue::from_str(&rest) {
+                    if let Ok(mut rest) = reqwest::header::HeaderValue::from_str(&rest) {
                         if !rest.is_empty() {
+                            rest.set_sensitive(value.is_sensitive());
                             kept.push(rest);
                         }
                     }
@@ -159,26 +166,29 @@ pub(crate) fn set_payment_credential(
 /// match them (comma-separated, scheme compared case-insensitively). Returns
 /// `None` when the value holds none.
 fn without_payment_members(value: &str) -> Option<String> {
-    let members: Vec<&str> = value.split(',').map(str::trim).collect();
-    let is_payment = |member: &&str| {
-        member
-            .get(..crate::protocol::core::PAYMENT_SCHEME.len())
-            .is_some_and(|scheme| {
-                scheme.eq_ignore_ascii_case(crate::protocol::core::PAYMENT_SCHEME)
-            })
-            && member[crate::protocol::core::PAYMENT_SCHEME.len()..]
-                .chars()
-                .next()
-                .is_none_or(char::is_whitespace)
-    };
-    if !members.iter().any(is_payment) {
+    let members = || value.split(',').map(str::trim);
+    if !members().any(is_payment_member) {
         return None;
     }
-    Some(
-        members
-            .into_iter()
-            .filter(|member| !member.is_empty() && !is_payment(member))
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
+    let mut kept = String::with_capacity(value.len());
+    for member in members().filter(|member| !member.is_empty() && !is_payment_member(member)) {
+        if !kept.is_empty() {
+            kept.push_str(", ");
+        }
+        kept.push_str(member);
+    }
+    Some(kept)
+}
+
+/// Whether a comma-separated member of a credential field is a Payment
+/// credential: the `Payment` scheme, in any case, then whitespace or nothing.
+fn is_payment_member(member: &str) -> bool {
+    let scheme = crate::protocol::core::PAYMENT_SCHEME;
+    member
+        .get(..scheme.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        && member[scheme.len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
 }
