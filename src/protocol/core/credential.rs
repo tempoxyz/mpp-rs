@@ -291,11 +291,20 @@ pub struct PaymentCredential {
 
 /// Read a present `source` as a string, so `null` is an error rather than
 /// an absent source; `#[serde(default)]` covers a missing field.
+///
+/// It reads through `Option`, as the derived `Serialize` writes a set source
+/// with `serialize_some`, so formats that encode `Some` as its own node read
+/// back what they wrote.
 fn deserialize_source<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    String::deserialize(deserializer).map(Some)
+    match Option::<String>::deserialize(deserializer)? {
+        Some(source) => Ok(Some(source)),
+        None => Err(serde::de::Error::custom(
+            "invalid credential source: expected a string, not null",
+        )),
+    }
 }
 
 impl PaymentCredential {
