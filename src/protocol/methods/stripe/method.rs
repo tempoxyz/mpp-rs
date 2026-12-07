@@ -15,12 +15,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 
 use crate::protocol::core::{PaymentCredential, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ChargeMethod as ChargeMethodTrait, VerificationError};
 
-use super::types::{StripeCredentialPayload, StripeMethodDetails};
+use super::types::{ConnectSettlement, StripeCredentialPayload, StripeMethodDetails};
 use super::{DEFAULT_STRIPE_API_BASE, METHOD_NAME};
 
 /// SDK identifier recorded in PaymentIntent metadata as `mpp_sdk`.
@@ -36,6 +37,32 @@ struct PaymentIntentResponse {
     status: String,
 }
 
+/// Resolves the Stripe Connect settlement for one Credential and the route's
+/// request, as mppx's `ResolveConnectSettlement` does.
+pub type ConnectResolver =
+    Arc<dyn Fn(&PaymentCredential, &ChargeRequest) -> Option<ConnectSettlement> + Send + Sync>;
+
+/// Server-side Stripe Connect settlement policy: fixed, or resolved per
+/// Credential.
+#[derive(Clone)]
+pub(crate) enum Connect {
+    Settlement(ConnectSettlement),
+    Resolver(ConnectResolver),
+}
+
+impl Connect {
+    fn resolve(
+        &self,
+        credential: &PaymentCredential,
+        request: &ChargeRequest,
+    ) -> Option<ConnectSettlement> {
+        match self {
+            Self::Settlement(settlement) => Some(settlement.clone()),
+            Self::Resolver(resolve) => resolve(credential, request),
+        }
+    }
+}
+
 /// Stripe charge method for one-time payment verification via SPTs.
 #[derive(Clone)]
 pub struct ChargeMethod {
@@ -44,6 +71,7 @@ pub struct ChargeMethod {
     payment_method_types: Vec<String>,
     api_base: String,
     client: reqwest::Client,
+    connect: Option<Connect>,
 }
 
 impl ChargeMethod {
@@ -65,7 +93,39 @@ impl ChargeMethod {
             payment_method_types,
             api_base: DEFAULT_STRIPE_API_BASE.to_string(),
             client: reqwest::Client::new(),
+            connect: None,
         }
+    }
+
+    /// Apply this Stripe Connect settlement (account context, application
+    /// fee, business of record, destination transfer, transfer group) to
+    /// every PaymentIntent this method creates, as mppx's `connect` option
+    /// does.
+    ///
+    /// The settlement is never part of the Challenge. It is validated
+    /// against each PaymentIntent amount before the PaymentIntent is created.
+    pub fn with_connect(mut self, settlement: ConnectSettlement) -> Self {
+        self.connect = Some(Connect::Settlement(settlement));
+        self
+    }
+
+    /// Resolve the Stripe Connect settlement for each Credential from the
+    /// Credential and the route's request, as mppx's `connect` resolver
+    /// does. `None` creates the PaymentIntent without Connect parameters.
+    pub fn with_connect_resolver<F>(mut self, resolve: F) -> Self
+    where
+        F: Fn(&PaymentCredential, &ChargeRequest) -> Option<ConnectSettlement>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.connect = Some(Connect::Resolver(Arc::new(resolve)));
+        self
+    }
+
+    pub(crate) fn with_connect_config(mut self, connect: Option<Connect>) -> Self {
+        self.connect = connect;
+        self
     }
 
     /// Override the Stripe API base URL (for testing with a mock server).
@@ -96,6 +156,7 @@ impl ChargeMethod {
         currency: &str,
         idempotency_key: &str,
         metadata: &HashMap<String, String>,
+        settlement: Option<&ConnectSettlement>,
     ) -> Result<(String, String), VerificationError> {
         let url = format!("{}/v1/payment_intents", self.api_base);
 
@@ -117,10 +178,32 @@ impl ChargeMethod {
         for (key, value) in metadata {
             params.push((format!("metadata[{key}]"), value.clone()));
         }
+        if let Some(settlement) = settlement {
+            if let Some(fee) = settlement.application_fee_amount {
+                params.push(("application_fee_amount".to_string(), fee.to_string()));
+            }
+            if let Some(account) = &settlement.on_behalf_of {
+                params.push(("on_behalf_of".to_string(), account.clone()));
+            }
+            if let Some(transfer) = &settlement.transfer_data {
+                params.push((
+                    "transfer_data[destination]".to_string(),
+                    transfer.destination.clone(),
+                ));
+                if let Some(amount) = transfer.amount {
+                    params.push(("transfer_data[amount]".to_string(), amount.to_string()));
+                }
+            }
+            if let Some(group) = &settlement.transfer_group {
+                params.push(("transfer_group".to_string(), group.clone()));
+            }
+        }
 
-        let response = self
-            .client
-            .post(&url)
+        let mut builder = self.client.post(&url);
+        if let Some(account) = settlement.and_then(|s| s.stripe_account.as_deref()) {
+            builder = builder.header("Stripe-Account", account);
+        }
+        let response = builder
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header(
                 "Authorization",
@@ -171,6 +254,41 @@ impl ChargeMethod {
         }
 
         Ok((pi.id, pi.status))
+    }
+
+    /// Validate a Stripe Connect settlement against the PaymentIntent amount
+    /// before the PaymentIntent is created, with mppx's checks and messages:
+    /// account identifiers are non-empty, and the application fee and
+    /// transfer amount are at most the PaymentIntent amount.
+    ///
+    /// See <https://paymentauth.org/draft-stripe-charge-00.html#name-stripe-connect-parameter-integrity>.
+    fn validate_connect_settlement(
+        amount: &str,
+        settlement: &ConnectSettlement,
+    ) -> Result<(), VerificationError> {
+        let payment_amount: u64 = amount
+            .parse()
+            .map_err(|_| VerificationError::new("Stripe amount must be a non-negative integer."))?;
+        let non_empty = |value: Option<&str>, name: &str| match value {
+            Some("") => Err(VerificationError::new(format!(
+                "Stripe Connect {name} must be non-empty."
+            ))),
+            _ => Ok(()),
+        };
+        let within = |value: Option<u64>, name: &str| match value {
+            Some(value) if value > payment_amount => Err(VerificationError::new(format!(
+                "Stripe Connect {name} must be less than or equal to the PaymentIntent amount."
+            ))),
+            _ => Ok(()),
+        };
+        non_empty(settlement.stripe_account.as_deref(), "stripeAccount")?;
+        non_empty(settlement.on_behalf_of.as_deref(), "onBehalfOf")?;
+        within(settlement.application_fee_amount, "applicationFeeAmount")?;
+        if let Some(transfer) = &settlement.transfer_data {
+            non_empty(Some(&transfer.destination), "transferData.destination")?;
+            within(transfer.amount, "transferData.amount")?;
+        }
+        Ok(())
     }
 
     /// Build the metadata that identifies and analyzes MPP PaymentIntents:
@@ -235,6 +353,16 @@ impl ChargeMethodTrait for ChargeMethod {
                 }
             }
 
+            // Server-side Connect settlement, validated before Stripe is
+            // called, as in mppx.
+            let settlement = this
+                .connect
+                .as_ref()
+                .and_then(|connect| connect.resolve(&credential, &charge_request));
+            if let Some(settlement) = &settlement {
+                Self::validate_connect_settlement(&charge_request.amount, settlement)?;
+            }
+
             // Build metadata: analytics + user metadata from methodDetails
             let mut metadata = Self::build_analytics(&credential);
             let details: StripeMethodDetails = charge_request
@@ -257,6 +385,7 @@ impl ChargeMethodTrait for ChargeMethod {
                     &charge_request.currency,
                     &idempotency_key,
                     &metadata,
+                    settlement.as_ref(),
                 )
                 .await?;
 
@@ -314,7 +443,7 @@ mod tests {
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
             .with_api_base("http://127.0.0.1:1");
         let err = method
-            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new())
+            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
             .await
             .unwrap_err();
         assert_eq!(err.to_problem_details(None).status, 500, "{err}");
@@ -406,6 +535,257 @@ mod tests {
         assert_eq!(metadata["mpp_challenge_id"], "challenge-id");
         assert!(!metadata.contains_key("mpp_is_mpp"));
         assert!(!metadata.contains_key("mpp_version"));
+    }
+
+    fn connect_credential() -> PaymentCredential {
+        let challenge = crate::protocol::core::ChallengeEcho {
+            id: "challenge-id".into(),
+            realm: "api.example.com".into(),
+            method: METHOD_NAME.into(),
+            intent: "charge".into(),
+            request: Default::default(),
+            expires: None,
+            description: None,
+            digest: None,
+            opaque: None,
+            header: None,
+        };
+        PaymentCredential::new(
+            challenge,
+            StripeCredentialPayload {
+                spt: "spt_connect".into(),
+                external_id: None,
+            },
+        )
+    }
+
+    fn connect_request(amount: &str) -> ChargeRequest {
+        ChargeRequest {
+            amount: amount.into(),
+            currency: "usd".into(),
+            ..Default::default()
+        }
+    }
+
+    fn full_settlement() -> ConnectSettlement {
+        ConnectSettlement {
+            stripe_account: Some("acct_platform".into()),
+            application_fee_amount: Some(100),
+            on_behalf_of: Some("acct_merchant".into()),
+            transfer_data: Some(super::super::TransferData {
+                destination: "acct_destination".into(),
+                amount: Some(800),
+            }),
+            transfer_group: Some("order_42".into()),
+        }
+    }
+
+    #[test]
+    fn test_connect_settlement_accepts_amounts_up_to_the_payment() {
+        let settlement = ConnectSettlement {
+            application_fee_amount: Some(1000),
+            transfer_data: Some(super::super::TransferData {
+                destination: "acct_destination".into(),
+                amount: Some(1000),
+            }),
+            ..Default::default()
+        };
+        ChargeMethod::validate_connect_settlement("1000", &settlement).unwrap();
+        ChargeMethod::validate_connect_settlement("1000", &full_settlement()).unwrap();
+        ChargeMethod::validate_connect_settlement("0", &ConnectSettlement::default()).unwrap();
+    }
+
+    #[test]
+    fn test_connect_settlement_rejections() {
+        let cases = [
+            (
+                "1000",
+                ConnectSettlement {
+                    application_fee_amount: Some(1001),
+                    ..Default::default()
+                },
+                "Stripe Connect applicationFeeAmount must be less than or equal to the PaymentIntent amount.",
+            ),
+            (
+                "1000",
+                ConnectSettlement {
+                    transfer_data: Some(super::super::TransferData {
+                        destination: "acct_destination".into(),
+                        amount: Some(1001),
+                    }),
+                    ..Default::default()
+                },
+                "Stripe Connect transferData.amount must be less than or equal to the PaymentIntent amount.",
+            ),
+            (
+                "1000",
+                ConnectSettlement {
+                    transfer_data: Some(super::super::TransferData::default()),
+                    ..Default::default()
+                },
+                "Stripe Connect transferData.destination must be non-empty.",
+            ),
+            (
+                "1000",
+                ConnectSettlement {
+                    stripe_account: Some(String::new()),
+                    ..Default::default()
+                },
+                "Stripe Connect stripeAccount must be non-empty.",
+            ),
+            (
+                "1000",
+                ConnectSettlement {
+                    on_behalf_of: Some(String::new()),
+                    ..Default::default()
+                },
+                "Stripe Connect onBehalfOf must be non-empty.",
+            ),
+            (
+                "10.5",
+                ConnectSettlement::default(),
+                "Stripe amount must be a non-negative integer.",
+            ),
+            (
+                "-1",
+                ConnectSettlement::default(),
+                "Stripe amount must be a non-negative integer.",
+            ),
+        ];
+        for (amount, settlement, message) in cases {
+            let err = ChargeMethod::validate_connect_settlement(amount, &settlement).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_connect_settlement_uses_mppx_field_names() {
+        let settlement = serde_json::to_value(full_settlement()).unwrap();
+        assert_eq!(
+            settlement,
+            serde_json::json!({
+                "stripeAccount": "acct_platform",
+                "applicationFeeAmount": 100,
+                "onBehalfOf": "acct_merchant",
+                "transferData": { "destination": "acct_destination", "amount": 800 },
+                "transferGroup": "order_42",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_invalid_connect_settlement_rejected_before_stripe() {
+        // An unreachable API base would fail with a 500; the Connect check
+        // must reject first.
+        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_api_base("http://127.0.0.1:1")
+            .with_connect(ConnectSettlement {
+                application_fee_amount: Some(1001),
+                ..Default::default()
+            });
+        let err =
+            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+                .await
+                .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "Stripe Connect applicationFeeAmount must be less than or equal to the PaymentIntent amount."
+            ),
+            "{err}"
+        );
+    }
+
+    async fn start_connect_mock() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Option<(Option<String>, HashMap<String, String>)>>>,
+    ) {
+        use axum::extract::{Form, State};
+        use axum::http::HeaderMap;
+
+        type Seen =
+            std::sync::Arc<std::sync::Mutex<Option<(Option<String>, HashMap<String, String>)>>>;
+        let seen: Seen = Default::default();
+        let app = axum::Router::new()
+            .route(
+                "/v1/payment_intents",
+                axum::routing::post(
+                    |State(seen): State<Seen>,
+                     headers: HeaderMap,
+                     Form(params): Form<HashMap<String, String>>| async move {
+                        let account = headers
+                            .get("Stripe-Account")
+                            .map(|v| v.to_str().unwrap().to_string());
+                        *seen.lock().unwrap() = Some((account, params));
+                        axum::Json(serde_json::json!({ "id": "pi_connect", "status": "succeeded" }))
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn test_connect_settlement_applied_to_payment_intent() {
+        let (url, seen) = start_connect_mock().await;
+        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_api_base(url)
+            .with_connect(full_settlement());
+        let receipt =
+            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+                .await
+                .unwrap();
+        assert_eq!(receipt.reference, "pi_connect");
+
+        let (account, params) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(account.as_deref(), Some("acct_platform"));
+        for (key, value) in [
+            ("amount", "1000"),
+            ("application_fee_amount", "100"),
+            ("on_behalf_of", "acct_merchant"),
+            ("transfer_data[destination]", "acct_destination"),
+            ("transfer_data[amount]", "800"),
+            ("transfer_group", "order_42"),
+        ] {
+            assert_eq!(params.get(key).map(String::as_str), Some(value), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connect_resolver_sees_the_request() {
+        let (url, seen) = start_connect_mock().await;
+        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_api_base(url.clone())
+            .with_connect_resolver(|credential, request| {
+                assert_eq!(credential.challenge.id, "challenge-id");
+                (request.amount == "1000").then(|| ConnectSettlement {
+                    transfer_data: Some(super::super::TransferData {
+                        destination: "acct_destination".into(),
+                        amount: None,
+                    }),
+                    ..Default::default()
+                })
+            });
+        ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+            .await
+            .unwrap();
+        let (account, params) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(account, None);
+        assert_eq!(
+            params.get("transfer_data[destination]").map(String::as_str),
+            Some("acct_destination")
+        );
+        assert!(!params.contains_key("transfer_data[amount]"));
+        assert!(!params.contains_key("application_fee_amount"));
+
+        // A resolver returning None creates a plain PaymentIntent.
+        ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("500"))
+            .await
+            .unwrap();
+        let (_, params) = seen.lock().unwrap().take().unwrap();
+        assert!(params.keys().all(|key| !key.starts_with("transfer_")));
     }
 
     #[test]

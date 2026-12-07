@@ -24,7 +24,9 @@ use mpp::client::{Fetch, StripeProvider};
 use mpp::protocol::core::PaymentCredential;
 use mpp::protocol::methods::stripe::{CreateTokenResult, StripeCredentialPayload};
 use mpp::server::axum::{ChargeChallenger, ChargeConfig, MppCharge};
-use mpp::server::{stripe, Mpp, StripeChargeOptions, StripeConfig};
+use mpp::server::{
+    stripe, ConnectSettlement, Mpp, StripeChargeOptions, StripeConfig, TransferData,
+};
 use mpp::PaymentError;
 use reqwest::Client;
 
@@ -412,6 +414,116 @@ async fn test_e2e_stripe_charge() {
     // Verify response body
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["message"], "paid content");
+
+    handle.abort();
+    stripe_handle.abort();
+}
+
+/// Stripe-Account header and form parameters of the last PaymentIntent the
+/// Connect mock received.
+type SeenConnect = Arc<std::sync::Mutex<Option<(Option<String>, Vec<(String, String)>)>>>;
+
+/// Mock Stripe API that records the Connect parameters of each PaymentIntent.
+async fn start_mock_stripe_connect() -> (String, SeenConnect, tokio::task::JoinHandle<()>) {
+    let seen = SeenConnect::default();
+    let app = Router::new()
+        .route(
+            "/v1/payment_intents",
+            axum::routing::post(
+                |axum::extract::State(seen): axum::extract::State<SeenConnect>,
+                 headers: axum::http::HeaderMap,
+                 Form(params): Form<Vec<(String, String)>>| async move {
+                    let account = headers
+                        .get("Stripe-Account")
+                        .map(|v| v.to_str().unwrap().to_string());
+                    *seen.lock().unwrap() = Some((account, params));
+                    Json(serde_json::json!({ "id": "pi_mock_connect", "status": "succeeded" }))
+                },
+            ),
+        )
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind mock stripe");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("mock stripe error");
+    });
+    (url, seen, handle)
+}
+
+/// A server-side Connect settlement stays out of the Challenge and is
+/// applied to the PaymentIntent, as in mppx.
+#[tokio::test]
+async fn test_e2e_stripe_connect_settlement() {
+    let (stripe_url, seen, stripe_handle) = start_mock_stripe_connect().await;
+
+    let mpp = Mpp::create_stripe(
+        stripe(StripeConfig {
+            secret_key: "sk_test_mock_key",
+            network_id: "internal",
+            payment_method_types: &["card"],
+            currency: "usd",
+            decimals: 2,
+        })
+        .stripe_api_base(&stripe_url)
+        .secret_key(TEST_SECRET)
+        .connect(ConnectSettlement {
+            stripe_account: Some("acct_platform".into()),
+            application_fee_amount: Some(1),
+            transfer_data: Some(TransferData {
+                destination: "acct_destination".into(),
+                amount: None,
+            }),
+            transfer_group: Some("order_42".into()),
+            ..Default::default()
+        }),
+    )
+    .expect("failed to create Mpp");
+    let (url, handle) = start_server(Arc::new(mpp)).await;
+
+    let resp = Client::new()
+        .get(format!("{url}/paid"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 402);
+    let www_auth = resp.headers()["www-authenticate"].to_str().unwrap();
+    let challenge = mpp::parse_www_authenticate(www_auth).expect("failed to parse challenge");
+    let request = challenge.request.decode_value().unwrap().to_string();
+    assert!(
+        !request.contains("acct_"),
+        "Connect leaked into the Challenge: {request}"
+    );
+
+    let provider = StripeProvider::new(|_params| {
+        Box::pin(async move { Ok(CreateTokenResult::from("spt_connect".to_string())) })
+    });
+    let resp = Client::new()
+        .get(format!("{url}/paid"))
+        .header("Accept-Payment", "stripe/charge")
+        .send_with_payment(&provider)
+        .await
+        .expect("stripe payment failed");
+    let status = resp.status();
+    assert_eq!(status, 200, "{}", resp.text().await.unwrap());
+
+    let (account, params) = seen.lock().unwrap().take().expect("no PaymentIntent");
+    assert_eq!(account.as_deref(), Some("acct_platform"));
+    let param = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(param("application_fee_amount"), Some("1"));
+    assert_eq!(
+        param("transfer_data[destination]"),
+        Some("acct_destination")
+    );
+    assert_eq!(param("transfer_data[amount]"), None);
+    assert_eq!(param("transfer_group"), Some("order_42"));
+    assert_eq!(param("on_behalf_of"), None);
 
     handle.abort();
     stripe_handle.abort();
