@@ -89,6 +89,13 @@ pub struct PaymentErrorDetails {
         skip_serializing_if = "Option::is_none"
     )]
     pub funding_url: Option<String>,
+
+    /// Seconds after which the client may retry, sent as the HTTP
+    /// `Retry-After` header on the response carrying this problem, as mppx's
+    /// `retryAfter`. `None` sends no header. It is never a problem details
+    /// member, so it is not serialized.
+    #[serde(skip)]
+    pub retry_after: Option<u64>,
 }
 
 impl PaymentErrorDetails {
@@ -102,6 +109,7 @@ impl PaymentErrorDetails {
             challenge_id: None,
             hint: None,
             funding_url: None,
+            retry_after: None,
         }
     }
 
@@ -160,6 +168,22 @@ impl PaymentErrorDetails {
         self.funding_url = Some(funding_url.into());
         self
     }
+
+    /// Set when the client may retry, sent as the HTTP `Retry-After` header
+    /// (never a problem details member). `after` is rounded up to whole
+    /// seconds.
+    pub fn with_retry_after(mut self, after: std::time::Duration) -> Self {
+        self.retry_after = Some(retry_after_seconds(after));
+        self
+    }
+}
+
+/// `after` in the whole seconds `Retry-After` carries (RFC 9110), rounded up
+/// as mppx rounds `retryAfter`.
+pub(crate) fn retry_after_seconds(after: std::time::Duration) -> u64 {
+    after
+        .as_secs()
+        .saturating_add(u64::from(after.subsec_nanos() > 0))
 }
 
 /// Trait for errors that can be converted to RFC 9457 Problem Details.
@@ -331,6 +355,19 @@ pub enum MppError {
     /// the message is only part of this error's `Display` output.
     #[error("Internal payment error: {0}")]
     Internal(String),
+
+    /// `error`, answered by HTTP servers with a `Retry-After` header telling
+    /// the client when it may retry a temporary failure (such as a
+    /// settlement still in progress), as mppx's `retryAfter`. Build it with
+    /// [`MppError::with_retry_after`]; clients see the same problem details
+    /// as for `error`.
+    #[error("{error}")]
+    RetryAfter {
+        /// The error reported to the client.
+        error: Box<MppError>,
+        /// Whole seconds sent as `Retry-After`.
+        seconds: u64,
+    },
 
     // ==================== RFC 9457 Payment Problems ====================
     // These variants can be converted to RFC 9457 Problem Details format.
@@ -760,6 +797,7 @@ impl MppError {
     /// Returns the RFC 9457 problem type suffix if this is a payment problem.
     pub fn problem_type_suffix(&self) -> Option<&'static str> {
         match self {
+            Self::RetryAfter { error, .. } => error.problem_type_suffix(),
             Self::MalformedCredential(_) => Some("malformed-credential"),
             Self::InvalidChallenge { .. } => Some("invalid-challenge"),
             Self::VerificationFailed(_) => Some("verification-failed"),
@@ -793,6 +831,42 @@ impl MppError {
         match self {
             #[cfg(all(feature = "client", feature = "tempo"))]
             Self::Tempo(error) => error.funding_url(),
+            Self::RetryAfter { error, .. } => error.funding_url(),
+            _ => None,
+        }
+    }
+
+    /// This error, answered by HTTP servers with a `Retry-After` header
+    /// telling the client when it may retry a temporary failure, as mppx's
+    /// `retryAfter` option on payment errors. `after` is rounded up to whole
+    /// seconds and replaces any delay already set. `Retry-After` is never a
+    /// problem details member.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use mpp::error::{MppError, PaymentError};
+    ///
+    /// let error = MppError::verification_failed("settlement pending")
+    ///     .with_retry_after(Duration::from_millis(1200));
+    /// assert_eq!(error.retry_after(), Some(2));
+    /// assert_eq!(error.to_problem_details(None).retry_after, Some(2));
+    /// ```
+    pub fn with_retry_after(self, after: std::time::Duration) -> Self {
+        let error = match self {
+            Self::RetryAfter { error, .. } => error,
+            error => Box::new(error),
+        };
+        Self::RetryAfter {
+            error,
+            seconds: retry_after_seconds(after),
+        }
+    }
+
+    /// The seconds set with [`with_retry_after`](Self::with_retry_after),
+    /// which HTTP servers send as `Retry-After`.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::RetryAfter { seconds, .. } => Some(*seconds),
             _ => None,
         }
     }
@@ -800,6 +874,11 @@ impl MppError {
 
 impl PaymentError for MppError {
     fn to_problem_details(&self, challenge_id: Option<&str>) -> PaymentErrorDetails {
+        if let Self::RetryAfter { error, seconds } = self {
+            let mut problem = error.to_problem_details(challenge_id);
+            problem.retry_after = Some(*seconds);
+            return problem;
+        }
         let mut problem = match self {
             // Core payment-auth errors
             Self::MalformedCredential(_) => PaymentErrorDetails::core("malformed-credential")
@@ -986,6 +1065,7 @@ impl MppError {
     /// This error as a [`CredentialError`], when it is a credential failure.
     pub fn credential_error(&self) -> Option<CredentialError> {
         Some(match self {
+            Self::RetryAfter { error, .. } => return error.credential_error(),
             Self::BadRequest(Some(reason)) if reason == MULTIPLE_CREDENTIALS_REASON => {
                 CredentialError::MultipleCredentials
             }
@@ -1005,6 +1085,7 @@ impl MppError {
     pub fn config_error(&self) -> Option<ConfigError> {
         match self {
             Self::InvalidConfig(message) => Some(ConfigError(message.clone())),
+            Self::RetryAfter { error, .. } => error.config_error(),
             _ => None,
         }
     }
@@ -1615,5 +1696,58 @@ mod tests {
         let mpp_err: MppError = tempo_err.into();
         assert!(matches!(mpp_err, MppError::Tempo(_)));
         assert_eq!(mpp_err.to_string(), "Access key not provisioned on wallet");
+    }
+
+    #[test]
+    fn retry_after_rounds_up_and_stays_out_of_problem_details() {
+        use std::time::Duration;
+
+        let plain = MppError::verification_failed("settlement pending");
+        assert_eq!(plain.retry_after(), None);
+        assert_eq!(plain.to_problem_details(None).retry_after, None);
+
+        let error = MppError::verification_failed("settlement pending")
+            .with_retry_after(Duration::from_secs(5));
+        assert_eq!(error.retry_after(), Some(5));
+        // Retry-After carries whole, non-negative seconds.
+        let rounded = MppError::verification_failed("settlement pending")
+            .with_retry_after(Duration::from_millis(1200));
+        assert_eq!(rounded.retry_after(), Some(2));
+        assert_eq!(
+            MppError::verification_failed_default()
+                .with_retry_after(Duration::ZERO)
+                .retry_after(),
+            Some(0)
+        );
+        // Setting it again replaces the delay instead of nesting.
+        let replaced = error.with_retry_after(Duration::from_secs(1));
+        assert_eq!(replaced.retry_after(), Some(1));
+        assert!(matches!(
+            &replaced,
+            MppError::RetryAfter { error, .. } if matches!(**error, MppError::VerificationFailed(_))
+        ));
+
+        // Clients see the same error and problem details, without a member.
+        assert_eq!(replaced.to_string(), plain.to_string());
+        assert_eq!(replaced.problem_type_suffix(), Some("verification-failed"));
+        assert_eq!(
+            replaced.credential_error(),
+            Some(CredentialError::VerificationFailed(Some(
+                "settlement pending".into()
+            )))
+        );
+        let problem = replaced.to_problem_details(Some("id"));
+        assert_eq!(problem.retry_after, Some(1));
+        assert_eq!(
+            serde_json::to_value(&problem).unwrap(),
+            serde_json::to_value(plain.to_problem_details(Some("id"))).unwrap()
+        );
+
+        let internal =
+            MppError::Internal("rpc unavailable".into()).with_retry_after(Duration::from_secs(30));
+        let problem = internal.to_problem_details(None);
+        assert_eq!(problem.status, 500);
+        assert_eq!(problem.retry_after, Some(30));
+        assert_eq!(problem.detail, INTERNAL_PROBLEM_DETAIL);
     }
 }

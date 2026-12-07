@@ -197,6 +197,11 @@ impl IntoResponse for PaymentProblem {
         );
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // Tells the client when it may retry a temporary failure, as mppx does.
+        if let Some(seconds) = self.problem.retry_after {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         resp
     }
 }

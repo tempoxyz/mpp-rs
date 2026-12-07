@@ -133,6 +133,10 @@ pub struct VerificationError {
     /// `PaymentSimulationError`). It does not change how the error is
     /// reported.
     pub source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
+    /// Whole seconds after which the client may retry, sent as the HTTP
+    /// `Retry-After` header with the response to this failure, as mppx's
+    /// `retryAfter`. Set it with [`with_retry_after`](Self::with_retry_after).
+    pub retry_after: Option<u64>,
 }
 
 impl VerificationError {
@@ -143,6 +147,7 @@ impl VerificationError {
             code: None,
             retryable: false,
             source: None,
+            retry_after: None,
         }
     }
 
@@ -153,6 +158,7 @@ impl VerificationError {
             code: Some(code),
             retryable: false,
             source: None,
+            retry_after: None,
         }
     }
 
@@ -164,6 +170,15 @@ impl VerificationError {
     }
 
     /// Mark this error as retryable.
+    /// Answer this failure with a `Retry-After` header telling the client
+    /// when it may retry, for a temporary failure such as a settlement still
+    /// in progress, as mppx's `retryAfter` option. `after` is rounded up to
+    /// whole seconds. `Retry-After` is never a problem details member.
+    pub fn with_retry_after(mut self, after: std::time::Duration) -> Self {
+        self.retry_after = Some(crate::error::retry_after_seconds(after));
+        self
+    }
+
     pub fn retryable(mut self) -> Self {
         self.retryable = true;
         self
@@ -306,42 +321,50 @@ use crate::error::{MppError, PaymentError, PaymentErrorDetails};
 
 impl From<VerificationError> for MppError {
     fn from(err: VerificationError) -> Self {
-        // A retryable failure is resolved by resending the same credential,
-        // so it must not be reported as a payment problem: those are answered
-        // with a fresh challenge, which asks the client to pay again.
-        if err.retryable {
-            return MppError::Internal(err.message);
+        let retry_after = err.retry_after;
+        let error = mpp_error_from_verification(err);
+        match retry_after {
+            Some(seconds) => MppError::RetryAfter {
+                error: Box::new(error),
+                seconds,
+            },
+            None => error,
         }
-        match err.code {
-            Some(ErrorCode::Expired) => MppError::PaymentExpired(None),
-            Some(ErrorCode::InvalidChallenge) => MppError::invalid_challenge_reason(err.message),
-            Some(ErrorCode::NetworkError) | Some(ErrorCode::Internal) => {
-                MppError::Internal(err.message)
-            }
-            Some(ErrorCode::InvalidCredential) => MppError::MalformedCredential(Some(err.message)),
-            Some(ErrorCode::ChannelNotFound) => MppError::ChannelNotFound(Some(err.message)),
-            Some(ErrorCode::ChannelClosed) => MppError::ChannelClosed(Some(err.message)),
-            Some(ErrorCode::InsufficientBalance) => {
-                MppError::InsufficientBalance(Some(err.message))
-            }
-            Some(ErrorCode::InvalidPayload) => MppError::InvalidPayload(Some(err.message)),
-            Some(ErrorCode::InvalidSignature) => MppError::InvalidSignature(Some(err.message)),
-            Some(ErrorCode::AmountExceedsDeposit) => {
-                MppError::AmountExceedsDeposit(Some(err.message))
-            }
-            Some(ErrorCode::DeltaTooSmall) => MppError::DeltaTooSmall(Some(err.message)),
-            Some(ErrorCode::PaymentActionRequired) => {
-                MppError::PaymentActionRequired(Some(err.message))
-            }
-            Some(ErrorCode::CredentialReplayed) => MppError::CredentialReplayed(Some(err.message)),
-            Some(ErrorCode::CredentialMismatch)
-            | Some(ErrorCode::InvalidAmount)
-            | Some(ErrorCode::InvalidRecipient)
-            | Some(ErrorCode::TransactionFailed)
-            | Some(ErrorCode::ChainIdMismatch)
-            | Some(ErrorCode::NotFound)
-            | None => MppError::VerificationFailed(Some(err.message)),
+    }
+}
+
+fn mpp_error_from_verification(err: VerificationError) -> MppError {
+    // A retryable failure is resolved by resending the same credential,
+    // so it must not be reported as a payment problem: those are answered
+    // with a fresh challenge, which asks the client to pay again.
+    if err.retryable {
+        return MppError::Internal(err.message);
+    }
+    match err.code {
+        Some(ErrorCode::Expired) => MppError::PaymentExpired(None),
+        Some(ErrorCode::InvalidChallenge) => MppError::invalid_challenge_reason(err.message),
+        Some(ErrorCode::NetworkError) | Some(ErrorCode::Internal) => {
+            MppError::Internal(err.message)
         }
+        Some(ErrorCode::InvalidCredential) => MppError::MalformedCredential(Some(err.message)),
+        Some(ErrorCode::ChannelNotFound) => MppError::ChannelNotFound(Some(err.message)),
+        Some(ErrorCode::ChannelClosed) => MppError::ChannelClosed(Some(err.message)),
+        Some(ErrorCode::InsufficientBalance) => MppError::InsufficientBalance(Some(err.message)),
+        Some(ErrorCode::InvalidPayload) => MppError::InvalidPayload(Some(err.message)),
+        Some(ErrorCode::InvalidSignature) => MppError::InvalidSignature(Some(err.message)),
+        Some(ErrorCode::AmountExceedsDeposit) => MppError::AmountExceedsDeposit(Some(err.message)),
+        Some(ErrorCode::DeltaTooSmall) => MppError::DeltaTooSmall(Some(err.message)),
+        Some(ErrorCode::PaymentActionRequired) => {
+            MppError::PaymentActionRequired(Some(err.message))
+        }
+        Some(ErrorCode::CredentialReplayed) => MppError::CredentialReplayed(Some(err.message)),
+        Some(ErrorCode::CredentialMismatch)
+        | Some(ErrorCode::InvalidAmount)
+        | Some(ErrorCode::InvalidRecipient)
+        | Some(ErrorCode::TransactionFailed)
+        | Some(ErrorCode::ChainIdMismatch)
+        | Some(ErrorCode::NotFound)
+        | None => MppError::VerificationFailed(Some(err.message)),
     }
 }
 
@@ -354,6 +377,30 @@ impl PaymentError for VerificationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_verification_error_retry_after() {
+        use std::time::Duration;
+
+        let error = VerificationError::new("settlement pending");
+        assert_eq!(error.retry_after, None);
+        assert_eq!(MppError::from(error).retry_after(), None);
+
+        let error =
+            VerificationError::new("settlement pending").with_retry_after(Duration::from_millis(1));
+        assert_eq!(error.retry_after, Some(1));
+        let mpp = MppError::from(error.clone());
+        assert_eq!(mpp.retry_after(), Some(1));
+        assert_eq!(mpp.problem_type_suffix(), Some("verification-failed"));
+        assert_eq!(error.to_problem_details(None).retry_after, Some(1));
+
+        // A retryable failure is still an internal error, now with Retry-After.
+        let error = VerificationError::network_error("rpc unavailable")
+            .with_retry_after(Duration::from_secs(30));
+        let problem = error.to_problem_details(None);
+        assert_eq!(problem.status, 500);
+        assert_eq!(problem.retry_after, Some(30));
+    }
 
     #[test]
     fn test_verification_error_display() {

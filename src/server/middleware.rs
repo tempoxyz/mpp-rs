@@ -630,7 +630,23 @@ fn https_refusal<B: Default>() -> Response<B> {
 /// from `challenge` so the client can retry. A server-side failure is
 /// answered with `500`, and a `403` or a `bad-request` (more than one
 /// credential) with its status, all without a challenge.
+///
+/// An error that sets [`MppError::with_retry_after`] also gets a
+/// `Retry-After` header, as mppx's HTTP transport sends.
 fn rejection_response<B: Default>(
+    error: &MppError,
+    challenge: impl FnOnce() -> Result<String, String>,
+) -> Response<B> {
+    let mut response = rejection_without_retry_after(error, challenge);
+    if let Some(seconds) = error.retry_after() {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
+}
+
+fn rejection_without_retry_after<B: Default>(
     error: &MppError,
     challenge: impl FnOnce() -> Result<String, String>,
 ) -> Response<B> {
@@ -1159,6 +1175,32 @@ mod tests {
         assert!(problem.problem_type.ends_with("/invalid-challenge"));
         assert_eq!(problem.status, 402);
         assert!(problem.detail.contains("already been used"));
+    }
+
+    #[test]
+    fn test_rejection_sends_retry_after_when_set() {
+        let challenge = || {
+            Ok(
+                r#"Payment id="x", realm="r", method="tempo", intent="charge", request="e30""#
+                    .to_string(),
+            )
+        };
+        let pending = MppError::verification_failed("settlement pending")
+            .with_retry_after(std::time::Duration::from_secs(5));
+        let resp: Response<()> = rejection_response(&pending, challenge);
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
+        assert!(resp.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+
+        let internal = MppError::Internal("rpc unavailable".into())
+            .with_retry_after(std::time::Duration::from_secs(30));
+        let resp: Response<()> = rejection_response(&internal, challenge);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "30");
+
+        let plain = MppError::verification_failed("amount mismatch");
+        let resp: Response<()> = rejection_response(&plain, challenge);
+        assert!(!resp.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[test]
