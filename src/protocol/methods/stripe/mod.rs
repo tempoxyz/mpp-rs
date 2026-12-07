@@ -15,6 +15,7 @@
 //!
 //! - [`StripeMethodDetails`]: Stripe-specific `methodDetails` of a charge request
 //! - [`StripeCredentialPayload`]: Client credential containing the SPT
+//! - [`ConnectSettlement`]: Server-side Stripe Connect settlement applied to the PaymentIntent
 //!
 //! # Constants
 //!
@@ -26,7 +27,10 @@ pub mod types;
 #[cfg(feature = "server")]
 pub mod method;
 
-pub use types::{CreateTokenResult, StripeCredentialPayload, StripeMethodDetails};
+pub use types::{
+    ConnectSettlement, CreateTokenResult, StripeCredentialPayload, StripeMethodDetails,
+    TransferData,
+};
 
 /// Payment method name for Stripe.
 pub const METHOD_NAME: &str = "stripe";

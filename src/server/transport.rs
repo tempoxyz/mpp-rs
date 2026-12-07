@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn test_http_respond_challenge_with_control_character() {
+    fn test_http_respond_challenge_rejects_control_character_in_description() {
         let transport = http();
         let challenge = PaymentChallenge::new(
             "test-id",
@@ -384,15 +384,12 @@ mod tests {
             error: None,
         });
 
-        assert_eq!(resp.status(), http_types::StatusCode::PAYMENT_REQUIRED);
-        let www_auth = resp.headers()[http_types::header::WWW_AUTHENTICATE]
-            .to_str()
-            .unwrap();
-        // The control character is sent as a `\uXXXX` escape, which parsers
-        // read back as quoted-pair text.
-        assert!(www_auth.contains(r#"description="bell\u0007""#));
-        let parsed = crate::protocol::core::parse_www_authenticate(www_auth).unwrap();
-        assert_eq!(parsed.description.as_deref(), Some("bellu0007"));
+        // A quoted-string can't carry the control character and an escape
+        // would change the text, so the Challenge can't be formatted.
+        assert_eq!(resp.status(), http_types::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!resp
+            .headers()
+            .contains_key(http_types::header::WWW_AUTHENTICATE));
     }
 
     #[test]
