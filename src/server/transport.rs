@@ -168,7 +168,7 @@ impl Transport for HttpTransport {
         // More than one credential is a bad request, answered without a challenge.
         let retryable = !status.is_server_error()
             && status != http_types::StatusCode::FORBIDDEN
-            && !matches!(error, MppError::BadRequest(_));
+            && !matches!(error.without_retry_after(), MppError::BadRequest(_));
         // Name the challenge only when it is sent in `WWW-Authenticate`.
         if www_auth.is_some() && retryable {
             problem = problem.with_challenge_id(ctx.challenge.id.as_str());

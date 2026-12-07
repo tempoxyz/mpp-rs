@@ -862,6 +862,15 @@ impl MppError {
         }
     }
 
+    /// The error a [`with_retry_after`](Self::with_retry_after) wrapper
+    /// carries, or `self` when there is none.
+    pub(crate) fn without_retry_after(&self) -> &MppError {
+        match self {
+            Self::RetryAfter { error, .. } => error,
+            error => error,
+        }
+    }
+
     /// The seconds set with [`with_retry_after`](Self::with_retry_after),
     /// which HTTP servers send as `Retry-After`.
     pub fn retry_after(&self) -> Option<u64> {

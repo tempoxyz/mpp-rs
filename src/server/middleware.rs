@@ -656,7 +656,9 @@ fn rejection_without_retry_after<B: Default>(
     let status = StatusCode::from_u16(error.to_problem_details(None).status)
         .unwrap_or(StatusCode::PAYMENT_REQUIRED);
     // More than one credential is a bad request, answered without a challenge.
-    if status == StatusCode::FORBIDDEN || matches!(error, MppError::BadRequest(_)) {
+    if status == StatusCode::FORBIDDEN
+        || matches!(error.without_retry_after(), MppError::BadRequest(_))
+    {
         let mut resp = error_response(status, "");
         resp.extensions_mut()
             .insert(ProblemDetails(error.to_problem_details(None)));
