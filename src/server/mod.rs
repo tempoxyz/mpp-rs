@@ -83,8 +83,8 @@ pub use tempo::{
 // Re-export stripe types at server level for backward compatibility
 #[cfg(feature = "stripe")]
 pub use stripe::{
-    stripe, StripeBuilder, StripeChargeMethod, StripeChargeOptions, StripeConfig,
-    StripeCredentialPayload, StripeMethodDetails,
+    stripe, ConnectSettlement, StripeBuilder, StripeChargeMethod, StripeChargeOptions,
+    StripeConfig, StripeCredentialPayload, StripeMethodDetails, TransferData,
 };
 
 // ==================== Shared Types ====================
