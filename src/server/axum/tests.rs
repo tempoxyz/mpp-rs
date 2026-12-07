@@ -262,6 +262,31 @@ fn test_payment_problem_new_drops_offers_for_bad_request() {
 }
 
 #[test]
+fn test_rejection_problem_sends_retry_after_when_set() {
+    let pending = MppError::verification_failed("settlement pending")
+        .with_retry_after(std::time::Duration::from_secs(5));
+    let resp =
+        MppChargeRejection::from_error(pending, || Ok(vec![test_challenge()])).into_response();
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
+    assert!(resp.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+
+    let internal = MppError::Internal("rpc unavailable".into())
+        .with_retry_after(std::time::Duration::from_secs(30));
+    let resp =
+        MppChargeRejection::from_error(internal, || Ok(vec![test_challenge()])).into_response();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "30");
+
+    let resp =
+        MppChargeRejection::from_error(MppError::verification_failed("amount mismatch"), || {
+            Ok(vec![test_challenge()])
+        })
+        .into_response();
+    assert!(!resp.headers().contains_key(header::RETRY_AFTER));
+}
+
+#[test]
 fn test_rejection_problem_challenges_only_when_paying_again_helps() {
     let cases = [
         (

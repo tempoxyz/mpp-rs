@@ -88,7 +88,8 @@ pub trait Transport: Send + Sync {
 ///
 /// - Reads credentials from `Authorization`, or from `Payment-Authorization`
 ///   when constructed with [`HttpTransport::requires_auth`]
-/// - Issues challenges via `WWW-Authenticate` header with 402 status
+/// - Issues challenges via `WWW-Authenticate` header with 402 status, with
+///   `Retry-After` when the error sets one ([`MppError::with_retry_after`])
 /// - Attaches receipts via `Payment-Receipt` header
 ///
 /// This is the default transport, matching mppx's `Transport.http()`.
@@ -167,7 +168,7 @@ impl Transport for HttpTransport {
         // More than one credential is a bad request, answered without a challenge.
         let retryable = !status.is_server_error()
             && status != http_types::StatusCode::FORBIDDEN
-            && !matches!(error, MppError::BadRequest(_));
+            && !matches!(error.without_retry_after(), MppError::BadRequest(_));
         // Name the challenge only when it is sent in `WWW-Authenticate`.
         if www_auth.is_some() && retryable {
             problem = problem.with_challenge_id(ctx.challenge.id.as_str());
@@ -191,6 +192,14 @@ impl Transport for HttpTransport {
             http_types::header::CACHE_CONTROL,
             http_types::HeaderValue::from_static("no-store"),
         );
+        // Tells the client when it may retry a temporary failure (core spec,
+        // Retry Behavior), as mppx's HTTP transport does.
+        if let Some(seconds) = problem.retry_after {
+            resp.headers_mut().insert(
+                http_types::header::RETRY_AFTER,
+                http_types::HeaderValue::from(seconds),
+            );
+        }
 
         resp
     }
@@ -422,6 +431,62 @@ mod tests {
             .contains_key(http_types::header::WWW_AUTHENTICATE));
         let body: serde_json::Value = serde_json::from_str(resp.body()).unwrap();
         assert!(body.get("challengeId").is_none());
+    }
+
+    #[test]
+    fn test_http_respond_challenge_sends_retry_after_when_set() {
+        let transport = http();
+        let challenge = PaymentChallenge::new(
+            "test-id",
+            "test.example.com",
+            "tempo",
+            "charge",
+            crate::protocol::core::Base64UrlJson::from_value(
+                &serde_json::json!({"amount": "1000"}),
+            )
+            .unwrap(),
+        );
+        let req = http_types::Request::builder()
+            .uri("/test")
+            .body(())
+            .unwrap();
+        let respond = |error: Option<&MppError>| {
+            transport.respond_challenge(ChallengeContext {
+                challenge: &challenge,
+                input: &req,
+                error,
+            })
+        };
+
+        let pending = MppError::verification_failed("settlement pending")
+            .with_retry_after(std::time::Duration::from_secs(5));
+        let resp = respond(Some(&pending));
+        assert_eq!(resp.status(), http_types::StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(resp.headers()[http_types::header::RETRY_AFTER], "5");
+        assert!(resp
+            .headers()
+            .contains_key(http_types::header::WWW_AUTHENTICATE));
+        // Retry-After is a header, never a problem details member.
+        let body: serde_json::Value = serde_json::from_str(resp.body()).unwrap();
+        let plain = MppError::verification_failed("settlement pending");
+        let plain_body: serde_json::Value =
+            serde_json::from_str(respond(Some(&plain)).body()).unwrap();
+        assert_eq!(body, plain_body);
+
+        let internal = MppError::Internal("rpc unavailable".into())
+            .with_retry_after(std::time::Duration::from_secs(30));
+        let resp = respond(Some(&internal));
+        assert_eq!(resp.status(), http_types::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.headers()[http_types::header::RETRY_AFTER], "30");
+
+        for error in [
+            None,
+            Some(MppError::verification_failed("amount mismatch")),
+            Some(MppError::Internal("rpc unavailable".into())),
+        ] {
+            let resp = respond(error.as_ref());
+            assert!(!resp.headers().contains_key(http_types::header::RETRY_AFTER));
+        }
     }
 
     #[test]
