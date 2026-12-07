@@ -303,6 +303,26 @@ mod tests {
     }
 
     #[test]
+    fn test_set_credential_replaces_bearer_in_selected_field() {
+        // As mppx's `setCredentialHeader` (`headers.set`), the selected field
+        // carries only the Payment credential: other members are dropped.
+        let client = reqwest::Client::new();
+        let fresh = serialized_credential(None);
+        let headers = sent_headers(
+            http().set_credential(
+                client
+                    .get("http://localhost/")
+                    .header("Authorization", "Bearer app"),
+                &fresh,
+                None,
+            ),
+        );
+        assert_eq!(headers.get_all("authorization").iter().count(), 1);
+        assert_eq!(headers["authorization"], fresh.as_str());
+        assert!(headers.get("payment-authorization").is_none());
+    }
+
+    #[test]
     fn test_set_credential_keeps_field_without_payment_members() {
         let client = reqwest::Client::new();
         let commas = ",".repeat(1024);
