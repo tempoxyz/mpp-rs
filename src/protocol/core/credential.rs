@@ -272,7 +272,14 @@ pub struct PaymentCredential {
     pub challenge: ChallengeEcho,
 
     /// Payer identifier (DID format: did:pkh:eip155:chainId:address)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    ///
+    /// Optional, but a string when present: a `null` source is rejected, as
+    /// mppx's `Credential.deserialize` does.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source: Option<String>,
 
     /// Payment payload (method/intent-specific JSON).
@@ -280,6 +287,15 @@ pub struct PaymentCredential {
     /// For charge intents, use [`charge_payload()`](Self::charge_payload) to
     /// deserialize as [`PaymentPayload`].
     pub payload: serde_json::Value,
+}
+
+/// Read a present `source` as a string, so `null` is an error rather than
+/// an absent source; `#[serde(default)]` covers a missing field.
+fn deserialize_source<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 impl PaymentCredential {
