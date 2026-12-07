@@ -454,8 +454,8 @@ where
     /// Simulate an unsponsored transaction as its sender pays for it (mppx
     /// `simulationTransaction(tx, { feePayer: false })`): every field of the
     /// transaction, fee fields included, so the node also checks the sender's
-    /// fee-token balance. A failure the node answered fails the credential
-    /// with the node's error in its message.
+    /// fee-token balance. A revert fails the credential with the node's error
+    /// in its message.
     pub(super) async fn simulate_unsponsored_transaction(
         &self,
         tx_bytes: &[u8],
@@ -471,16 +471,19 @@ where
             .provider
             .raw_request("eth_call".into(), (request_value(&request)?, "latest"))
             .await;
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) if e.as_error_resp().is_some() => Err(VerificationError::transaction_failed(
-                format!("Transaction would fail in pre-broadcast simulation: {e}"),
-            )),
-            // No node answered: a transport failure, not a failed simulation.
-            Err(e) => Err(VerificationError::network_error(format!(
-                "Pre-broadcast simulation failed: {e}"
-            ))),
-        }
+        let Err(e) = result else {
+            return Ok(());
+        };
+        // As `simulate_call`: only a revert fails the transaction; any other
+        // node error or a transport failure is a failed check, not a pass.
+        Err(match e.as_error_resp() {
+            Some(err) if err.code == JSONRPC_EXECUTION_REVERTED => {
+                VerificationError::transaction_failed(format!(
+                    "Transaction would revert in pre-broadcast simulation: {e}"
+                ))
+            }
+            _ => VerificationError::network_error(format!("Pre-broadcast simulation failed: {e}")),
+        })
     }
 
     /// Simulate the co-signed transaction the sponsor will pay for, right

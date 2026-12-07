@@ -163,6 +163,41 @@ fn transaction_credential(
     credential
 }
 
+/// Only a revert fails an unsponsored credential's simulation; any other node
+/// error is a retryable failed check.
+#[tokio::test]
+async fn test_unsponsored_simulation_node_error_is_retryable() {
+    use alloy::providers::mock::Asserter;
+
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let amount = U256::from(100u64);
+    let tx_bytes = encode_signed_tx(
+        vec![challenge_bound_transfer_call(currency, recipient, amount)],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    );
+    let request = challenge_bound_request(currency, recipient, amount);
+
+    let asserter = Asserter::new();
+    asserter.push_failure_msg("rate limited");
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(CHAIN_ID).unwrap();
+
+    let credential = transaction_credential(&request, &tx_bytes, None);
+    let error = ChargeMethodTrait::validate(&method, &credential, &request)
+        .await
+        .expect_err("a failed simulation is not a pass");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::NetworkError),
+        "{error}"
+    );
+    assert!(error.retryable, "{error}");
+}
+
 #[tokio::test]
 async fn test_validate_binds_transaction_credential_source_to_sender() {
     use alloy::eips::Decodable2718;
