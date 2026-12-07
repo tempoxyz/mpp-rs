@@ -130,16 +130,15 @@ impl StripeBuilder {
 
     /// Resolve the Stripe Connect settlement for each Credential from the
     /// Credential and the route's request, as mppx's `connect` resolver
-    /// does. Returning `None` creates the PaymentIntent without Connect
+    /// does. The resolver returns a future, so it can look the account up
+    /// without blocking; `None` creates the PaymentIntent without Connect
     /// parameters.
-    pub fn connect_resolver<F>(mut self, resolve: F) -> Self
+    pub fn connect_resolver<F, Fut>(mut self, resolve: F) -> Self
     where
-        F: Fn(&PaymentCredential, &ChargeRequest) -> Option<ConnectSettlement>
-            + Send
-            + Sync
-            + 'static,
+        F: Fn(&PaymentCredential, &ChargeRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<ConnectSettlement>> + Send + 'static,
     {
-        self.connect = Some(Connect::Resolver(std::sync::Arc::new(resolve)));
+        self.connect = Some(Connect::resolver(resolve));
         self
     }
 }

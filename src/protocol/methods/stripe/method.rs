@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::protocol::core::{PaymentCredential, Receipt};
@@ -37,10 +38,14 @@ struct PaymentIntentResponse {
     status: String,
 }
 
+/// Future returned by a Stripe Connect settlement resolver.
+pub type ConnectFuture = Pin<Box<dyn Future<Output = Option<ConnectSettlement>> + Send>>;
+
 /// Resolves the Stripe Connect settlement for one Credential and the route's
-/// request, as mppx's `ResolveConnectSettlement` does.
+/// request, as mppx's `ResolveConnectSettlement` does. It is async so a
+/// server can look up the connected account without blocking.
 pub type ConnectResolver =
-    Arc<dyn Fn(&PaymentCredential, &ChargeRequest) -> Option<ConnectSettlement> + Send + Sync>;
+    Arc<dyn Fn(&PaymentCredential, &ChargeRequest) -> ConnectFuture + Send + Sync>;
 
 /// Server-side Stripe Connect settlement policy: fixed, or resolved per
 /// Credential.
@@ -51,14 +56,25 @@ pub(crate) enum Connect {
 }
 
 impl Connect {
-    fn resolve(
+    /// Box an async resolver function.
+    pub(crate) fn resolver<F, Fut>(resolve: F) -> Self
+    where
+        F: Fn(&PaymentCredential, &ChargeRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<ConnectSettlement>> + Send + 'static,
+    {
+        Self::Resolver(Arc::new(move |credential, request| {
+            Box::pin(resolve(credential, request))
+        }))
+    }
+
+    async fn resolve(
         &self,
         credential: &PaymentCredential,
         request: &ChargeRequest,
     ) -> Option<ConnectSettlement> {
         match self {
             Self::Settlement(settlement) => Some(settlement.clone()),
-            Self::Resolver(resolve) => resolve(credential, request),
+            Self::Resolver(resolve) => resolve(credential, request).await,
         }
     }
 }
@@ -111,15 +127,15 @@ impl ChargeMethod {
 
     /// Resolve the Stripe Connect settlement for each Credential from the
     /// Credential and the route's request, as mppx's `connect` resolver
-    /// does. `None` creates the PaymentIntent without Connect parameters.
-    pub fn with_connect_resolver<F>(mut self, resolve: F) -> Self
+    /// does. The resolver returns a future, so it can look the account up
+    /// without blocking; `None` creates the PaymentIntent without Connect
+    /// parameters.
+    pub fn with_connect_resolver<F, Fut>(mut self, resolve: F) -> Self
     where
-        F: Fn(&PaymentCredential, &ChargeRequest) -> Option<ConnectSettlement>
-            + Send
-            + Sync
-            + 'static,
+        F: Fn(&PaymentCredential, &ChargeRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<ConnectSettlement>> + Send + 'static,
     {
-        self.connect = Some(Connect::Resolver(Arc::new(resolve)));
+        self.connect = Some(Connect::resolver(resolve));
         self
     }
 
@@ -282,6 +298,17 @@ impl ChargeMethod {
             _ => Ok(()),
         };
         non_empty(settlement.stripe_account.as_deref(), "stripeAccount")?;
+        if let Some(account) = settlement.stripe_account.as_deref() {
+            // Sent as the Stripe-Account header: refuse a value reqwest would
+            // fail to send, so the settlement is rejected before Stripe is
+            // called rather than surfacing as a network error.
+            if account.trim() != account || reqwest::header::HeaderValue::from_str(account).is_err()
+            {
+                return Err(VerificationError::new(
+                    "Stripe Connect stripeAccount must be a valid header value.",
+                ));
+            }
+        }
         non_empty(settlement.on_behalf_of.as_deref(), "onBehalfOf")?;
         within(settlement.application_fee_amount, "applicationFeeAmount")?;
         if let Some(transfer) = &settlement.transfer_data {
@@ -355,10 +382,10 @@ impl ChargeMethodTrait for ChargeMethod {
 
             // Server-side Connect settlement, validated before Stripe is
             // called, as in mppx.
-            let settlement = this
-                .connect
-                .as_ref()
-                .and_then(|connect| connect.resolve(&credential, &charge_request));
+            let settlement = match &this.connect {
+                Some(connect) => connect.resolve(&credential, &charge_request).await,
+                None => None,
+            };
             if let Some(settlement) = &settlement {
                 Self::validate_connect_settlement(&charge_request.amount, settlement)?;
             }
@@ -642,6 +669,14 @@ mod tests {
                 "Stripe Connect onBehalfOf must be non-empty.",
             ),
             (
+                "1000",
+                ConnectSettlement {
+                    stripe_account: Some("acct_platform\n".into()),
+                    ..Default::default()
+                },
+                "Stripe Connect stripeAccount must be a valid header value.",
+            ),
+            (
                 "10.5",
                 ConnectSettlement::default(),
                 "Stripe amount must be a non-negative integer.",
@@ -760,13 +795,14 @@ mod tests {
             .with_api_base(url.clone())
             .with_connect_resolver(|credential, request| {
                 assert_eq!(credential.challenge.id, "challenge-id");
-                (request.amount == "1000").then(|| ConnectSettlement {
+                let settlement = (request.amount == "1000").then(|| ConnectSettlement {
                     transfer_data: Some(super::super::TransferData {
                         destination: "acct_destination".into(),
                         amount: None,
                     }),
                     ..Default::default()
-                })
+                });
+                async move { settlement }
             });
         ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
             .await
