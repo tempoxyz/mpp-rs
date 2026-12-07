@@ -393,7 +393,7 @@ impl MppChargeRejection {
         error: MppError,
         offers: impl FnOnce() -> Result<Vec<PaymentChallenge>, String>,
     ) -> Self {
-        if let MppError::InvalidConfig(reason) = &error {
+        if let MppError::InvalidConfig(reason) = error.without_retry_after() {
             tracing::error!("mpp: payment route misconfigured: {reason}");
         }
         if !error.is_payment_problem() || !sends_challenges(&error.to_problem_details(None)) {
