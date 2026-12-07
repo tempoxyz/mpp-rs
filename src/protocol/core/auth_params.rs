@@ -313,12 +313,21 @@ pub(crate) fn validate_realm(realm: &str) -> Result<()> {
 
 /// Escape free text, such as a description, for a quoted-string header value.
 ///
-/// Like [`escape_quoted_value`], but writes any other character as `\uXXXX`
-/// UTF-16 code units instead of rejecting it, as mppx does, so a server can
-/// always send its Challenge. Parsers read the escape as the text `uXXXX`, so
-/// use this only for values that are not bound into the Challenge ID.
+/// Like [`escape_quoted_value`], but writes any character above ASCII as
+/// `\uXXXX` UTF-16 code units instead of rejecting it, as mppx does, so a
+/// server can send an em dash or emoji in a product title. Parsers read the
+/// escape as the text `uXXXX`, so use this only for values that are not bound
+/// into the Challenge ID. Control characters other than HTAB are rejected, as
+/// in every other parameter: a quoted-string can't carry them (RFC 9110
+/// §5.6.4), and an escape would change the text.
 pub(super) fn escape_quoted_description(s: &str) -> Result<String> {
     reject_line_breaks(s)?;
+    if let Some(c) = s.chars().find(|c| c.is_control() && *c != '\t') {
+        return Err(MppError::invalid_challenge_reason(format!(
+            "Header value contains a character outside printable ASCII: {:?}",
+            c
+        )));
+    }
     let mut escaped = String::with_capacity(s.len());
     for unit in s.encode_utf16() {
         match char::from_u32(u32::from(unit)) {
