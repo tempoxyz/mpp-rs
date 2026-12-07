@@ -163,10 +163,11 @@ fn transaction_credential(
     credential
 }
 
-/// Only a revert fails an unsponsored credential's simulation; any other node
-/// error is a retryable failed check.
+/// An unsponsored credential's simulation fails the transaction when the
+/// sender cannot pay its fee; any other node error is a retryable failed check.
 #[tokio::test]
-async fn test_unsponsored_simulation_node_error_is_retryable() {
+async fn test_unsponsored_simulation_classifies_node_errors() {
+    use crate::protocol::traits::ErrorCode;
     use alloy::providers::mock::Asserter;
 
     let currency = Address::repeat_byte(0x20);
@@ -177,25 +178,34 @@ async fn test_unsponsored_simulation_node_error_is_retryable() {
         MAX_FEE_PAYER_GAS_LIMIT,
     );
     let request = challenge_bound_request(currency, recipient, amount);
-
-    let asserter = Asserter::new();
-    asserter.push_failure_msg("rate limited");
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
-    method.cached_chain_id.set(CHAIN_ID).unwrap();
-
     let credential = transaction_credential(&request, &tx_bytes, None);
-    let error = ChargeMethodTrait::validate(&method, &credential, &request)
-        .await
-        .expect_err("a failed simulation is not a pass");
-    assert_eq!(
-        error.code,
-        Some(crate::protocol::traits::ErrorCode::NetworkError),
-        "{error}"
-    );
-    assert!(error.retryable, "{error}");
+
+    for (answer, code, retryable) in [
+        (
+            super::simulate::insufficient_fee_balance(),
+            ErrorCode::TransactionFailed,
+            false,
+        ),
+        (
+            alloy_json_rpc::ErrorPayload::internal_error_message("rate limited".into()),
+            ErrorCode::NetworkError,
+            true,
+        ),
+    ] {
+        let asserter = Asserter::new();
+        asserter.push_failure(answer);
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter);
+        let method = ChargeMethod::new(provider);
+        method.cached_chain_id.set(CHAIN_ID).unwrap();
+
+        let error = ChargeMethodTrait::validate(&method, &credential, &request)
+            .await
+            .expect_err("a failed simulation is not a pass");
+        assert_eq!(error.code, Some(code), "{error}");
+        assert_eq!(error.retryable, retryable, "{error}");
+    }
 }
 
 #[tokio::test]

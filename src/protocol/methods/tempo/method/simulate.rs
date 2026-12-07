@@ -161,6 +161,10 @@ pub(super) fn rpc_signature(signature: &Signature) -> serde_json::Value {
 /// JSON-RPC error code nodes return for a reverted call.
 const JSONRPC_EXECUTION_REVERTED: i64 = 3;
 
+/// JSON-RPC error code (EIP-1474 "transaction rejected") Tempo returns for a
+/// sender's short fee-token balance, and for gas exhaustion.
+const JSONRPC_TRANSACTION_REJECTED: i64 = -32003;
+
 /// Whether a failed `eth_call` failed only for its gas limit, as mppx's
 /// `isOutOfGasError`. Tempo v1.18.1 reports gas exhaustion as
 /// `{"code":-32003,"message":"out of gas: gas exhausted during precompiled
@@ -454,8 +458,8 @@ where
     /// Simulate an unsponsored transaction as its sender pays for it (mppx
     /// `simulationTransaction(tx, { feePayer: false })`): every field of the
     /// transaction, fee fields included, so the node also checks the sender's
-    /// fee-token balance. A revert fails the credential with the node's error
-    /// in its message.
+    /// fee-token balance. A failure of the transaction fails the credential
+    /// with the node's error in its message.
     pub(super) async fn simulate_unsponsored_transaction(
         &self,
         tx_bytes: &[u8],
@@ -474,12 +478,17 @@ where
         let Err(e) = result else {
             return Ok(());
         };
-        // As `simulate_call`: only a revert fails the transaction; any other
-        // node error or a transport failure is a failed check, not a pass.
+        // The sender pays, so a revert, a short fee-token balance or too low a
+        // gas limit fails the transaction; any other node error (a rate limit,
+        // an internal error) or a transport failure is a failed check.
         Err(match e.as_error_resp() {
-            Some(err) if err.code == JSONRPC_EXECUTION_REVERTED => {
+            Some(err)
+                if err.code == JSONRPC_EXECUTION_REVERTED
+                    || err.code == JSONRPC_TRANSACTION_REJECTED
+                    || is_gas_limit_error(&e) =>
+            {
                 VerificationError::transaction_failed(format!(
-                    "Transaction would revert in pre-broadcast simulation: {e}"
+                    "Transaction would fail in pre-broadcast simulation: {e}"
                 ))
             }
             _ => VerificationError::network_error(format!("Pre-broadcast simulation failed: {e}")),
