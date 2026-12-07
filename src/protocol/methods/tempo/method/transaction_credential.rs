@@ -477,7 +477,10 @@ where
             },
         )?;
 
-        // The sponsor pays the gas here, so simulate the exact co-signed
+        // Unsponsored, the sender pays: simulate the transaction as sent, as
+        // mppx does before broadcasting it.
+        //
+        // Sponsored, the sponsor pays the gas, so simulate the exact co-signed
         // transaction with its concrete fee payer and fee token, and bail if
         // it would revert. Fails closed: no simulation, no broadcast.
         // A reconciled transaction may already be on chain, where simulating
@@ -490,7 +493,10 @@ where
         // call needs more gas than the mined transaction, so where that
         // headroom is short (hosted, or clamped by the policy) a gas-limit-only
         // failure passes here; the sender simulation is the gas bound.
-        if let (Some(sponsor), false) = (sponsor, reconciling) {
+        if sponsor.is_none() {
+            self.simulate_unsponsored_transaction(&final_tx_bytes)
+                .await?;
+        } else if let (Some(sponsor), false) = (sponsor, reconciling) {
             let simulation = match &self.fee_payer_signer {
                 Some(fee_payer_signer) => Some(
                     self.sign_fee_payer_simulation(&final_tx_bytes, fee_payer_signer.as_ref())

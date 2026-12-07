@@ -187,9 +187,14 @@ async fn test_validate_binds_transaction_credential_source_to_sender() {
         ..Default::default()
     };
 
+    // The two accepted credentials are simulated; rejected sources fail first.
+    let asserter = Asserter::new();
+    for _ in 0..2 {
+        asserter.push_success(&Bytes::new());
+    }
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_mocked_client(Asserter::new());
+            .connect_mocked_client(asserter);
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(CHAIN_ID).unwrap();
 
@@ -320,9 +325,10 @@ async fn test_broadcast_rejects_challenge_expired_before_send() {
     );
     let request = challenge_bound_request(currency, recipient, amount);
 
-    // No mock responses are queued: a broadcast would fail with a different
-    // error than the expiry asserted below.
+    // Only the simulation is answered: a broadcast would fail with a
+    // different error than the expiry asserted below.
     let asserter = Asserter::new();
+    asserter.push_success(&Bytes::new());
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter.clone());
@@ -421,6 +427,7 @@ async fn test_broadcast_returns_receipt_when_expiry_crosses_send() {
         .clone(),
     );
     let asserter = Asserter::new();
+    asserter.push_success(&Bytes::new());
     asserter.push_success(&serde_json::json!({
         "type": "0x76",
         "status": "0x1",
@@ -491,6 +498,7 @@ async fn test_failed_broadcast_releases_submission_claim() {
     // that follows each failed broadcast finds nothing.
     let asserter = Asserter::new();
     for _ in 0..2 {
+        asserter.push_success(&Bytes::new());
         asserter.push_failure_msg("node unavailable");
         asserter.push_success(&serde_json::Value::Null);
     }
@@ -584,6 +592,7 @@ async fn broadcast_with_failed_sync_reply_and_store(
     log["removed"] = serde_json::json!(false);
 
     let asserter = Asserter::new();
+    asserter.push_success(&Bytes::new());
     asserter.push_failure_msg("Broadcast reply unavailable");
     match lookup {
         RecoveryLookup::Missing => asserter.push_success(&serde_json::Value::Null),

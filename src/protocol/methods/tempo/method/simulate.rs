@@ -1,4 +1,7 @@
-//! Pre-broadcast simulation of fee-sponsored transactions.
+//! Pre-broadcast simulation of transaction credentials.
+//!
+//! An unsponsored transaction is simulated with one `eth_call` as its sender
+//! pays for it, fee fields included.
 //!
 //! As mppx's `FeePayer.preflightSponsorship`, a sponsored transaction is
 //! simulated with two `eth_call`s: first the sender's transaction without fee
@@ -446,6 +449,38 @@ where
         };
         self.simulate_call(Self::sender_simulation_request(signed, sender)?, false, tag)
             .await
+    }
+
+    /// Simulate an unsponsored transaction as its sender pays for it (mppx
+    /// `simulationTransaction(tx, { feePayer: false })`): every field of the
+    /// transaction, fee fields included, so the node also checks the sender's
+    /// fee-token balance. A failure the node answered fails the credential
+    /// with the node's error in its message.
+    pub(super) async fn simulate_unsponsored_transaction(
+        &self,
+        tx_bytes: &[u8],
+    ) -> Result<(), VerificationError> {
+        let signed = AASigned::decode_2718(&mut &tx_bytes[..])
+            .map_err(|e| VerificationError::new(format!("Failed to decode transaction: {e}")))?;
+        let sender = signed
+            .recover_signer()
+            .map_err(|e| VerificationError::new(format!("Failed to recover sender: {e}")))?;
+        let mut request = Self::simulation_request_base(&signed, sender)?;
+        fold_tail_call(&mut request)?;
+        let result: Result<Bytes, _> = self
+            .provider
+            .raw_request("eth_call".into(), (request_value(&request)?, "latest"))
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) if e.as_error_resp().is_some() => Err(VerificationError::transaction_failed(
+                format!("Transaction would fail in pre-broadcast simulation: {e}"),
+            )),
+            // No node answered: a transport failure, not a failed simulation.
+            Err(e) => Err(VerificationError::network_error(format!(
+                "Pre-broadcast simulation failed: {e}"
+            ))),
+        }
     }
 
     /// Simulate the co-signed transaction the sponsor will pay for, right
