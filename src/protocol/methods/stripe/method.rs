@@ -433,11 +433,87 @@ impl ChargeMethodTrait for ChargeMethod {
             }
         }
     }
+
+    /// Binds a Credential to the Business Network (`networkId`) and custom
+    /// metadata its Challenge was issued with, beside the amount, currency and
+    /// recipient every method binds, as mppx's `chargeBinding` does.
+    ///
+    /// See <https://paymentauth.org/draft-stripe-charge-00.html#name-challenge-binding>.
+    fn validate_expected_request(
+        &self,
+        request: &ChargeRequest,
+        expected: &ChargeRequest,
+    ) -> Result<(), VerificationError> {
+        let detail = |request: &ChargeRequest, key: &str| {
+            request
+                .method_details
+                .as_ref()
+                .and_then(|details| details.get(key))
+                .filter(|value| !value.is_null())
+                .cloned()
+        };
+        if detail(request, "networkId") != detail(expected, "networkId") {
+            return Err(VerificationError::invalid_challenge(
+                "Stripe networkId mismatch: credential was issued for a different Business Network",
+            ));
+        }
+        if detail(request, "metadata") != detail(expected, "metadata") {
+            return Err(VerificationError::invalid_challenge(
+                "Stripe metadata mismatch: credential was issued for a different route",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bound_request(network: &str, metadata: serde_json::Value) -> ChargeRequest {
+        ChargeRequest {
+            amount: "100".into(),
+            currency: "usd".into(),
+            method_details: Some(serde_json::json!({
+                "metadata": metadata,
+                "networkId": network,
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_expected_request_binds_network_and_metadata() {
+        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()]);
+        let expected = bound_request("internal", serde_json::json!({"route": "a"}));
+
+        let same = bound_request("internal", serde_json::json!({"route": "a"}));
+        assert!(method.validate_expected_request(&same, &expected).is_ok());
+
+        let other_metadata = bound_request("internal", serde_json::json!({"route": "b"}));
+        let err = method
+            .validate_expected_request(&other_metadata, &expected)
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            Some(crate::protocol::traits::ErrorCode::InvalidChallenge)
+        );
+
+        let other_network = bound_request("other", serde_json::json!({"route": "a"}));
+        assert!(method
+            .validate_expected_request(&other_network, &expected)
+            .is_err());
+
+        let unbound = ChargeRequest {
+            amount: "100".into(),
+            currency: "usd".into(),
+            ..Default::default()
+        };
+        assert!(method.validate_expected_request(&unbound, &unbound).is_ok());
+        assert!(method
+            .validate_expected_request(&unbound, &expected)
+            .is_err());
+    }
 
     #[test]
     fn test_charge_method_name() {
