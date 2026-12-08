@@ -236,6 +236,27 @@ impl Base64UrlJson {
         &self.raw
     }
 
+    /// The base64url JCS (RFC 8785) form of the decoded JSON, which the
+    /// challenge ID binds, as mppx's `PaymentRequest.serialize(PaymentRequest.deserialize(raw))`
+    /// does: key order, number spelling (`1.0`, `1e2`) and string escapes in
+    /// the raw encoding do not change the ID.
+    ///
+    /// Falls back to the raw string when it does not decode to JSON.
+    pub(crate) fn canonical_raw(&self) -> std::borrow::Cow<'_, str> {
+        self.decode_value()
+            .ok()
+            .and_then(|value| {
+                let mut json = String::with_capacity(self.raw.len());
+                write_jcs(&value, &mut json).then_some(json)
+            })
+            .map(|json| base64url_encode(json.as_bytes()))
+            .filter(|canonical| canonical != &self.raw)
+            .map_or(
+                std::borrow::Cow::Borrowed(self.raw.as_str()),
+                std::borrow::Cow::Owned,
+            )
+    }
+
     /// Decode to a JSON Value.
     pub fn decode_value(&self) -> Result<serde_json::Value> {
         let bytes = base64url_decode(&self.raw)?;
@@ -245,8 +266,12 @@ impl Base64UrlJson {
     }
 
     /// Decode to a typed struct.
+    ///
+    /// Decodes the JCS (RFC 8785) form of the request, which the challenge ID
+    /// binds, so a respelled number (`4217.0` for `4217`) decodes
+    /// as the value the ID covers, as mppx's `JSON.parse` reads it.
     pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
-        let bytes = base64url_decode(&self.raw)?;
+        let bytes = base64url_decode(&self.canonical_raw())?;
         serde_json::from_slice(&bytes).map_err(|e| {
             MppError::invalid_challenge_reason(format!("Failed to decode base64url JSON: {}", e))
         })
@@ -268,6 +293,57 @@ impl<'de> Deserialize<'de> for Base64UrlJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         String::deserialize(deserializer).map(Self::from_raw)
     }
+}
+
+/// Writes the JCS (RFC 8785) form of `value` into `out` in one pass.
+///
+/// Matches `serde_json_canonicalizer::to_string`, which copies each nested
+/// object's output into its parent, so a request nested many levels deep costs
+/// time proportional to its depth times its size; this writer stays linear.
+/// Returns `false` when a number has no JCS form.
+fn write_jcs(value: &serde_json::Value, out: &mut String) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(_) => match serde_json_canonicalizer::to_string(value) {
+            Ok(number) => out.push_str(&number),
+            Err(_) => return false,
+        },
+        // serde_json escapes strings as JCS does: `\"`, `\\`, `\b\f\n\r\t`
+        // and other control characters as lowercase `\u00xx`.
+        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !write_jcs(item, out) {
+                    return false;
+                }
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            // JCS orders members by their names' UTF-16 code units.
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, (key, item)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                if !write_jcs(item, out) {
+                    return false;
+                }
+            }
+            out.push('}');
+        }
+    }
+    true
 }
 
 /// Encode bytes as base64url (no padding).
@@ -324,8 +400,8 @@ pub enum PaymentProtocol {
 impl PaymentProtocol {
     /// Detect the payment protocol from HTTP response headers.
     ///
-    /// Returns `WebPaymentAuth` if the response has a `WWW-Authenticate: Payment ...` header,
-    /// otherwise returns `None`.
+    /// Returns `WebPaymentAuth` if the `WWW-Authenticate` header lists a `Payment`
+    /// challenge, also after challenges of other schemes, otherwise returns `None`.
     ///
     /// Detection is case-insensitive and tolerant of leading whitespace per RFC 7235.
     ///
@@ -334,7 +410,7 @@ impl PaymentProtocol {
     pub fn detect(www_authenticate: Option<&str>) -> Option<Self> {
         match www_authenticate {
             Some(header) => {
-                if super::auth_params::starts_with_payment_scheme(header) {
+                if super::auth_params::has_payment_scheme(header) {
                     Some(Self::WebPaymentAuth)
                 } else {
                     None
@@ -414,7 +490,52 @@ impl fmt::Display for ReceiptStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_jcs_matches_canonicalizer() {
+        let samples = [
+            r#"{"b":1,"a":[true,null,"x\u001f\"\\/é😀"],"\u00e9":{"z":1.5e300,"y":-0.0,"x":10000000000000000000000}}"#,
+            r#"{"€":1,"😀":2,"a":3,"ﬀ":4}"#,
+            r#"[1e-7,0.1,100,1e21,"\u007f\b\f\n\r\t"]"#,
+            r#""plain""#,
+        ];
+        for sample in samples {
+            let value: serde_json::Value = serde_json::from_str(sample).unwrap();
+            let mut out = String::new();
+            assert!(super::write_jcs(&value, &mut out));
+            assert_eq!(
+                out,
+                serde_json_canonicalizer::to_string(&value).unwrap(),
+                "{sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_jcs_handles_deep_nesting() {
+        let depth = 120;
+        let json = format!(
+            "{}{}",
+            "{\"a\":".repeat(depth),
+            "1".to_string() + &"}".repeat(depth)
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut out = String::new();
+        assert!(super::write_jcs(&value, &mut out));
+        assert_eq!(out, json);
+    }
+
     use super::*;
+
+    #[test]
+    fn test_decode_reads_respelled_numbers_as_the_bound_value() {
+        #[derive(Deserialize)]
+        struct Details {
+            #[serde(rename = "chainId")]
+            chain_id: u64,
+        }
+        let b64 = Base64UrlJson::from_raw(base64url_encode(br#"{"chainId":4217.0}"#));
+        assert_eq!(b64.decode::<Details>().unwrap().chain_id, 4217);
+    }
 
     #[test]
     fn test_method_name() {
@@ -580,7 +701,15 @@ mod tests {
             PaymentProtocol::detect(Some("  Payment id=\"abc\"")),
             Some(PaymentProtocol::WebPaymentAuth)
         );
+        assert_eq!(
+            PaymentProtocol::detect(Some("Basic realm=\"x\", Payment id=\"abc\"")),
+            Some(PaymentProtocol::WebPaymentAuth)
+        );
         assert_eq!(PaymentProtocol::detect(Some("Bearer token")), None);
+        assert_eq!(
+            PaymentProtocol::detect(Some("Bearer realm=\"Payment\"")),
+            None
+        );
         assert_eq!(PaymentProtocol::detect(None), None);
     }
 

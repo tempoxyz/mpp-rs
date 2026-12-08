@@ -721,3 +721,23 @@ async fn test_precompile_vouchers_still_accept_p256_primitives() {
         assert!(asserter.read_q().is_empty());
     }
 }
+
+#[test]
+fn test_resolve_method_details_refuses_malformed_details() {
+    let method = test_session_method(Arc::new(InMemoryChannelStore::new()));
+    let request = |details: Option<serde_json::Value>| {
+        let mut value = serde_json::json!({ "amount": "1", "currency": "0x20c0" });
+        if let Some(details) = details {
+            value["methodDetails"] = details;
+        }
+        serde_json::from_value::<SessionRequest>(value).unwrap()
+    };
+
+    // Absent details fall back to the configured defaults.
+    assert!(method.resolve_method_details(&request(None)).is_ok());
+    // Present but malformed details are refused, not replaced by defaults.
+    let err = method
+        .resolve_method_details(&request(Some(serde_json::json!({ "chainId": "x" }))))
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+}
