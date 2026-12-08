@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.24.0 (2026-12-08)
+
+### Minor Changes
+
+- Added `Retry-After` support for temporary payment failures, as mppx does: `MppError::with_retry_after` and `VerificationError::with_retry_after` set a delay that the HTTP transport, Axum and Tower layers send as a `Retry-After` header (never a problem details member). This adds the `MppError::RetryAfter` variant and a `retry_after` field to `PaymentErrorDetails` and `VerificationError`, which breaks exhaustive matches and struct literals. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+
+### Patch Changes
+
+- Fixed `TempoAccountsProvider` reusing the first clone's session settings and deposit limits on cached session hits. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Added `Store::put_with_ttl`, which writes a value that reads as missing once its TTL passes, as mppx's `Store.put` with `ttlMs`. `MemoryStore` and `SqlStore` honor the expiry (`SqlStore` in its `expires` column); stores without TTL support keep the value permanently. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Fixed a paid request cancelled while the identity client refreshes its proof after a 401 keeping its payment held: the unsent Credential is now rolled back, as when a prover refuses the resend, which releases a Tempo key authorization's reservation. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Fixed identity denials to avoid claiming that no payment settled when a client may already have paid. Removed verifier-supplied transfer framing from rejection responses. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Added `credential_grace` (`TempoBuilder::credential_grace`, `ChargeMethod::with_credential_grace`), which, as mppx's `credentialGraceMs`, also accepts a late `hash` Credential whose transaction was mined before its Challenge expired; `zone_credential_grace` is now a deprecated alias, and the grace should be enabled only once no earlier release verifies Credentials from the same store. The HTTP client, reqwest middleware and MCP client now fail with `PaymentOutcomeUnknown` carrying the transaction hash, as mppx does, instead of returning a 402 that answers a push or Zone payment with a new Challenge. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Fixed TIP-1034 voucher, close authorization and TIP-1166 configurable account approval signing to normalize a signer's high-`s` signature (secp256k1, P256 or WebAuthn) to its low-`s` equivalent, which Tempo accepts, as mppx does. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Changed `MppChargeWithBody` and `PaymentBodyLayer` to bind no digest to a request without a body, as mppx's `digest` route option does. A Credential on such a request that echoes a digest is checked against the empty body, as mppx does. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Matched mppx: `parse_www_authenticate` and `PaymentProtocol::detect` found a `Payment` challenge listed after other schemes, and credentials with a non-object `payload` or a `null` `expires`, `digest`, `description` or `opaque` echo were rejected. Challenge IDs bound the canonical (JCS) form of the decoded request, so other key order, number spelling or escapes kept the same ID. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Fixed Tempo charge verification accepting a recovered receipt for a sponsored transfer without the Challenge's attribution memo when another submission sent that transaction: such a receipt now needs the attribution memo unless this server sent the transaction for the same Challenge on an earlier attempt. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Changed the identity client to resend a paid request once after a 401, when a prover's `retry` asks to, with refreshed identity and the same Payment credential while its Challenge has not expired, unless the 401 carries a receipt, as mppx does. Paid requests are still never resent after a 403 or any other response, and a 402 to the resend returns the original 401 instead of paying again. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Fixed `TempoSessionProvider` reusing cached TIP-1034 channels or overwriting prior durable channel records across wallet or voucher signer switches. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Fixed Stripe charge verification to reject a Credential whose Challenge was issued for a different Business Network (`networkId`) or with different `metadata` than the route's current request, as mppx does. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- Fixed `MppApplicationWsConnect` preserving caller-supplied `Accept-Payment` headers and honoring `Accept-Payment` ranking and `q=0` exclusions when selecting and validating WebSocket payment Challenges. (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+- The Tempo charge client no longer pays a Challenge whose request sets `methodDetails.memo` from a Zone: it pays by pull or refuses before sending anything, as mppx does. A Challenge that lists no payment mode now fails with "challenge supports no payment mode". (by figtracer, [#818](https://github.com/tempoxyz/mpp-rs/pull/818))
+
 ## 0.23.1 (2026-12-07)
 
 ### Patch Changes
