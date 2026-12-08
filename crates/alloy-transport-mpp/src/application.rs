@@ -11,7 +11,9 @@ use futures::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use mpp::{
     client::{PaymentContext, PaymentProvider, PendingPayment},
-    format_authorization, parse_payable_challenges, MppError, PaymentChallenge, PaymentCredential,
+    format_authorization, parse_payable_challenges,
+    protocol::core::accept_payment,
+    MppError, PaymentChallenge, PaymentCredential,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -200,14 +202,11 @@ where
             ))
             .into());
         }
+        let (injected_accept, ranking_preferences) =
+            resolve_accept_payment(&self.headers, &self.payment_provider)?;
         let mut probe_headers = self.headers.clone();
-        if let Some(accept) = self.payment_provider.accept_payment_header() {
-            probe_headers.insert(
-                HeaderName::from_static("accept-payment"),
-                accept.parse().map_err(|error| {
-                    MppError::InvalidConfig(format!("invalid Accept-Payment header: {error}"))
-                })?,
-            );
+        if let Some(accept) = injected_accept {
+            probe_headers.insert(HeaderName::from_static("accept-payment"), accept);
         }
         let http_client = reqwest::Client::new();
         let challenge = probe_challenge(
@@ -215,6 +214,7 @@ where
             &probe_url,
             &probe_headers,
             &self.payment_provider,
+            ranking_preferences.as_deref(),
         )
         .await?;
         let payment_context = PaymentContext {
@@ -226,6 +226,11 @@ where
             .payment_provider
             .prepare_application_websocket_challenge(&challenge, payment_context.clone())
             .await?;
+        check_selected_challenge(
+            &challenge,
+            &self.payment_provider,
+            ranking_preferences.as_deref(),
+        )?;
         if mpp::client::is_cross_realm_proof_with_trust(
             &challenge,
             &payment_context.url,
@@ -269,6 +274,7 @@ where
                     provider: self.payment_provider.clone(),
                     url: probe_url,
                     headers: probe_headers,
+                    ranking_preferences,
                 }),
                 voucher_provider: self.voucher_provider.clone(),
                 receipt_tx: self.receipt_tx.clone(),
@@ -475,6 +481,7 @@ struct PaymentProbe<P> {
     provider: P,
     url: Url,
     headers: HeaderMap,
+    ranking_preferences: Option<Vec<accept_payment::Entry>>,
 }
 
 impl<P: PaymentProvider> ChallengeRefresher for PaymentProbe<P> {
@@ -492,9 +499,70 @@ impl<P: PaymentProvider> ChallengeRefresher for PaymentProbe<P> {
                     ))
                 })?,
             );
-            probe_challenge(&self.client, &self.url, &headers, &self.provider).await
+            probe_challenge(
+                &self.client,
+                &self.url,
+                &headers,
+                &self.provider,
+                self.ranking_preferences.as_deref(),
+            )
+            .await
         })
     }
+}
+
+/// Resolve the effective Accept-Payment preferences for this connector without
+/// overwriting a caller-supplied Accept-Payment header.
+fn resolve_accept_payment<P: PaymentProvider>(
+    headers: &HeaderMap,
+    provider: &P,
+) -> Result<(Option<HeaderValue>, Option<Vec<accept_payment::Entry>>), MppWsError> {
+    let caller_values: Vec<&HeaderValue> = headers.get_all("accept-payment").iter().collect();
+    if !caller_values.is_empty() {
+        let mut combined = Vec::with_capacity(caller_values.len());
+        for value in caller_values {
+            let text = value.to_str().map_err(|error| {
+                MppError::InvalidConfig(format!("invalid Accept-Payment header: {error}"))
+            })?;
+            combined.push(text);
+        }
+        let joined = combined.join(", ");
+        let entries = accept_payment::parse(&joined).map_err(|error| {
+            MppError::InvalidConfig(format!("invalid Accept-Payment header: {error}"))
+        })?;
+        return Ok((None, Some(entries)));
+    }
+    let Some(accept) = provider.accept_payment_header() else {
+        return Ok((None, None));
+    };
+    let entries = accept_payment::parse(&accept).map_err(|error| {
+        MppError::InvalidConfig(format!("invalid Accept-Payment header: {error}"))
+    })?;
+    let header = accept.parse().map_err(|error| {
+        MppError::InvalidConfig(format!("invalid Accept-Payment header: {error}"))
+    })?;
+    Ok((Some(header), Some(entries)))
+}
+
+/// Verify that a prepared or refreshed challenge remains supported, unexpired,
+/// and allowed by the effective Accept-Payment preferences.
+fn check_selected_challenge<P: PaymentProvider>(
+    challenge: &PaymentChallenge,
+    provider: &P,
+    ranking_preferences: Option<&[accept_payment::Entry]>,
+) -> Result<(), MppWsError> {
+    if !provider.supports(challenge.method.as_str(), challenge.intent.as_str()) {
+        return Err(MppWsError::UnsupportedChallenge);
+    }
+    if let Some(preferences) = ranking_preferences {
+        if accept_payment::rank(std::slice::from_ref(challenge), preferences).is_empty() {
+            return Err(MppWsError::UnsupportedChallenge);
+        }
+    }
+    if challenge.is_expired() {
+        return Err(MppError::PaymentExpired(challenge.expires.clone()).into());
+    }
+    Ok(())
 }
 
 async fn probe_challenge<P: PaymentProvider>(
@@ -502,6 +570,7 @@ async fn probe_challenge<P: PaymentProvider>(
     url: &Url,
     headers: &HeaderMap,
     provider: &P,
+    ranking_preferences: Option<&[accept_payment::Entry]>,
 ) -> Result<PaymentChallenge, MppWsError> {
     let response = client
         .get(url.clone())
@@ -517,7 +586,7 @@ async fn probe_challenge<P: PaymentProvider>(
     // A challenge escaped by an older server is skipped like an unusable
     // offer, before anything is signed.
     let mut legacy_escape = None;
-    let challenges = parse_payable_challenges(
+    let supported = parse_payable_challenges(
         response
             .headers()
             .get_all(reqwest::header::WWW_AUTHENTICATE)
@@ -535,13 +604,39 @@ async fn probe_challenge<P: PaymentProvider>(
     })
     .filter(|challenge| provider.supports(challenge.method.as_str(), challenge.intent.as_str()))
     .collect::<Vec<_>>();
-    // Choose like the HTTP flow, so a provider policy (such as a Tempo
-    // session spending cap) can skip an offer for a later acceptable one.
-    let candidates = challenges.iter().collect::<Vec<_>>();
-    match provider.select_challenge(&candidates) {
-        Some(challenge) => Ok(challenge.clone()),
-        None => Err(legacy_escape.map_or(MppWsError::UnsupportedChallenge, MppWsError::Payment)),
+    let payable: Vec<&PaymentChallenge> = supported
+        .iter()
+        .filter(|challenge| !challenge.is_expired())
+        .collect();
+    let ranked_payable: Vec<&PaymentChallenge> = match ranking_preferences {
+        Some(preferences) => accept_payment::rank(&payable, preferences)
+            .into_iter()
+            .copied()
+            .collect(),
+        None => payable,
+    };
+    if !ranked_payable.is_empty() {
+        // Choose like the HTTP flow, so a provider policy (such as a Tempo
+        // session spending cap) can skip an offer for a later acceptable one.
+        return provider
+            .select_challenge(&ranked_payable)
+            .cloned()
+            .ok_or_else(|| {
+                legacy_escape.map_or(MppWsError::UnsupportedChallenge, MppWsError::Payment)
+            });
     }
+    let supported_refs: Vec<&PaymentChallenge> = supported.iter().collect();
+    let ranked_supported: Vec<&PaymentChallenge> = match ranking_preferences {
+        Some(preferences) => accept_payment::rank(&supported_refs, preferences)
+            .into_iter()
+            .copied()
+            .collect(),
+        None => supported_refs,
+    };
+    if let Some(expired) = provider.select_challenge(&ranked_supported) {
+        return Err(MppError::PaymentExpired(expired.expires.clone()).into());
+    }
+    Err(legacy_escape.map_or(MppWsError::UnsupportedChallenge, MppWsError::Payment))
 }
 
 fn challenge_needs_refresh(challenge: &PaymentChallenge) -> bool {
