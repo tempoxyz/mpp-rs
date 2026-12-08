@@ -369,7 +369,7 @@ fn only_a_403_rejection_gets_a_problem_details_body() {
         "no-store"
     );
     let body: serde_json::Value = serde_json::from_str(forbidden.body()).unwrap();
-    assert_eq!(body["detail"], "forbidden proof. No payment was settled.");
+    assert_eq!(body["detail"], "forbidden proof.");
 
     let unavailable = reject(Rejection::new(RejectionStatus::Unavailable)).into_response();
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -485,4 +485,33 @@ async fn reads_authorization_propagates_through_any_of() {
     assert!(!RouteIdentity::new().verifier(&plain).reads_authorization());
     let either = any_of([(&plain).into(), (&bearer).into()]);
     assert!(RouteIdentity::new().verifier(&either).reads_authorization());
+}
+
+#[test]
+fn rejection_response_discards_verifier_framing_headers() {
+    for stage in [RejectionStage::Request, RejectionStage::Payment] {
+        for rejection in [
+            Rejection::forbidden("Denied."),
+            Rejection::invalid("Denied."),
+        ] {
+            for framing in [header::CONTENT_LENGTH, header::TRANSFER_ENCODING] {
+                let value = if framing == header::CONTENT_LENGTH {
+                    "7"
+                } else {
+                    "chunked"
+                };
+                let response = IdentityRejection {
+                    stage,
+                    rejection: rejection
+                        .clone()
+                        .with_header(framing.clone(), HeaderValue::from_static(value)),
+                }
+                .into_response();
+                assert!(
+                    response.headers().get(&framing).is_none(),
+                    "{stage:?}: {framing}"
+                );
+            }
+        }
+    }
 }
