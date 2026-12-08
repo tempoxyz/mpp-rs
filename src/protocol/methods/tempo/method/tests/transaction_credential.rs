@@ -749,9 +749,9 @@ impl SponsoredServerMemoCharge {
     /// Broadcast the charge for `challenge_id` with a sync send that fails
     /// with `send_error`, then a receipt lookup that finds the co-signed
     /// transaction mined when `landed`. Returns the co-signed hash too.
-    async fn broadcast_after_failed_send(
+    async fn broadcast_after_failed_send<S: crate::store::Store + 'static>(
         &self,
-        store: &Arc<crate::store::MemoryStore>,
+        store: &Arc<S>,
         challenge_id: &str,
         send_error: alloy_json_rpc::ErrorPayload,
         landed: bool,
@@ -925,5 +925,91 @@ async fn test_sponsored_unbound_retry_recovers_only_own_earlier_send() {
         .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
         .await;
     assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+    assert!(store.get(&own_broadcast).await.unwrap().is_none());
+}
+
+/// A store whose first replay claim for a transaction hash fails, as a
+/// transient storage outage would.
+struct FailFirstClaimStore {
+    inner: crate::store::MemoryStore,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl crate::store::Store for FailFirstClaimStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<serde_json::Value>, crate::store::StoreError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.inner.get(key)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.put(key, value)
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.delete(key)
+    }
+
+    fn put_if_absent(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, crate::store::StoreError>> + Send + '_>,
+    > {
+        if key.starts_with("mpp:charge:0x")
+            && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async {
+                Err(crate::store::StoreError::Internal("unavailable".into()))
+            });
+        }
+        self.inner.put_if_absent(key, value)
+    }
+}
+
+/// A send this server made that landed, whose settlement claim then failed
+/// in storage, is still this server's own when a retry finds the node
+/// already holding it.
+#[tokio::test]
+async fn test_sponsored_unbound_retry_recovers_own_send_after_failed_claim() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(FailFirstClaimStore {
+        inner: crate::store::MemoryStore::new(),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), true)
+        .await;
+    result.expect_err("the settlement claim failed");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    assert!(store.get(&own_broadcast).await.unwrap().is_some());
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own send must be recovered"), tx_hash);
     assert!(store.get(&own_broadcast).await.unwrap().is_none());
 }
