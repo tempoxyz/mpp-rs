@@ -23,7 +23,9 @@ fn zone_replay_key(portal: alloy::primitives::Address, sender_tag: B256) -> Stri
 /// The challenge's expiry when it has passed, or `None` while it is valid or
 /// carries none. Server-level verification already requires a well-formed
 /// `expires`; a malformed one is refused here too.
-fn expired_at(expires: Option<&str>) -> Result<Option<time::OffsetDateTime>, VerificationError> {
+pub(super) fn expired_at(
+    expires: Option<&str>,
+) -> Result<Option<time::OffsetDateTime>, VerificationError> {
     let Some(expires) = expires else {
         return Ok(None);
     };
@@ -92,15 +94,18 @@ where
     /// `WithdrawalProcessed` event pays the recipient, and the withdrawal's
     /// memo in the `processWithdrawals` calldata binds it to this challenge.
     ///
-    /// Refuse a settlement whose block is not older than `expires_at`.
-    async fn ensure_settled_before(
+    /// Refuse a transaction whose block is not older than `expires_at`: a
+    /// `hash` or `zone` Credential presented after its challenge expired
+    /// paid for it only if its transaction was mined before then, as mppx's
+    /// `assertSettledBeforeExpiry`.
+    pub(super) async fn ensure_settled_before(
         &self,
         receipt: &<TempoNetwork as alloy::network::Network>::ReceiptResponse,
         expires_at: time::OffsetDateTime,
     ) -> Result<(), VerificationError> {
-        let block_number = receipt.block_number().ok_or_else(|| {
-            VerificationError::pending("Zone settlement transaction is not mined yet.")
-        })?;
+        let block_number = receipt
+            .block_number()
+            .ok_or_else(|| VerificationError::pending("Payment transaction is not mined yet."))?;
         let block = self
             .provider
             .get_block_by_number(block_number.into())
@@ -114,7 +119,7 @@ where
         // would pass as earlier.
         if !settled_before(block.header.inner.inner.timestamp_millis(), expires_at) {
             return Err(VerificationError::expired(
-                "Payment expired: the Zone withdrawal settled after its challenge expired.",
+                "Payment expired: the payment settled after its challenge expired.",
             ));
         }
         Ok(())
@@ -129,7 +134,7 @@ where
     ) -> Result<Receipt, VerificationError> {
         let hash = parse_b256(Some(payload.data()), "hash")?;
         let sender_tag = parse_b256(payload.zone_sender_tag(), "senderTag")?;
-        // A server's `zone_credential_grace` lets a zone Credential arrive
+        // A server's `credential_grace` lets a zone Credential arrive
         // after its challenge expired, but never past the grace, and only for
         // a challenge issued with the grace on: one carrying the HMAC-bound
         // `_mppx_expiry_grace` marker in its `opaque`.
@@ -138,7 +143,7 @@ where
             let grace =
                 if crate::protocol::core::expiry_grace::has_expiry_grace(challenge.opaque.as_ref())
                 {
-                    self.zone_credential_grace
+                    self.credential_grace
                 } else {
                     std::time::Duration::ZERO
                 };

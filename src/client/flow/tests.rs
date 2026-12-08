@@ -1319,8 +1319,10 @@ async fn excluded_prepaid_session_falls_back_to_allowed_charge() {
     }
 }
 
-/// A hash credential's transfer is already on chain: a 402 answering it is
-/// final, and the client never pays a fresh challenge for the same request.
+/// A hash credential's transfer is already on chain: a 402 answering it with
+/// a new Challenge is not paid, as in mppx, and the error carries the
+/// transaction hash to reconcile; a 402 without one is returned as is
+/// (`unchallenged_402_after_payment_is_returned`).
 #[tokio::test]
 async fn refused_hash_credential_is_not_paid_again() {
     for via in BOTH {
@@ -1338,14 +1340,45 @@ async fn refused_hash_credential_is_not_paid_again() {
         let url = spawn_server(app).await;
         let provider = TestProvider::default();
 
+        let events = ClientEvents::default();
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let _subscription = events.on_payment_failed({
+            let failed = failed.clone();
+            move |ctx| {
+                failed.lock().unwrap().push(ctx);
+                async {}
+            }
+        });
         let request = reqwest::Client::new().get(format!("{url}/paid"));
-        let response = via
-            .send(request, &provider, ClientEvents::default())
-            .await
-            .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+        let error = via.send(request, &provider, events).await.unwrap_err();
 
-        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+        match error {
+            HttpError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash }) => {
+                assert_eq!(transaction_hash, "0xproof", "{via:?}");
+            }
+            other => panic!("{via:?}: {other}"),
+        }
         assert_eq!(provider.paid(), ["charge-0"], "{via:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{via:?}");
+        calls.store(0, Ordering::SeqCst);
+        let failed = failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1, "{via:?}");
+        assert_eq!(
+            failed[0].challenge.as_ref().map(|c| c.id.as_str()),
+            Some("charge-0"),
+            "{via:?}"
+        );
+        match &failed[0].reason {
+            Some(PaymentFailureReason::OutcomeUnknown {
+                status,
+                transaction_hash,
+                ..
+            }) => {
+                assert_eq!(*status, Some(402), "{via:?}");
+                assert_eq!(transaction_hash.as_deref(), Some("0xproof"), "{via:?}");
+            }
+            other => panic!("{via:?}: {other:?}"),
+        }
     }
 }
 
@@ -2020,11 +2053,16 @@ mod new_challenge_rounds {
                 hash: true,
                 ..CreditProvider::new()
             };
-            let response = get(via, &url, &provider)
-                .await
-                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+            // As in mppx, the push payment's hash comes back to reconcile.
+            let error = get(via, &url, &provider).await.unwrap_err();
 
-            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(
+                matches!(
+                    error,
+                    HttpError::Payment(MppError::PaymentOutcomeUnknown { .. })
+                ),
+                "{via:?}: {error}"
+            );
             assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
             assert_eq!(credentials(&seen).len(), 1, "{via:?}");
             assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
