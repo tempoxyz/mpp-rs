@@ -2,7 +2,7 @@
 
 use reqwest::{Client, ClientBuilder, IntoUrl, Method, Request, RequestBuilder, Response};
 
-use super::flow::{Exchange, FlowError, PaymentFlow};
+use super::flow::{Exchange, FlowError, PaymentFlow, Waiting};
 use super::{
     AcceptPaymentPolicy, ClientEvents, HttpError, PaymentProvider, DEFAULT_MAX_PAYMENT_RETRIES,
 };
@@ -118,9 +118,10 @@ impl ChargeClient {
         #[cfg(feature = "identity")]
         if let Some(identity) = &self.identity {
             let exchange = crate::identity::client::IdentityExchange::new(exchange, identity);
-            return run(exchange, request, provider, max_payment_retries).await;
+            let waiting = Some(exchange.waiting());
+            return run(exchange, request, provider, max_payment_retries, waiting).await;
         }
-        run(exchange, request, provider, max_payment_retries).await
+        run(exchange, request, provider, max_payment_retries, None).await
     }
 }
 
@@ -131,6 +132,7 @@ async fn run<X, P>(
     request: Request,
     provider: &P,
     max_payment_retries: usize,
+    waiting: Option<Waiting>,
 ) -> Result<Response, HttpError>
 where
     X: Exchange<Error = HttpError>,
@@ -144,6 +146,7 @@ where
         policy: &AcceptPaymentPolicy::Never,
         events: &ClientEvents::default(),
         max_payment_retries,
+        waiting,
         require_https: crate::https::required(),
     };
     flow.run(&mut exchange, request, None)
