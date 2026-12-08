@@ -347,6 +347,44 @@ impl ChargeMethodTrait for ChargeMethod {
         METHOD_NAME
     }
 
+    /// Binds a Credential to the Business Network (`methodDetails.networkId`)
+    /// and custom metadata (`methodDetails.metadata`) its Challenge was issued
+    /// with, beside the amount, currency and recipient every method binds, as
+    /// mppx's Stripe `chargeBinding` does.
+    ///
+    /// See <https://paymentauth.org/draft-stripe-charge-00.html#name-challenge-binding>.
+    fn validate_expected_request(
+        &self,
+        request: &ChargeRequest,
+        expected: &ChargeRequest,
+    ) -> Result<(), VerificationError> {
+        // An absent member and an explicit null both mean "not set".
+        fn detail<'a>(request: &'a ChargeRequest, key: &str) -> Option<&'a serde_json::Value> {
+            request
+                .method_details
+                .as_ref()
+                .and_then(|details| details.get(key))
+                .filter(|value| !value.is_null())
+        }
+        // A caller-built expected request may leave networkId unset; every
+        // Challenge this method issues carries its own Business Network, so
+        // compare against that, as the Tempo Zones check defaults to the
+        // handler's config.
+        let own_network = serde_json::Value::String(self.network_id.clone());
+        let expected_network = detail(expected, "networkId").unwrap_or(&own_network);
+        if detail(request, "networkId") != Some(expected_network) {
+            return Err(VerificationError::invalid_challenge(
+                "credential networkId does not match this route's requirements",
+            ));
+        }
+        if detail(request, "metadata") != detail(expected, "metadata") {
+            return Err(VerificationError::invalid_challenge(
+                "credential metadata does not match this route's requirements",
+            ));
+        }
+        Ok(())
+    }
+
     fn verify(
         &self,
         credential: &PaymentCredential,
@@ -433,37 +471,6 @@ impl ChargeMethodTrait for ChargeMethod {
             }
         }
     }
-
-    /// Binds a Credential to the Business Network (`networkId`) and custom
-    /// metadata its Challenge was issued with, beside the amount, currency and
-    /// recipient every method binds, as mppx's `chargeBinding` does.
-    ///
-    /// See <https://paymentauth.org/draft-stripe-charge-00.html#name-challenge-binding>.
-    fn validate_expected_request(
-        &self,
-        request: &ChargeRequest,
-        expected: &ChargeRequest,
-    ) -> Result<(), VerificationError> {
-        let detail = |request: &ChargeRequest, key: &str| {
-            request
-                .method_details
-                .as_ref()
-                .and_then(|details| details.get(key))
-                .filter(|value| !value.is_null())
-                .cloned()
-        };
-        if detail(request, "networkId") != detail(expected, "networkId") {
-            return Err(VerificationError::invalid_challenge(
-                "Stripe networkId mismatch: credential was issued for a different Business Network",
-            ));
-        }
-        if detail(request, "metadata") != detail(expected, "metadata") {
-            return Err(VerificationError::invalid_challenge(
-                "Stripe metadata mismatch: credential was issued for a different route",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -509,7 +516,11 @@ mod tests {
             currency: "usd".into(),
             ..Default::default()
         };
-        assert!(method.validate_expected_request(&unbound, &unbound).is_ok());
+        // A Credential without a Business Network never matches: an unset
+        // expected networkId defaults to this method's own.
+        assert!(method
+            .validate_expected_request(&unbound, &unbound)
+            .is_err());
         assert!(method
             .validate_expected_request(&unbound, &expected)
             .is_err());

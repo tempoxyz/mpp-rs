@@ -45,6 +45,210 @@ async fn test_stripe_verify_charge_rejects_credential_paid_for_cheaper_route() {
 }
 
 #[cfg(feature = "stripe")]
+fn test_stripe_mpp_with_network(
+    network_id: &'static str,
+) -> Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
+    use crate::server::{stripe, StripeConfig};
+
+    Mpp::create_stripe(
+        stripe(StripeConfig {
+            secret_key: "sk_test_mock",
+            network_id,
+            payment_method_types: &["card"],
+            currency: "usd",
+            decimals: 2,
+        })
+        .secret_key(TEST_SECRET),
+    )
+    .expect("failed to create stripe mpp")
+}
+
+#[cfg(feature = "stripe")]
+#[tokio::test]
+async fn test_stripe_verify_charge_rejects_credential_issued_for_another_network() {
+    // Same secret and price, different Business Network: the Challenge ID
+    // verifies, but the Credential was issued for another network.
+    let issuer = test_stripe_mpp_with_network("other-net");
+    let challenge = issuer.stripe_charge("1.00").unwrap();
+    let credential = PaymentCredential::new(
+        challenge.to_echo(),
+        serde_json::json!({ "spt": "spt_test_other_network" }),
+    );
+
+    // Rejected before the Stripe API is reached.
+    let err = test_stripe_mpp()
+        .stripe_verify_charge(&credential, "1.00")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+    assert!(
+        err.message
+            .contains("credential networkId does not match this route's requirements"),
+        "{}",
+        err.message
+    );
+}
+
+#[cfg(feature = "stripe")]
+#[tokio::test]
+async fn test_stripe_verify_charge_rejects_credential_issued_with_other_metadata() {
+    use crate::server::StripeChargeOptions;
+
+    let mpp = test_stripe_mpp();
+    let issued: std::collections::HashMap<String, String> =
+        [("plan".to_string(), "basic".to_string())].into();
+    let expected: std::collections::HashMap<String, String> =
+        [("plan".to_string(), "pro".to_string())].into();
+    let challenge = mpp
+        .stripe_charge_with_options(
+            "1.00",
+            StripeChargeOptions {
+                metadata: Some(&issued),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let credential = PaymentCredential::new(
+        challenge.to_echo(),
+        serde_json::json!({ "spt": "spt_test_other_metadata" }),
+    );
+
+    for metadata in [Some(&expected), None] {
+        let err = mpp
+            .stripe_verify_charge_with_options(
+                &credential,
+                "1.00",
+                StripeChargeOptions {
+                    metadata,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+        assert!(
+            err.message
+                .contains("credential metadata does not match this route's requirements"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[cfg(feature = "stripe")]
+#[test]
+fn test_stripe_composed_twin_offers_dispatch_by_metadata() {
+    use crate::server::StripeChargeOptions;
+
+    // Two routes of one handler that differ only in metadata: a Credential
+    // issued for the one that sets it is not taken by the one that doesn't.
+    let mpp = test_stripe_mpp();
+    let metadata: std::collections::HashMap<String, String> =
+        [("plan".to_string(), "pro".to_string())].into();
+    let with = || StripeChargeOptions {
+        metadata: Some(&metadata),
+        ..Default::default()
+    };
+    let challenge = mpp.stripe_charge_with_options("1.00", with()).unwrap();
+    let credential = PaymentCredential::new(
+        challenge.to_echo(),
+        serde_json::json!({ "spt": "spt_test_twin" }),
+    );
+
+    let plain = mpp
+        .stripe_expected_charge_request("1.00", Default::default())
+        .unwrap();
+    let twin = mpp.stripe_expected_charge_request("1.00", with()).unwrap();
+    assert!(!mpp.issued_challenge_for(&credential, &plain));
+    assert!(mpp.issued_challenge_for(&credential, &twin));
+}
+
+#[cfg(feature = "stripe")]
+#[test]
+fn test_stripe_caller_built_expected_request_defaults_to_own_network() {
+    use crate::protocol::traits::ChargeMethod as _;
+
+    let mpp = test_stripe_mpp();
+    // A hand-built expected request with no methodDetails.
+    let expected = ChargeRequest {
+        amount: "100".into(),
+        currency: "usd".into(),
+        ..Default::default()
+    };
+    let issued = |network: &str| ChargeRequest {
+        amount: "100".into(),
+        currency: "usd".into(),
+        method_details: Some(serde_json::json!({
+            "networkId": network,
+            "paymentMethodTypes": ["card"],
+        })),
+        ..Default::default()
+    };
+
+    assert!(mpp
+        .method
+        .validate_expected_request(&issued("test-net"), &expected)
+        .is_ok());
+    let err = mpp
+        .method
+        .validate_expected_request(&issued("other-net"), &expected)
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+}
+
+#[cfg(feature = "stripe")]
+#[test]
+fn test_stripe_expected_request_binds_network_and_metadata() {
+    use crate::protocol::traits::ChargeMethod as _;
+
+    let mpp = test_stripe_mpp();
+    let request = |details: serde_json::Value| ChargeRequest {
+        amount: "100".into(),
+        currency: "usd".into(),
+        method_details: Some(details),
+        ..Default::default()
+    };
+    let expected = request(serde_json::json!({
+        "networkId": "test-net",
+        "paymentMethodTypes": ["card"],
+        "metadata": { "plan": "pro" },
+    }));
+
+    // Payment method types are not part of the binding.
+    let same = request(serde_json::json!({
+        "networkId": "test-net",
+        "paymentMethodTypes": ["card", "link"],
+        "metadata": { "plan": "pro" },
+    }));
+    assert!(mpp
+        .method
+        .validate_expected_request(&same, &expected)
+        .is_ok());
+
+    for other in [
+        serde_json::json!({ "networkId": "other-net", "metadata": { "plan": "pro" } }),
+        serde_json::json!({ "metadata": { "plan": "pro" } }),
+        serde_json::json!({ "networkId": "test-net" }),
+        serde_json::json!({ "networkId": "test-net", "metadata": {} }),
+        serde_json::json!({ "networkId": "test-net", "metadata": { "plan": "basic" } }),
+    ] {
+        let err = mpp
+            .method
+            .validate_expected_request(&request(other.clone()), &expected)
+            .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::InvalidChallenge), "{other}");
+    }
+
+    // An explicit null is the same as an absent member.
+    let without = request(serde_json::json!({ "networkId": "test-net" }));
+    let null = request(serde_json::json!({ "networkId": "test-net", "metadata": null }));
+    assert!(mpp
+        .method
+        .validate_expected_request(&null, &without)
+        .is_ok());
+}
+
+#[cfg(feature = "stripe")]
 #[test]
 fn test_create_stripe_rejects_short_secret_key() {
     use crate::server::{stripe, StripeConfig};
