@@ -83,8 +83,8 @@ pub use tempo::{
 // Re-export stripe types at server level for backward compatibility
 #[cfg(feature = "stripe")]
 pub use stripe::{
-    stripe, StripeBuilder, StripeChargeMethod, StripeChargeOptions, StripeConfig,
-    StripeCredentialPayload, StripeMethodDetails,
+    stripe, ConnectSettlement, StripeBuilder, StripeChargeMethod, StripeChargeOptions,
+    StripeConfig, StripeCredentialPayload, StripeMethodDetails, TransferData,
 };
 
 // ==================== Shared Types ====================
@@ -149,6 +149,22 @@ pub(crate) fn credential_from_headers(
     let payment_authorization = values(crate::protocol::core::PAYMENT_AUTHORIZATION_HEADER);
     crate::protocol::core::select_payment_credential(authorization, payment_authorization, selected)
         .map(|credential| credential.map(str::to_string))
+}
+
+/// The body a body-bound route verifies a Credential against. A request with a
+/// body is verified against it. A request without a body binds no digest, as
+/// mppx's `digest` route option does, so it is verified without a body unless
+/// its Credential echoes a digest (such as one for a Challenge bound to the
+/// empty body): that digest is checked against the empty body, as mppx does.
+#[cfg(any(feature = "axum", feature = "tower"))]
+pub(crate) fn verified_body<'a>(credential: &str, body: &'a [u8]) -> Option<&'a [u8]> {
+    if !body.is_empty() {
+        return Some(body);
+    }
+    crate::protocol::core::parse_authorization(credential)
+        .ok()
+        .and_then(|credential| credential.challenge.digest)
+        .map(|_| body)
 }
 
 /// Runs `f` and returns the level and message of each `tracing` event it

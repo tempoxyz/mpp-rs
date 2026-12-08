@@ -262,6 +262,31 @@ fn test_payment_problem_new_drops_offers_for_bad_request() {
 }
 
 #[test]
+fn test_rejection_problem_sends_retry_after_when_set() {
+    let pending = MppError::verification_failed("settlement pending")
+        .with_retry_after(std::time::Duration::from_secs(5));
+    let resp =
+        MppChargeRejection::from_error(pending, || Ok(vec![test_challenge()])).into_response();
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
+    assert!(resp.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+
+    let internal = MppError::Internal("rpc unavailable".into())
+        .with_retry_after(std::time::Duration::from_secs(30));
+    let resp =
+        MppChargeRejection::from_error(internal, || Ok(vec![test_challenge()])).into_response();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "30");
+
+    let resp =
+        MppChargeRejection::from_error(MppError::verification_failed("amount mismatch"), || {
+            Ok(vec![test_challenge()])
+        })
+        .into_response();
+    assert!(!resp.headers().contains_key(header::RETRY_AFTER));
+}
+
+#[test]
 fn test_rejection_problem_challenges_only_when_paying_again_helps() {
     let cases = [
         (
@@ -1077,6 +1102,57 @@ async fn test_body_extractor_verifies_and_preserves_request_body() {
     assert_eq!(
         seen_verify_body.lock().unwrap().as_deref(),
         Some(br#"{"query":"paid"}"#.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn test_body_extractor_binds_no_digest_without_a_body() {
+    let seen_challenge_body = Arc::new(std::sync::Mutex::new(None));
+    let result = run_body_extractor::<OneCent>(
+        BodyAwareChallenger {
+            seen_challenge_body: seen_challenge_body.clone(),
+            seen_verify_body: Arc::new(std::sync::Mutex::new(None)),
+        },
+        None,
+        "",
+    )
+    .await;
+
+    let challenge = match result.unwrap_err() {
+        MppChargeRejection::Challenge(PaymentRequired(challenge)) => challenge,
+        other => panic!("expected challenge rejection, got {other:?}"),
+    };
+    assert_eq!(challenge.digest, None);
+    assert_eq!(seen_challenge_body.lock().unwrap().as_deref(), None);
+}
+
+#[tokio::test]
+async fn test_body_extractor_checks_an_echoed_digest_against_an_empty_body() {
+    use crate::protocol::core::headers::format_authorization;
+    use crate::protocol::core::{PaymentCredential, PaymentPayload};
+
+    let seen_verify_body = Arc::new(std::sync::Mutex::new(None));
+    let challenger = BodyAwareChallenger {
+        seen_challenge_body: Arc::new(std::sync::Mutex::new(None)),
+        seen_verify_body: seen_verify_body.clone(),
+    };
+    // A Challenge bound to the empty body, as earlier releases issued.
+    let challenge = challenger
+        .challenge_with_body("0.01", ChallengeOptions::default(), b"")
+        .unwrap();
+    let auth = format_authorization(&PaymentCredential::new(
+        challenge.to_echo(),
+        PaymentPayload::hash("0xabc"),
+    ))
+    .unwrap();
+
+    let charge = run_body_extractor::<OneCent>(challenger, Some(&auth), "")
+        .await
+        .unwrap();
+    assert_eq!(charge.receipt.reference, "0xbody-aware");
+    assert_eq!(
+        seen_verify_body.lock().unwrap().as_deref(),
+        Some(b"".as_slice())
     );
 }
 

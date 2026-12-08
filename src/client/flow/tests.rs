@@ -2716,6 +2716,7 @@ async fn https_only_refuses_plain_http_outside_loopback() {
         events: &ClientEvents::default(),
         max_payment_retries: 1,
         require_https: true,
+        waiting: None,
     };
     let mut exchange = Rewrites {
         client: reqwest::Client::new(),
