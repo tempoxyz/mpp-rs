@@ -245,7 +245,10 @@ impl Base64UrlJson {
     pub(crate) fn canonical_raw(&self) -> std::borrow::Cow<'_, str> {
         self.decode_value()
             .ok()
-            .and_then(|value| serde_json_canonicalizer::to_string(&value).ok())
+            .and_then(|value| {
+                let mut json = String::with_capacity(self.raw.len());
+                write_jcs(&value, &mut json).then_some(json)
+            })
             .map(|json| base64url_encode(json.as_bytes()))
             .filter(|canonical| canonical != &self.raw)
             .map_or(
@@ -290,6 +293,57 @@ impl<'de> Deserialize<'de> for Base64UrlJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         String::deserialize(deserializer).map(Self::from_raw)
     }
+}
+
+/// Writes the JCS (RFC 8785) form of `value` into `out` in one pass.
+///
+/// Matches `serde_json_canonicalizer::to_string`, which copies each nested
+/// object's output into its parent, so a request nested many levels deep costs
+/// time proportional to its depth times its size; this writer stays linear.
+/// Returns `false` when a number has no JCS form.
+fn write_jcs(value: &serde_json::Value, out: &mut String) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(_) => match serde_json_canonicalizer::to_string(value) {
+            Ok(number) => out.push_str(&number),
+            Err(_) => return false,
+        },
+        // serde_json escapes strings as JCS does: `\"`, `\\`, `\b\f\n\r\t`
+        // and other control characters as lowercase `\u00xx`.
+        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !write_jcs(item, out) {
+                    return false;
+                }
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            // JCS orders members by their names' UTF-16 code units.
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, (key, item)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                if !write_jcs(item, out) {
+                    return false;
+                }
+            }
+            out.push('}');
+        }
+    }
+    true
 }
 
 /// Encode bytes as base64url (no padding).
@@ -436,6 +490,40 @@ impl fmt::Display for ReceiptStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_jcs_matches_canonicalizer() {
+        let samples = [
+            r#"{"b":1,"a":[true,null,"x\u001f\"\\/é😀"],"\u00e9":{"z":1.5e300,"y":-0.0,"x":10000000000000000000000}}"#,
+            r#"{"€":1,"😀":2,"a":3,"ﬀ":4}"#,
+            r#"[1e-7,0.1,100,1e21,"\u007f\b\f\n\r\t"]"#,
+            r#""plain""#,
+        ];
+        for sample in samples {
+            let value: serde_json::Value = serde_json::from_str(sample).unwrap();
+            let mut out = String::new();
+            assert!(super::write_jcs(&value, &mut out));
+            assert_eq!(
+                out,
+                serde_json_canonicalizer::to_string(&value).unwrap(),
+                "{sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_jcs_handles_deep_nesting() {
+        let depth = 120;
+        let json = format!(
+            "{}{}",
+            "{\"a\":".repeat(depth),
+            "1".to_string() + &"}".repeat(depth)
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut out = String::new();
+        assert!(super::write_jcs(&value, &mut out));
+        assert_eq!(out, json);
+    }
+
     use super::*;
 
     #[test]
