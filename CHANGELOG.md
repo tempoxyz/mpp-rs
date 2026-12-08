@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.24.1 (2026-12-08)
+
+### Patch Changes
+
+- Fixed Tempo charge verification missing a node's duplicate-send refusal when a gateway carried it in JSON error data or an HTTP error body after an escape such as a newline: strings the JSON decodes to under message keys such as `message` or `error` are now matched too. (by @brendanjryan, [#815](https://github.com/tempoxyz/mpp-rs/pull/815))
+- Fixed Tempo Zone retries paying twice when a retry Challenge changes terms or an unresolved withdrawal's Challenge expires before settlement is reconciled. (by @brendanjryan, [#815](https://github.com/tempoxyz/mpp-rs/pull/815))
+
 ## 0.24.0 (2026-12-08)
 
 ### Minor Changes
