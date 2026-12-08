@@ -155,7 +155,9 @@ enum SendFailure {
 }
 
 /// Messages with which a node refuses a send because it already holds or has
-/// mined a transaction with this hash or nonce, matched case-insensitively.
+/// mined a transaction with this hash or nonce, matched case-insensitively as
+/// whole words, as mppx's `\b` pattern does: "unknown transaction" names no
+/// duplicate.
 const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
     "already known",
     "known transaction",
@@ -166,13 +168,23 @@ const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
 
 fn is_duplicate_send_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
-    DUPLICATE_SEND_MESSAGES
-        .iter()
-        .any(|duplicate| message.contains(duplicate))
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    DUPLICATE_SEND_MESSAGES.iter().any(|duplicate| {
+        message.match_indices(duplicate).any(|(start, _)| {
+            !message[..start].ends_with(is_word)
+                && !message[start + duplicate.len()..].starts_with(is_word)
+        })
+    })
 }
 
 fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
     match error {
+        // The node admitted this send and no receipt arrived in time: whatever
+        // its text or `data` adds, such as a receipt lookup's diagnostics, the
+        // send may land.
+        RpcError::ErrorResp(payload) if payload.code == SYNC_SEND_TIMEOUT_CODE => {
+            SendFailure::Unknown
+        }
         // A gateway may carry the node's refusal in `data` under a generic
         // message, as mppx matches the message anywhere in the error.
         RpcError::ErrorResp(payload)
@@ -1026,6 +1038,48 @@ mod tests {
         );
         assert_eq!(
             classify_send_failure(&error_answer(-32000, "insufficient funds", Some("0x"))),
+            SendFailure::Refused
+        );
+    }
+
+    /// EIP-7966's timeout says the node admitted this send, whatever text a
+    /// gateway adds to it.
+    #[test]
+    fn test_classify_sync_send_timeout_ignores_duplicate_text() {
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                SYNC_SEND_TIMEOUT_CODE,
+                "timed out waiting for transaction receipt",
+                Some("receipt lookup: unknown transaction")
+            )),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                SYNC_SEND_TIMEOUT_CODE,
+                "already known",
+                Some("already known")
+            )),
+            SendFailure::Unknown
+        );
+    }
+
+    /// Duplicate phrases match as whole words, as mppx's `\b` pattern does.
+    #[test]
+    fn test_duplicate_send_messages_match_whole_words() {
+        assert!(is_duplicate_send_message("Already Known"));
+        assert!(is_duplicate_send_message("known transaction: 0xab"));
+        assert!(is_duplicate_send_message("nonce too low: next nonce 5"));
+        assert!(is_duplicate_send_message(
+            "InvalidTransaction::ExpiringNonceReplay"
+        ));
+        assert!(!is_duplicate_send_message("unknown transaction"));
+        assert!(!is_duplicate_send_message(
+            "{\"lookup\":\"unknown transaction\"}"
+        ));
+        assert!(!is_duplicate_send_message("nonce too lower bound"));
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "unknown transaction", None)),
             SendFailure::Refused
         );
     }
