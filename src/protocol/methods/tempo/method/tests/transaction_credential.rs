@@ -1080,6 +1080,34 @@ async fn test_sponsored_unbound_broadcast_record_is_not_overwritten() {
     assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
 }
 
+/// While one Challenge's record of a send with no answer is live, another
+/// Challenge whose send of the same bytes also gets no answer cannot claim
+/// the receipt it then finds: the first Challenge sent the transaction. The
+/// first Challenge's retry still recovers it.
+#[tokio::test]
+async fn test_sponsored_unbound_unanswered_send_of_other_challenge_is_not_own() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-456", sync_send_timeout(), true)
+        .await;
+    assert_eq!(
+        result.expect_err("another Challenge sent it first").code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+}
+
 /// The own-broadcast record carries its own expiry, so it is written outside
 /// a store's capped live reservations and never takes one of their slots.
 #[tokio::test]

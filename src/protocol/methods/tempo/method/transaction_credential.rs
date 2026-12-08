@@ -142,14 +142,15 @@ const INTERNAL_ERROR_CODE: i64 = -32603;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendFailure {
     /// The node may hold this send: the reply was lost or unreadable, a
-    /// gateway failed with a 5xx or an internal error (-32603), or the node
-    /// pooled the transaction but no receipt arrived in time (EIP-7966 code 4).
+    /// gateway failed with an internal error (-32603) or an HTTP error that is
+    /// no JSON-RPC answer, or the node pooled the transaction but no receipt
+    /// arrived in time (EIP-7966 code 4).
     Unknown,
     /// The node refused this send because it already holds or has mined the
     /// transaction or its nonce: whoever sent it, this send was not it.
     Duplicate,
-    /// Any other error answer, or a gateway refusal below 500: the send was
-    /// refused and proves nothing about who sent the transaction.
+    /// Any other JSON-RPC error answer: the send was refused and proves
+    /// nothing about who sent the transaction.
     Refused,
 }
 
@@ -172,25 +173,21 @@ fn is_duplicate_send_message(message: &str) -> bool {
 
 fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
     match error {
-        RpcError::ErrorResp(payload) => {
-            // A node may put its refusal in `data` under a generic message.
+        // A gateway may carry the node's refusal in `data` under a generic
+        // message, as mppx matches the message anywhere in the error.
+        RpcError::ErrorResp(payload)
             if is_duplicate_send_message(&payload.message)
                 || payload
                     .data
                     .as_ref()
-                    .is_some_and(|data| is_duplicate_send_message(data.get()))
-            {
-                SendFailure::Duplicate
-            } else if payload.code == SYNC_SEND_TIMEOUT_CODE || payload.code == INTERNAL_ERROR_CODE
-            {
-                SendFailure::Unknown
-            } else {
-                SendFailure::Refused
-            }
+                    .is_some_and(|data| is_duplicate_send_message(data.get())) =>
+        {
+            SendFailure::Duplicate
         }
-        // A gateway may carry the node's refusal in an HTTP error body, whatever
-        // its status, as mppx matches the message anywhere in the error.
-        // A `Retry-After` header doesn't change what the error says.
+        RpcError::ErrorResp(payload) => classify_error_code(payload.code),
+        // A gateway may carry the node's refusal in an HTTP error body,
+        // whatever its status. A `Retry-After` header doesn't change what the
+        // error says.
         RpcError::Transport(kind)
             if kind
                 .as_http_error()
@@ -198,13 +195,25 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
         {
             SendFailure::Duplicate
         }
-        RpcError::Transport(kind) if kind.as_http_error().is_some_and(|http| http.status < 500) => {
-            SendFailure::Refused
-        }
+        // alloy reads a JSON-RPC error body as an error answer whatever the
+        // HTTP status, so any other HTTP error is no answer from the node,
+        // such as a proxy's rate-limit page after it forwarded the send: like
+        // a lost reply, it leaves the send's outcome unknown.
         RpcError::Transport(_) | RpcError::NullResp | RpcError::DeserError { .. } => {
             SendFailure::Unknown
         }
         _ => SendFailure::Refused,
+    }
+}
+
+/// How a JSON-RPC error answer's `code` reads, once its text is known not to
+/// name a duplicate: EIP-7966's timeout (4) or an internal error (-32603)
+/// leave the send's outcome unknown; any other code refused it.
+fn classify_error_code(code: i64) -> SendFailure {
+    if code == SYNC_SEND_TIMEOUT_CODE || code == INTERNAL_ERROR_CODE {
+        SendFailure::Unknown
+    } else {
+        SendFailure::Refused
     }
 }
 
@@ -498,17 +507,21 @@ where
     /// (an hour from now without one) and the transaction's `validBefore`,
     /// as mppx's does. A live record for another Challenge is kept: that
     /// Challenge sent the transaction first, so this one cannot claim it.
-    /// The record carries its own expiry and is written without a store TTL,
-    /// so a store's capped live reservations never refuse it.
+    /// Returns whether the record now names this Challenge.
+    ///
+    /// The record's `expires` bounds it, not a store TTL, as mppx writes it:
+    /// a TTL write would take a slot of the store's live reservations, which
+    /// it shares with proof replay protection
+    /// ([`MemoryStore::with_expiring_capacity`](crate::store::MemoryStore::with_expiring_capacity)).
     async fn record_own_broadcast(
         &self,
         tx_hash: B256,
         challenge_id: &str,
         expires: Option<&str>,
         valid_before: Option<u64>,
-    ) -> Result<(), VerificationError> {
+    ) -> Result<bool, VerificationError> {
         let Some(store) = &self.store else {
-            return Ok(());
+            return Ok(false);
         };
         let failed = |e: crate::store::StoreError| {
             VerificationError::internal(format!("Failed to record broadcast: {e}"))
@@ -533,26 +546,27 @@ where
                 .await
                 .map_err(failed)?
             {
-                return Ok(());
+                return Ok(true);
             }
             let Some(existing) = store.get(&key).await.map_err(failed)? else {
-                // The record expired between the two calls: write it again.
+                // The record was deleted between the two calls: write it again.
                 continue;
             };
             if broadcast_record_holds(&existing, challenge_id, now) {
-                return Ok(());
+                return Ok(true);
             }
-            if !broadcast_record_live(&existing, now) {
-                // A store without expiry keeps a lapsed record: replace it.
-                // Best-effort: a record left in place proves no send of this
-                // Challenge, so its receipt is refused rather than accepted.
-                let _ = store
-                    .compare_exchange(&key, Some(existing), Some(record.clone()))
-                    .await;
+            if broadcast_record_live(&existing, now) {
+                return Ok(false);
             }
-            return Ok(());
+            // A lapsed record proves nothing: replace it. Best-effort: a
+            // record left in place proves no send of this Challenge, so its
+            // receipt is refused rather than accepted.
+            return Ok(store
+                .compare_exchange(&key, Some(existing), Some(record.clone()))
+                .await
+                .unwrap_or(false));
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -793,31 +807,42 @@ where
                         None => None,
                     };
                     let failure = classify_send_failure(&broadcast_error);
+                    // Whether this Challenge holds the own-broadcast record.
+                    let mut holds_record = None;
                     if track_own && failure == SendFailure::Unknown {
                         // The node may hold this send: remember it, for this
                         // Challenge only, until the settlement is claimed, so
                         // a retry that finds the node already holding it
-                        // recovers it as this server's own.
-                        let recorded = self
-                            .record_own_broadcast(final_hash, challenge_id, expires, valid_before)
-                            .await;
-                        if recovered.is_none() {
-                            // Without the record a retry could not tell this
-                            // send from another submission's.
-                            recorded?;
-                        }
+                        // recovers it as this server's own. Without the
+                        // record neither a retry nor this attempt could tell
+                        // this send from another submission's.
+                        holds_record = Some(
+                            self.record_own_broadcast(
+                                final_hash,
+                                challenge_id,
+                                expires,
+                                valid_before,
+                            )
+                            .await?,
+                        );
                     }
                     let Some(receipt) = recovered else {
                         return Err(VerificationError::network_error(format!(
                             "Failed to broadcast: {broadcast_error}"
                         )));
                     };
-                    // The node refused this send yet has a receipt for its
-                    // hash: someone else submitted the transaction, unless
-                    // this server did on an earlier attempt for this Challenge.
-                    let elsewhere = failure != SendFailure::Unknown
-                        && track_own
-                        && !self.is_own_broadcast(final_hash, challenge_id).await?;
+                    // A receipt this send cannot claim belongs to someone
+                    // else's submission, unless this server sent it for this
+                    // Challenge. A send with no answer can claim it only when
+                    // the record names this Challenge: a live record for
+                    // another Challenge means that one sent it first. A
+                    // refused send claims it only from an earlier attempt's
+                    // record for this Challenge.
+                    let elsewhere = track_own
+                        && match holds_record {
+                            Some(holds) => !holds,
+                            None => !self.is_own_broadcast(final_hash, challenge_id).await?,
+                        };
                     (receipt, elsewhere)
                 }
             };
@@ -959,8 +984,48 @@ mod tests {
             classify_send_failure(&http_error(503, "bad gateway")),
             SendFailure::Unknown
         );
+        // No JSON-RPC answer: a proxy may have forwarded the send first.
         assert_eq!(
             classify_send_failure(&http_error(429, "rate limited")),
+            SendFailure::Unknown
+        );
+    }
+
+    fn error_answer(code: i64, message: &str, data: Option<&str>) -> RpcError<TransportErrorKind> {
+        RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+            code,
+            message: message.to_string().into(),
+            data: data.map(|data| {
+                serde_json::value::RawValue::from_string(serde_json::to_string(data).unwrap())
+                    .unwrap()
+            }),
+        })
+    }
+
+    #[test]
+    fn test_classify_error_answer_duplicate_in_message_or_data() {
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "already known", None)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("already known")
+            )),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "rejected", Some("Nonce too low"))),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32603, "upstream request failed", None)),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "insufficient funds", Some("0x"))),
             SendFailure::Refused
         );
     }
@@ -969,7 +1034,7 @@ mod tests {
     fn retry_after_http_errors_classify_like_plain_http_errors() {
         let retry_after = Some(std::time::Duration::from_secs(1));
         for (status, body, expected) in [
-            (429, "rate limited", SendFailure::Refused),
+            (429, "rate limited", SendFailure::Unknown),
             (400, "already known", SendFailure::Duplicate),
             (503, "bad gateway", SendFailure::Unknown),
         ] {
