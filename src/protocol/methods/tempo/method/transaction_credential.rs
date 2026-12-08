@@ -397,6 +397,19 @@ where
             .is_some_and(|recorded| crate::protocol::core::constant_time_eq(recorded, challenge_id))
     }
 
+    /// Record that this server sent `tx_hash` for `challenge_id`, kept until
+    /// the settlement is claimed (mppx's broadcast record).
+    async fn record_own_broadcast(&self, tx_hash: B256, challenge_id: &str) {
+        if let Some(store) = &self.store {
+            let _ = store
+                .put(
+                    &own_broadcast_key(tx_hash),
+                    serde_json::json!({ "challengeId": challenge_id }),
+                )
+                .await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn broadcast_transaction(
         &self,
@@ -603,8 +616,15 @@ where
                 self.provider
                     .raw_request("eth_sendRawTransactionSync".into(), [raw_hex])
                     .await;
+            let final_hash = keccak256(&final_tx_bytes);
             let (receipt, submitted_elsewhere) = match broadcast {
-                Ok(receipt) => (receipt, false),
+                Ok(receipt) => {
+                    // This server's send landed: keep that on record until
+                    // the settlement is claimed, so a retry after a failed
+                    // claim still recovers it as this server's own.
+                    self.record_own_broadcast(final_hash, challenge_id).await;
+                    (receipt, false)
+                }
                 Err(broadcast_error) => {
                     // The node may have included the transaction before its
                     // reply failed. Recover only when the store reserved this
@@ -614,24 +634,19 @@ where
                     // broadcast releases the reservation below, so a retry of
                     // the same bytes can reach recovery once the transaction
                     // lands; the replay claim still prevents double acceptance.
-                    let final_hash = keccak256(&final_tx_bytes);
                     let recovered = match &submission_key {
                         Some(_) => self.recover_broadcast_receipt(final_hash).await,
                         None => None,
                     };
                     let admitted = may_have_admitted_send(&broadcast_error);
-                    let Some(receipt) = recovered else {
+                    if admitted {
                         // Remember a send the node may hold, for this
-                        // Challenge only, so a retry that finds the node
-                        // already holding it recovers it as this server's own.
-                        if let (true, Some(store)) = (admitted, &self.store) {
-                            let _ = store
-                                .put(
-                                    &own_broadcast_key(final_hash),
-                                    serde_json::json!({ "challengeId": challenge_id }),
-                                )
-                                .await;
-                        }
+                        // Challenge only, until the settlement is claimed, so
+                        // a retry that finds the node already holding it
+                        // recovers it as this server's own.
+                        self.record_own_broadcast(final_hash, challenge_id).await;
+                    }
+                    let Some(receipt) = recovered else {
                         return Err(VerificationError::network_error(format!(
                             "Failed to broadcast: {broadcast_error}"
                         )));
