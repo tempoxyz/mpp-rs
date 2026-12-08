@@ -356,7 +356,7 @@ where
                     &self.config.realm,
                     credential.challenge.method.as_str(),
                     credential.challenge.intent.as_str(),
-                    credential.challenge.request.raw(),
+                    credential.challenge.request.canonical_raw().as_ref(),
                     credential.challenge.expires.as_deref(),
                     credential.challenge.digest.as_deref(),
                     credential.challenge.opaque.as_ref().map(|o| o.raw()),

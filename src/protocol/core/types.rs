@@ -236,6 +236,24 @@ impl Base64UrlJson {
         &self.raw
     }
 
+    /// The base64url JCS (RFC 8785) form of the decoded JSON, which the
+    /// challenge ID binds, as mppx's `PaymentRequest.serialize(PaymentRequest.deserialize(raw))`
+    /// does: key order, number spelling (`1.0`, `1e2`) and string escapes in
+    /// the raw encoding do not change the ID.
+    ///
+    /// Falls back to the raw string when it does not decode to JSON.
+    pub(crate) fn canonical_raw(&self) -> std::borrow::Cow<'_, str> {
+        self.decode_value()
+            .ok()
+            .and_then(|value| serde_json_canonicalizer::to_string(&value).ok())
+            .map(|json| base64url_encode(json.as_bytes()))
+            .filter(|canonical| canonical != &self.raw)
+            .map_or(
+                std::borrow::Cow::Borrowed(self.raw.as_str()),
+                std::borrow::Cow::Owned,
+            )
+    }
+
     /// Decode to a JSON Value.
     pub fn decode_value(&self) -> Result<serde_json::Value> {
         let bytes = base64url_decode(&self.raw)?;
