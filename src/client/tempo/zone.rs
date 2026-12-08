@@ -185,6 +185,10 @@ struct PendingWithdrawal {
     /// resumed wait searches from there again, so a settlement older than
     /// the lookback window is still found.
     settlement_cursor: Mutex<Option<u64>>,
+    /// Set when reconciliation found this withdrawal settled after its
+    /// redemption window: the merchant was paid but no Credential can redeem
+    /// it, so the entry keeps blocking its terms instead of being evicted.
+    settled_after_window: std::sync::atomic::AtomicBool,
 }
 
 /// What the Zone showed of a withdrawal whose receipt had no
@@ -666,7 +670,11 @@ impl TempoZone {
         // window ends. Unresolved withdrawals stay until reconciled so retries
         // never pay the merchant a second time.
         pending.retain(|_, entry| {
-            if is_redeemable(&entry.challenge) {
+            if is_redeemable(&entry.challenge)
+                || entry
+                    .settled_after_window
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return true;
             }
             entry
@@ -749,13 +757,26 @@ impl TempoZone {
             {
                 continue;
             }
-            let same_origin = origin.is_some() && entry.origin.as_deref() == origin;
+            // Only a payment to the same recipient could pay it twice; an
+            // origin alone may serve many merchants, and another known origin
+            // is another service.
             let same_recipient =
                 challenge_recipient.is_some() && challenge_recipient == Some(entry.recipient);
-            if !(same_origin || same_recipient) {
+            let other_origin =
+                origin.is_some() && entry.origin.is_some() && entry.origin.as_deref() != origin;
+            if !same_recipient || other_origin {
                 continue;
             }
             let has_waiters = entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            // A withdrawal that was never sent, and no payment is sending,
+            // moved no funds, so it blocks nothing.
+            if !has_waiters
+                && !entry.request.initialized()
+                && !entry.sent.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.sending.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                continue;
+            }
             if !is_redeemable(&entry.challenge) {
                 if has_waiters {
                     return PendingMatch::Blocked(settlement_pending(
@@ -885,6 +906,11 @@ impl TempoZone {
             .redeemed_late
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender_tag.clone());
+        if !is_redeemable(paid) {
+            withdrawal
+                .settled_after_window
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if is_own || same_terms || is_resume_only() {
             return Err(settlement_pending(paid, vec![sender_tag], zone_id));
         }
@@ -1109,6 +1135,7 @@ impl TempoZone {
                                 sent: Default::default(),
                                 sent_transaction: Default::default(),
                                 settlement_cursor: Mutex::default(),
+                                settled_after_window: Default::default(),
                             })
                         })
                         .clone();
@@ -1267,7 +1294,19 @@ impl TempoZone {
                 (outcome, own_error)
             })
         };
-        let (outcome, own_error) = match task.await {
+        // Records where the settlement search starts while the request is
+        // being sent, without delaying it, so a later reconcile, however late,
+        // still covers the settlement even if this payment is dropped before
+        // it scans.
+        let unsent = !withdrawal.request.initialized()
+            && !withdrawal.sent.load(std::sync::atomic::Ordering::SeqCst);
+        let pin = async {
+            if unsent {
+                self.pin_settlement_search(tempo, &withdrawal).await;
+            }
+        };
+        let ((), joined) = tokio::join!(pin, task);
+        let (outcome, own_error) = match joined {
             Ok(result) => result,
             Err(e) => {
                 // A request that never started sent nothing.
@@ -2320,13 +2359,17 @@ async fn wait_for_settlement_from(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .get_or_insert_with(|| latest.saturating_sub(LOOKBACK_BLOCKS))
                 });
+                // Each query covers at most the lookback window, so an RPC that
+                // caps filter ranges still answers a search that resumes far
+                // behind the latest block.
+                let to_block = from.saturating_add(LOOKBACK_BLOCKS).min(latest);
                 if from <= latest {
                     let mut filter = Filter::new()
                         .address(portal)
                         .event_signature(IZonePortal::WithdrawalProcessed::SIGNATURE_HASH)
                         .topic2(sender_tags.to_vec())
                         .from_block(from)
-                        .to_block(latest);
+                        .to_block(to_block);
                     if let Some(to) = to {
                         filter = filter.topic1(to.into_word());
                     }
@@ -2350,7 +2393,10 @@ async fn wait_for_settlement_from(
                                 bounced,
                             });
                         }
-                        from_block = Some(latest + 1);
+                        from_block = Some(to_block + 1);
+                        if to_block < latest {
+                            continue;
+                        }
                     }
                 }
             }

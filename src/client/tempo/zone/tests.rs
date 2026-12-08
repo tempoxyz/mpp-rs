@@ -1927,18 +1927,21 @@ async fn test_resumed_settlement_wait_searches_from_where_the_first_one_started(
     );
 
     // Far more than the lookback window later, the retry still searches
-    // every block since the first wait.
+    // every block since the first wait, one lookback window per query.
     block.store(20_000, Ordering::SeqCst);
     let error = provider.pay(&challenge).await.unwrap_err();
     assert!(
         matches!(error, MppError::ZoneSettlementPending { .. }),
         "{error}"
     );
+    let start = 10_000 - LOOKBACK_BLOCKS;
     assert_eq!(
         *from_blocks.lock().unwrap(),
         [
-            format!("{:#x}", 10_000 - LOOKBACK_BLOCKS),
-            format!("{:#x}", 10_000 - LOOKBACK_BLOCKS)
+            format!("{start:#x}"),
+            format!("{start:#x}"),
+            format!("{:#x}", start + LOOKBACK_BLOCKS + 1),
+            format!("{:#x}", start + 2 * (LOOKBACK_BLOCKS + 1)),
         ]
     );
     assert_eq!(sent.lock().unwrap().len(), 1);
@@ -2309,6 +2312,7 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
         sent: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
+        settled_after_window: Default::default(),
     });
     zone.pending.lock().unwrap().insert(key, entry.clone());
     // A retry of its own challenge still fails closed.
@@ -2387,6 +2391,7 @@ fn insert_withdrawal(
         sent: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
+        settled_after_window: Default::default(),
     });
     zone.pending.lock().unwrap().insert(
         zone.pending_key(challenge, &signer, &signing_mode),
@@ -2589,6 +2594,7 @@ async fn test_unsent_withdrawal_is_not_resumed() {
         sent: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
+        settled_after_window: Default::default(),
     });
     zone.pending.lock().unwrap().insert(
         zone.pending_key(&challenge, &signer, &signing_mode),
@@ -2631,6 +2637,7 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
         sent: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
+        settled_after_window: Default::default(),
     });
     zone.pending.lock().unwrap().insert(
         zone.pending_key(&challenge, &signer, &signing_mode),
@@ -2690,6 +2697,7 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
         sent: std::sync::atomic::AtomicBool::new(true),
         sent_transaction: std::sync::OnceLock::from(hash),
         settlement_cursor: Mutex::default(),
+        settled_after_window: Default::default(),
     });
     zone.pending.lock().unwrap().insert(
         zone.pending_key(&challenge, &signer, &signing_mode),
@@ -2978,6 +2986,7 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
         sent: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
+        settled_after_window: Default::default(),
     });
     zone.pending.lock().unwrap().insert(
         zone.pending_key(&earlier, &signer, &signing_mode),
@@ -3025,6 +3034,7 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
         sent: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
+        settled_after_window: Default::default(),
     });
     zone.pending
         .lock()
@@ -3384,6 +3394,21 @@ async fn test_expired_unresolved_withdrawal_late_settlement_reconciles_without_e
         *entry.redeemed_late.lock().unwrap(),
         Some(format!("{sender_tag:#x}"))
     );
+
+    // A second same-terms retry still fails closed: the reconciled entry stays,
+    // so it can't send a fresh withdrawal for an order already paid.
+    let again = same_terms(json!({}), "zone-challenge-same-after-late-settle-again");
+    match provider
+        .pay_with_context(&again, context_for(origin))
+        .await
+        .unwrap_err()
+    {
+        MppError::ZoneSettlementPending { challenge_id, .. } => {
+            assert_eq!(challenge_id, expired.id);
+        }
+        other => panic!("expected ZoneSettlementPending, got {other}"),
+    }
+    assert!(sent.lock().unwrap().is_empty());
 
     // A different-terms Challenge to the same origin/recipient is now unblocked.
     let mut different = same_terms(json!({}), "zone-challenge-different-after-late-settle");
