@@ -1080,6 +1080,55 @@ async fn test_sponsored_unbound_broadcast_record_is_not_overwritten() {
     assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
 }
 
+/// The own-broadcast record carries its own expiry, so it is written outside
+/// a store's capped live reservations and never takes one of their slots.
+#[tokio::test]
+async fn test_sponsored_unbound_broadcast_record_skips_capped_reservations() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::with_expiring_capacity(1));
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    let record = store.get(&own_broadcast).await.unwrap().unwrap();
+    assert_eq!(record["challengeId"], "challenge-123");
+    assert!(store
+        .put_if_absent_with_ttl(
+            "other-reservation",
+            serde_json::json!(true),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap());
+}
+
+/// A node may refuse a duplicate send under a generic message and name the
+/// reason only in the error's `data`: that is still another submission's send.
+#[tokio::test]
+async fn test_sponsored_unbound_duplicate_in_error_data_is_not_own() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let error = alloy_json_rpc::ErrorPayload {
+        code: -32000,
+        message: "transaction rejected".into(),
+        data: Some(serde_json::value::RawValue::from_string("\"nonce too low\"".into()).unwrap()),
+    };
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", error, true)
+        .await;
+    let err = result.expect_err("another submission's send must not be accepted");
+    assert_eq!(
+        err.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "got: {err:?}"
+    );
+}
+
 /// A lapsed own-broadcast record proves nothing: it never lets its Challenge
 /// claim a send, and a store that keeps it past its expiry has it replaced.
 #[tokio::test]

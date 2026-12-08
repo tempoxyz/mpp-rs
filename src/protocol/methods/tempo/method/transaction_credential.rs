@@ -173,7 +173,13 @@ fn is_duplicate_send_message(message: &str) -> bool {
 fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
     match error {
         RpcError::ErrorResp(payload) => {
-            if is_duplicate_send_message(&payload.message) {
+            // A node may put its refusal in `data` under a generic message.
+            if is_duplicate_send_message(&payload.message)
+                || payload
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| is_duplicate_send_message(data.get()))
+            {
                 SendFailure::Duplicate
             } else if payload.code == SYNC_SEND_TIMEOUT_CODE || payload.code == INTERNAL_ERROR_CODE
             {
@@ -492,6 +498,8 @@ where
     /// (an hour from now without one) and the transaction's `validBefore`,
     /// as mppx's does. A live record for another Challenge is kept: that
     /// Challenge sent the transaction first, so this one cannot claim it.
+    /// The record carries its own expiry and is written without a store TTL,
+    /// so a store's capped live reservations never refuse it.
     async fn record_own_broadcast(
         &self,
         tx_hash: B256,
@@ -517,12 +525,11 @@ where
         let record_expiry = challenge_expiry
             .max(valid_before.unwrap_or(0).saturating_mul(1_000))
             .saturating_add(60_000);
-        let ttl = std::time::Duration::from_millis(record_expiry.saturating_sub(now).max(1));
         let key = own_broadcast_key(tx_hash);
         let record = serde_json::json!({ "challengeId": challenge_id, "expires": record_expiry });
         for _ in 0..2 {
             if store
-                .put_if_absent_with_ttl(&key, record.clone(), ttl)
+                .put_if_absent(&key, record.clone())
                 .await
                 .map_err(failed)?
             {
