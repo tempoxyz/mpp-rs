@@ -342,8 +342,8 @@ pub enum PaymentProtocol {
 impl PaymentProtocol {
     /// Detect the payment protocol from HTTP response headers.
     ///
-    /// Returns `WebPaymentAuth` if the response has a `WWW-Authenticate: Payment ...` header,
-    /// otherwise returns `None`.
+    /// Returns `WebPaymentAuth` if the `WWW-Authenticate` header lists a `Payment`
+    /// challenge, also after challenges of other schemes, otherwise returns `None`.
     ///
     /// Detection is case-insensitive and tolerant of leading whitespace per RFC 7235.
     ///
@@ -352,7 +352,7 @@ impl PaymentProtocol {
     pub fn detect(www_authenticate: Option<&str>) -> Option<Self> {
         match www_authenticate {
             Some(header) => {
-                if super::auth_params::starts_with_payment_scheme(header) {
+                if super::auth_params::has_payment_scheme(header) {
                     Some(Self::WebPaymentAuth)
                 } else {
                     None
@@ -598,7 +598,15 @@ mod tests {
             PaymentProtocol::detect(Some("  Payment id=\"abc\"")),
             Some(PaymentProtocol::WebPaymentAuth)
         );
+        assert_eq!(
+            PaymentProtocol::detect(Some("Basic realm=\"x\", Payment id=\"abc\"")),
+            Some(PaymentProtocol::WebPaymentAuth)
+        );
         assert_eq!(PaymentProtocol::detect(Some("Bearer token")), None);
+        assert_eq!(
+            PaymentProtocol::detect(Some("Bearer realm=\"Payment\"")),
+            None
+        );
         assert_eq!(PaymentProtocol::detect(None), None);
     }
 
