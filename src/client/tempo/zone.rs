@@ -497,6 +497,12 @@ impl TempoZone {
                     || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
                     || entry.sending.load(std::sync::atomic::Ordering::SeqCst)
                 {
+                    // Nothing on this chain reconciles it, and no Credential
+                    // can redeem it any more: fail closed for the hold, then
+                    // let a later purchase pay rather than block it for good.
+                    if !is_redeemable(&entry.challenge) {
+                        entry.hold_after_window();
+                    }
                     return Err(settlement_pending(
                         &entry.challenge,
                         entry.known_sender_tags(),
@@ -726,6 +732,15 @@ impl TempoZone {
         pending.retain(|_, entry| {
             if is_redeemable(&entry.challenge) || blocks_after_window(entry) {
                 return true;
+            }
+            // One never sent, that no payment is sending or waits on, moved no
+            // funds and never will: it blocks nothing.
+            if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && !entry.sending.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.sent.load(std::sync::atomic::Ordering::SeqCst)
+                && !entry.request.initialized()
+            {
+                return false;
             }
             entry
                 .redeemed_late
@@ -967,9 +982,22 @@ impl TempoZone {
                 return Err(failure.to_error());
             }
         };
-        let settlement = self
+        let settlement = match self
             .scan_sent_withdrawal(paid, withdrawal.recipient, zone_id, withdrawal, sent, tempo)
-            .await?;
+            .await
+        {
+            Ok(settlement) => settlement,
+            Err(error) => {
+                // Its sender tag can never be read, so no later scan finds its
+                // settlement: past its redemption window, fail closed for the
+                // hold, then let a later purchase pay. A failed read or wait
+                // stays pending for a retry to reconcile.
+                if matches!(error, MppError::PaymentOutcomeUnknown { .. }) && !is_redeemable(paid) {
+                    withdrawal.hold_after_window();
+                }
+                return Err(error);
+            }
+        };
         let sender_tag = format!("{:#x}", settlement.sender_tag);
         if settlement.bounced {
             self.forget(key, withdrawal);
@@ -1276,15 +1304,22 @@ impl TempoZone {
         // that start, nothing is sent and the payment can be retried.
         let unsent = !withdrawal.request.initialized()
             && !withdrawal.sent.load(std::sync::atomic::Ordering::SeqCst);
+        // A payment cancelled or failed during that read sent nothing: the
+        // guard forgets the withdrawal unless another payment joined it, so it
+        // never blocks these terms.
+        let waiting = UnsentWaiting {
+            zone: self,
+            key: &key,
+            withdrawal: &withdrawal,
+            waiting: Some(waiting),
+        };
         if unsent && !self.pin_settlement_search(tempo, &withdrawal).await {
             drop(waiting);
-            if inserted {
-                self.forget_abandoned(&key, &withdrawal);
-            }
             return Err(MppError::Http(
                 "could not read the Tempo block number before the Zone withdrawal".into(),
             ));
         }
+        let waiting = waiting.hand_off();
         // The request runs in its own task, so a caller that is cancelled or
         // times out after the transaction is sent still leaves its outcome in
         // the shared cell for the retry to reconcile, instead of sending
@@ -2293,6 +2328,34 @@ impl Drop for Waiting {
         self.0
             .waiters
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A payment's wait on a withdrawal before it hands the request to its task.
+/// Dropped first, as when the payment is cancelled, it forgets the withdrawal
+/// if nothing was sent and no other payment waits on it, so an entry nothing
+/// will ever send can't block its terms.
+struct UnsentWaiting<'a> {
+    zone: &'a TempoZone,
+    key: &'a str,
+    withdrawal: &'a Arc<PendingWithdrawal>,
+    waiting: Option<Waiting>,
+}
+
+impl UnsentWaiting<'_> {
+    /// The wait, kept from here on by the payment that runs the request.
+    fn hand_off(mut self) -> Option<Waiting> {
+        self.waiting.take()
+    }
+}
+
+impl Drop for UnsentWaiting<'_> {
+    fn drop(&mut self) {
+        if let Some(waiting) = self.waiting.take() {
+            // Released first, so its own wait doesn't keep it.
+            drop(waiting);
+            self.zone.forget_abandoned(self.key, self.withdrawal);
+        }
     }
 }
 

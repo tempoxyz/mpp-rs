@@ -2514,7 +2514,8 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
         sending: Default::default(),
-        sent: Default::default(),
+        // Sent by a payment that never saw its outcome.
+        sent: true.into(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2569,6 +2570,17 @@ fn insert_withdrawal(
     origin: &str,
     sender_tag: B256,
 ) -> Arc<PendingWithdrawal> {
+    insert_withdrawal_with(provider, challenge, origin, Some(vec![sender_tag]))
+}
+
+/// Inserts a withdrawal for `challenge` whose request already returned, with
+/// `sender_tags` when its receipt showed them.
+fn insert_withdrawal_with(
+    provider: &TempoProvider,
+    challenge: &PaymentChallenge,
+    origin: &str,
+    sender_tags: Option<Vec<B256>>,
+) -> Arc<PendingWithdrawal> {
     let zone = provider.zone.as_ref().unwrap();
     let signer = TempoPrimitiveSigner::from(payer());
     let signing_mode = TempoSigningMode::Direct;
@@ -2587,7 +2599,7 @@ fn insert_withdrawal(
             block_hash: Some(RECEIPT_BLOCK),
             sender: payer().address(),
             transaction_hash: B256::ZERO,
-            sender_tags: Some(vec![sender_tag]),
+            sender_tags,
         }))),
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
@@ -3828,5 +3840,179 @@ async fn test_limited_provider_does_not_resume_zero_amount_or_other_chain_challe
         matches!(error, MppError::ChainIdMismatch { .. }),
         "expected ChainIdMismatch, got {error}"
     );
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+/// The time `seconds` ago, as a challenge's `expires`.
+fn expired_ago(seconds: i64) -> Option<String> {
+    Some(
+        (time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn test_payment_cancelled_while_pinning_the_settlement_search_forgets_its_withdrawal() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (zone_url, _) = spawn_rpc(recording_zone_handler(sent.clone())).await;
+    // Tempo never answers the block number read made before the withdrawal.
+    let (tempo_url, tempo_calls) = spawn_stalling_rpc(
+        Arc::new(|method, _| match method {
+            "eth_chainId" => Ok(json!("0xa5bf")),
+            "eth_getLogs" => Ok(json!([])),
+            _ => Err((-32000, format!("l1: {method}"))),
+        }),
+        &["eth_blockNumber"],
+    )
+    .await;
+    let zone = TempoZone::new(zone_url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::ZERO);
+    let provider = TempoProvider::new(payer(), tempo_url)
+        .unwrap()
+        .with_zone(zone)
+        .unwrap();
+    let zone = provider.zone.as_ref().unwrap();
+    let challenge = challenge_with(json!({}), expires_in(600));
+
+    let mut payment = Box::pin(provider.pay(&challenge));
+    tokio::select! {
+        result = &mut payment => panic!("payment was not cancelled: {result:?}"),
+        () = called(&tempo_calls, "eth_blockNumber") => {}
+    }
+    assert_eq!(zone.pending.lock().unwrap().len(), 1);
+
+    // Cancelled before anything was sent, it leaves nothing to block these
+    // terms after the challenge expires.
+    drop(payment);
+    assert!(zone.pending.lock().unwrap().is_empty());
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_expired_never_sent_withdrawal_blocks_nothing() {
+    let (provider, sent, _) = resumable_provider().await;
+    let zone = provider.zone.as_ref().unwrap();
+    // A withdrawal left before its request started, as a payment dropped
+    // without its guard would leave one.
+    let expired = challenge_with(json!({}), expired_ago(301));
+    let entry = insert_withdrawal(
+        &provider,
+        &expired,
+        "https://api.example.com",
+        B256::repeat_byte(0xE3),
+    );
+    let key = zone
+        .pending
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, current)| Arc::ptr_eq(current, &entry))
+        .map(|(key, _)| key.clone())
+        .unwrap();
+    drop(entry);
+    let unsent = Arc::new(PendingWithdrawal {
+        request: OnceCell::new(),
+        ..Arc::try_unwrap(zone.pending.lock().unwrap().remove(&key).unwrap())
+            .ok()
+            .unwrap_or_else(|| panic!("entry still shared"))
+    });
+    zone.pending.lock().unwrap().insert(key, unsent);
+
+    let later = same_terms(json!({}), "zone-challenge-after-unsent");
+    let error = provider
+        .pay_with_context(&later, context_for("https://api.example.com/paid"))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), later.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking_after_the_grace() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    // The block holding the withdrawal added too many to tell which is its.
+    let (zone_url, _) =
+        spawn_rpc(redacting_zone_handler(sent.clone(), 0, 100, Arc::default())).await;
+    let (tempo_url, _) = tempo_rpc(Arc::new(Mutex::new(json!([])))).await;
+    let zone = TempoZone::new(zone_url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::ZERO);
+    let provider = TempoProvider::new(payer(), tempo_url)
+        .unwrap()
+        .with_zone(zone)
+        .unwrap();
+    let origin = "https://api.example.com/paid";
+    let expired = challenge_with(json!({}), expired_ago(301));
+    let entry = insert_withdrawal_with(&provider, &expired, "https://api.example.com", None);
+
+    // Reconciling can never find its settlement, so it fails closed for the
+    // hold.
+    let same = same_terms(json!({}), "zone-challenge-same-unknown");
+    let error = provider
+        .pay_with_context(&same, context_for(origin))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, MppError::PaymentOutcomeUnknown { .. }),
+        "{error}"
+    );
+    assert!(entry.settled_after_window.lock().unwrap().is_some());
+    assert!(sent.lock().unwrap().is_empty());
+
+    // Once the grace has passed, a later purchase with the same terms pays.
+    *entry.settled_after_window.lock().unwrap() =
+        Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(301));
+    let later = same_terms(json!({}), "zone-challenge-same-after-grace");
+    provider
+        .pay_with_context(&later, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(!provider
+        .zone
+        .as_ref()
+        .unwrap()
+        .pending
+        .lock()
+        .unwrap()
+        .values()
+        .any(|current| current.challenge.id == expired.id));
+}
+
+#[tokio::test]
+async fn test_challenge_on_another_chain_is_blocked_by_an_expired_withdrawal_only_for_the_grace() {
+    let (provider, sent, _) = resumable_provider().await;
+    let expired = challenge_with(json!({}), expired_ago(301));
+    let entry = insert_withdrawal(
+        &provider,
+        &expired,
+        "https://api.example.com",
+        B256::repeat_byte(0xE2),
+    );
+    let zone = provider.zone.as_ref().unwrap();
+    let other_chain = same_terms(json!({ "chainId": 4217 }), "zone-challenge-other-chain");
+    let request: ChargeRequest = other_chain.request.decode().unwrap();
+    let signer = TempoPrimitiveSigner::from(payer());
+    let pays = || {
+        zone.pays(
+            &other_chain,
+            &request,
+            4217,
+            Some("https://api.example.com"),
+            &signer,
+            &TempoSigningMode::Direct,
+        )
+    };
+    // Nothing on that chain reconciles it, so it fails closed for the hold.
+    assert_eq!(pending_challenge_id(pays().unwrap_err()), expired.id);
+    assert!(entry.settled_after_window.lock().unwrap().is_some());
+
+    // Once the grace has passed, it no longer blocks the other chain.
+    *entry.settled_after_window.lock().unwrap() =
+        Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(301));
+    assert!(!pays().unwrap());
+    assert!(zone.pending.lock().unwrap().is_empty());
     assert!(sent.lock().unwrap().is_empty());
 }
