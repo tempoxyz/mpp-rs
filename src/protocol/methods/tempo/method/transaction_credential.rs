@@ -130,14 +130,20 @@ pub(super) struct TransactionValidationOptions<'a> {
 /// admitted the transaction but no receipt arrived in time (EIP-7966).
 const SYNC_SEND_TIMEOUT_CODE: i64 = 4;
 
+/// The JSON-RPC internal error code. A gateway that fails with a 5xx often
+/// answers with it, and alloy reads a JSON-RPC error body of a 5xx as an
+/// error answer, dropping the status mppx reads as ambiguous, so this code
+/// proves no refusal of this send.
+const INTERNAL_ERROR_CODE: i64 = -32603;
+
 /// How a failed `eth_sendRawTransactionSync` left this server's send, as
 /// mppx classifies it (`isAmbiguousBroadcastError` and
 /// `isDuplicateBroadcastError` in `tempo/server/Charge.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendFailure {
     /// The node may hold this send: the reply was lost or unreadable, a
-    /// gateway failed with a 5xx, or the node pooled the transaction but no
-    /// receipt arrived in time (EIP-7966 code 4).
+    /// gateway failed with a 5xx or an internal error (-32603), or the node
+    /// pooled the transaction but no receipt arrived in time (EIP-7966 code 4).
     Unknown,
     /// The node refused this send because it already holds or has mined the
     /// transaction or its nonce: whoever sent it, this send was not it.
@@ -169,7 +175,8 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
         RpcError::ErrorResp(payload) => {
             if is_duplicate_send_message(&payload.message) {
                 SendFailure::Duplicate
-            } else if payload.code == SYNC_SEND_TIMEOUT_CODE {
+            } else if payload.code == SYNC_SEND_TIMEOUT_CODE || payload.code == INTERNAL_ERROR_CODE
+            {
                 SendFailure::Unknown
             } else {
                 SendFailure::Refused
@@ -199,6 +206,31 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
 /// outcome, recording the Challenge it was sent for (mppx's broadcast record).
 fn own_broadcast_key(tx_hash: B256) -> String {
     format!("mpp:charge:own-broadcast:{tx_hash:#x}")
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Whether an own-broadcast record has not yet expired at `now` (ms).
+fn broadcast_record_live(record: &serde_json::Value, now: u64) -> bool {
+    record
+        .get("expires")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|expires| expires > now)
+}
+
+/// Whether an own-broadcast record is live at `now` (ms) and records
+/// `challenge_id`, as mppx's `isOwnBroadcast` checks.
+fn broadcast_record_holds(record: &serde_json::Value, challenge_id: &str, now: u64) -> bool {
+    broadcast_record_live(record, now)
+        && record
+            .get("challengeId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|recorded| crate::protocol::core::constant_time_eq(recorded, challenge_id))
 }
 
 /// Whether a pull transaction for `charge` may pay without the Challenge's
@@ -451,30 +483,69 @@ where
             .map_err(|e| VerificationError::internal(format!("Failed to read broadcast: {e}")))?;
         Ok(record
             .as_ref()
-            .and_then(|record| record.get("challengeId"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|recorded| {
-                crate::protocol::core::constant_time_eq(recorded, challenge_id)
-            }))
+            .is_some_and(|record| broadcast_record_holds(record, challenge_id, unix_now_ms())))
     }
 
-    /// Record that this server sent `tx_hash` for `challenge_id`, kept until
-    /// the settlement is claimed (mppx's broadcast record).
+    /// Record that this server sent `tx_hash` for `challenge_id` (mppx's
+    /// broadcast record). It is deleted when the settlement is claimed and
+    /// otherwise expires a minute after the later of the Challenge's expiry
+    /// (an hour from now without one) and the transaction's `validBefore`,
+    /// as mppx's does. A live record for another Challenge is kept: that
+    /// Challenge sent the transaction first, so this one cannot claim it.
     async fn record_own_broadcast(
         &self,
         tx_hash: B256,
         challenge_id: &str,
+        expires: Option<&str>,
+        valid_before: Option<u64>,
     ) -> Result<(), VerificationError> {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        store
-            .put(
-                &own_broadcast_key(tx_hash),
-                serde_json::json!({ "challengeId": challenge_id }),
-            )
-            .await
-            .map_err(|e| VerificationError::internal(format!("Failed to record broadcast: {e}")))
+        let failed = |e: crate::store::StoreError| {
+            VerificationError::internal(format!("Failed to record broadcast: {e}"))
+        };
+        let now = unix_now_ms();
+        let challenge_expiry = expires
+            .and_then(|expires| {
+                time::OffsetDateTime::parse(expires, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .map_or(now.saturating_add(3_600_000), |expires| {
+                u64::try_from(expires.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+            });
+        let record_expiry = challenge_expiry
+            .max(valid_before.unwrap_or(0).saturating_mul(1_000))
+            .saturating_add(60_000);
+        let ttl = std::time::Duration::from_millis(record_expiry.saturating_sub(now).max(1));
+        let key = own_broadcast_key(tx_hash);
+        let record = serde_json::json!({ "challengeId": challenge_id, "expires": record_expiry });
+        for _ in 0..2 {
+            if store
+                .put_if_absent_with_ttl(&key, record.clone(), ttl)
+                .await
+                .map_err(failed)?
+            {
+                return Ok(());
+            }
+            let Some(existing) = store.get(&key).await.map_err(failed)? else {
+                // The record expired between the two calls: write it again.
+                continue;
+            };
+            if broadcast_record_holds(&existing, challenge_id, now) {
+                return Ok(());
+            }
+            if !broadcast_record_live(&existing, now) {
+                // A store without expiry keeps a lapsed record: replace it.
+                // Best-effort: a record left in place proves no send of this
+                // Challenge, so its receipt is refused rather than accepted.
+                let _ = store
+                    .compare_exchange(&key, Some(existing), Some(record.clone()))
+                    .await;
+            }
+            return Ok(());
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -648,17 +719,16 @@ where
             // Simulation and the dedup claim took round trips since co-signing:
             // right before broadcasting, make sure the sponsored transaction
             // still has time to land before paying for it.
+            let mut valid_before = None;
             if charge.fee_payer() {
                 let signed =
                     tempo_alloy::primitives::AASigned::decode_2718(&mut &final_tx_bytes[..])
                         .map_err(|e| {
                             VerificationError::new(format!("Failed to decode transaction: {e}"))
                         })?;
-                let valid_before = signed.tx().valid_before.map_or(0, |vb| vb.get());
-                super::fee_payer::ensure_remaining_validity(
-                    valid_before,
-                    super::fee_payer::unix_now()?,
-                )?;
+                let before = signed.tx().valid_before.map_or(0, |vb| vb.get());
+                super::fee_payer::ensure_remaining_validity(before, super::fee_payer::unix_now()?)?;
+                valid_before = Some(before);
             }
 
             // Authorize before the irreversible send. Expiry is not re-checked
@@ -696,7 +766,9 @@ where
                     // attempt settles with the receipt in hand even if the
                     // record cannot be written.
                     if track_own {
-                        let _ = self.record_own_broadcast(final_hash, challenge_id).await;
+                        let _ = self
+                            .record_own_broadcast(final_hash, challenge_id, expires, valid_before)
+                            .await;
                     }
                     (receipt, false)
                 }
@@ -719,7 +791,9 @@ where
                         // Challenge only, until the settlement is claimed, so
                         // a retry that finds the node already holding it
                         // recovers it as this server's own.
-                        let recorded = self.record_own_broadcast(final_hash, challenge_id).await;
+                        let recorded = self
+                            .record_own_broadcast(final_hash, challenge_id, expires, valid_before)
+                            .await;
                         if recovered.is_none() {
                             // Without the record a retry could not tell this
                             // send from another submission's.

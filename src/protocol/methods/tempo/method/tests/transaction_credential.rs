@@ -1014,7 +1014,8 @@ async fn test_sponsored_unbound_retry_recovers_own_send_after_failed_claim() {
     assert!(store.get(&own_broadcast).await.unwrap().is_none());
 }
 
-/// A gateway in front of the node answers the sync send with an error.
+/// A gateway in front of the node fails the sync send with an internal
+/// error, as a 5xx answer with a JSON-RPC error body reads through alloy.
 fn gateway_error() -> alloy_json_rpc::ErrorPayload {
     alloy_json_rpc::ErrorPayload {
         code: -32603,
@@ -1023,8 +1024,102 @@ fn gateway_error() -> alloy_json_rpc::ErrorPayload {
     }
 }
 
-/// An error answer other than EIP-7966's code 4 refused this send, as mppx
-/// reads it: a receipt for the same bytes is another submission's, and the
+/// The node refuses the send as invalid.
+fn refused_send() -> alloy_json_rpc::ErrorPayload {
+    alloy_json_rpc::ErrorPayload {
+        code: -32602,
+        message: "invalid transaction".into(),
+        data: None,
+    }
+}
+
+/// A gateway's internal error proves no refusal of this send (mppx reads a
+/// 5xx as ambiguous): the send stays this server's own, and its receipt
+/// settles a transfer without attribution.
+#[tokio::test]
+async fn test_sponsored_unbound_gateway_error_send_is_own() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), true)
+        .await;
+    assert_eq!(result.expect("own send must be recovered"), tx_hash);
+}
+
+/// An own-broadcast record of one Challenge is not replaced by another
+/// Challenge's ambiguous send of the same bytes, so the first Challenge's
+/// retry still recovers its send. The record carries its expiry.
+#[tokio::test]
+async fn test_sponsored_unbound_broadcast_record_is_not_overwritten() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    let record = store.get(&own_broadcast).await.unwrap().unwrap();
+    assert_eq!(record["challengeId"], "challenge-123");
+    assert!(record["expires"].as_u64().is_some(), "got: {record}");
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-456", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    assert_eq!(
+        store.get(&own_broadcast).await.unwrap().unwrap()["challengeId"],
+        "challenge-123"
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+}
+
+/// A lapsed own-broadcast record proves nothing: it never lets its Challenge
+/// claim a send, and a store that keeps it past its expiry has it replaced.
+#[tokio::test]
+async fn test_sponsored_unbound_expired_broadcast_record_is_not_own() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, _) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    store
+        .put(
+            &own_broadcast,
+            serde_json::json!({ "challengeId": "challenge-123", "expires": 1 }),
+        )
+        .await
+        .unwrap();
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(
+        result.expect_err("a lapsed record is not own").code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-456", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    assert_eq!(
+        store.get(&own_broadcast).await.unwrap().unwrap()["challengeId"],
+        "challenge-456"
+    );
+}
+
+/// An error answer other than EIP-7966's code 4 or an internal error refused
+/// this send, as mppx reads it: a receipt for the same bytes is another submission's, and the
 /// refusal leaves no own-broadcast record a later retry could lean on.
 #[tokio::test]
 async fn test_sponsored_unbound_refused_send_is_not_own() {
@@ -1033,7 +1128,7 @@ async fn test_sponsored_unbound_refused_send_is_not_own() {
     let charge = SponsoredServerMemoCharge::new();
     let store = Arc::new(crate::store::MemoryStore::new());
     let (tx_hash, result) = charge
-        .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), true)
+        .broadcast_after_failed_send(&store, "challenge-123", refused_send(), true)
         .await;
     assert_eq!(
         result
@@ -1043,7 +1138,7 @@ async fn test_sponsored_unbound_refused_send_is_not_own() {
     );
 
     let (_, result) = charge
-        .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), false)
+        .broadcast_after_failed_send(&store, "challenge-123", refused_send(), false)
         .await;
     result.expect_err("nothing landed");
     let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
