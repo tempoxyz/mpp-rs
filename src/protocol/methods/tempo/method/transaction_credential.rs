@@ -126,6 +126,27 @@ pub(super) struct TransactionValidationOptions<'a> {
     pub(super) bound_memo_optional: bool,
 }
 
+/// The error code `eth_sendRawTransactionSync` answers with when the node
+/// admitted the transaction but no receipt arrived in time (EIP-7966).
+const SYNC_SEND_TIMEOUT_CODE: i64 = 4;
+
+/// How a failed `eth_sendRawTransactionSync` left this server's send, as
+/// mppx classifies it (`isAmbiguousBroadcastError` and
+/// `isDuplicateBroadcastError` in `tempo/server/Charge.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendFailure {
+    /// The node may hold this send: the reply was lost or unreadable, a
+    /// gateway failed with a 5xx, or the node pooled the transaction but no
+    /// receipt arrived in time (EIP-7966 code 4).
+    Unknown,
+    /// The node refused this send because it already holds or has mined the
+    /// transaction or its nonce: whoever sent it, this send was not it.
+    Duplicate,
+    /// Any other error answer, or a gateway refusal below 500: the send was
+    /// refused and proves nothing about who sent the transaction.
+    Refused,
+}
+
 /// Messages with which a node refuses a send because it already holds or has
 /// mined a transaction with this hash or nonce, matched case-insensitively.
 const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
@@ -136,21 +157,29 @@ const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
     "nonce already used",
 ];
 
-/// Whether a failed `eth_sendRawTransactionSync` proves the node refused this
-/// very send because it already holds the transaction: an error answer
-/// saying the transaction or its nonce is already known (mppx's
-/// `isDuplicateBroadcastError`). A receipt for the same hash then comes from
-/// a submission made elsewhere, unless this server made it on an earlier
-/// attempt. Every other failure, such as a lost reply, an EIP-7966 timeout
-/// (code 4) or a gateway error, leaves open that the node admitted this send.
-fn refused_as_duplicate(error: &RpcError<TransportErrorKind>) -> bool {
-    let RpcError::ErrorResp(payload) = error else {
-        return false;
-    };
-    let message = payload.message.to_ascii_lowercase();
-    DUPLICATE_SEND_MESSAGES
-        .iter()
-        .any(|duplicate| message.contains(duplicate))
+fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
+    match error {
+        RpcError::ErrorResp(payload) => {
+            let message = payload.message.to_ascii_lowercase();
+            if DUPLICATE_SEND_MESSAGES
+                .iter()
+                .any(|duplicate| message.contains(duplicate))
+            {
+                SendFailure::Duplicate
+            } else if payload.code == SYNC_SEND_TIMEOUT_CODE {
+                SendFailure::Unknown
+            } else {
+                SendFailure::Refused
+            }
+        }
+        RpcError::Transport(TransportErrorKind::HttpError(http)) if http.status < 500 => {
+            SendFailure::Refused
+        }
+        RpcError::Transport(_) | RpcError::NullResp | RpcError::DeserError { .. } => {
+            SendFailure::Unknown
+        }
+        _ => SendFailure::Refused,
+    }
 }
 
 /// The store key of a transaction this server sent without learning the
@@ -642,6 +671,10 @@ where
                     .raw_request("eth_sendRawTransactionSync".into(), [raw_hex])
                     .await;
             let final_hash = keccak256(&final_tx_bytes);
+            // Only a sponsored transfer that may omit attribution needs to
+            // know whether this server sent it (see below), so only that one
+            // keeps an own-broadcast record.
+            let track_own = bound_memo_optional(charge, digest);
             let (receipt, submitted_elsewhere) = match broadcast {
                 Ok(receipt) => {
                     // This server's send landed: keep that on record until
@@ -649,7 +682,9 @@ where
                     // claim still recovers it as this server's own. This
                     // attempt settles with the receipt in hand even if the
                     // record cannot be written.
-                    let _ = self.record_own_broadcast(final_hash, challenge_id).await;
+                    if track_own {
+                        let _ = self.record_own_broadcast(final_hash, challenge_id).await;
+                    }
                     (receipt, false)
                 }
                 Err(broadcast_error) => {
@@ -665,8 +700,8 @@ where
                         Some(_) => self.recover_broadcast_receipt(final_hash).await,
                         None => None,
                     };
-                    let duplicate = refused_as_duplicate(&broadcast_error);
-                    if !duplicate {
+                    let failure = classify_send_failure(&broadcast_error);
+                    if track_own && failure == SendFailure::Unknown {
                         // The node may hold this send: remember it, for this
                         // Challenge only, until the settlement is claimed, so
                         // a retry that finds the node already holding it
@@ -683,17 +718,21 @@ where
                             "Failed to broadcast: {broadcast_error}"
                         )));
                     };
-                    // The node refused this send as already known yet has a
-                    // receipt for its hash: someone else submitted the
-                    // transaction, unless this server did on an earlier
-                    // attempt for this Challenge.
-                    let elsewhere =
-                        duplicate && !self.is_own_broadcast(final_hash, challenge_id).await?;
+                    // The node refused this send yet has a receipt for its
+                    // hash: someone else submitted the transaction, unless
+                    // this server did on an earlier attempt for this Challenge.
+                    let elsewhere = failure != SendFailure::Unknown
+                        && track_own
+                        && !self.is_own_broadcast(final_hash, challenge_id).await?;
                     (receipt, elsewhere)
                 }
             };
 
             if !receipt.status() {
+                // A reverted transaction never settles: drop its record.
+                if let (true, Some(store)) = (track_own, &self.store) {
+                    let _ = store.delete(&own_broadcast_key(final_hash)).await;
+                }
                 return Err(VerificationError::transaction_failed(format!(
                     "Transaction {} reverted",
                     receipt.transaction_hash()

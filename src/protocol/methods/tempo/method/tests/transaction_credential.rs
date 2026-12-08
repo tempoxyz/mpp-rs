@@ -1014,8 +1014,7 @@ async fn test_sponsored_unbound_retry_recovers_own_send_after_failed_claim() {
     assert!(store.get(&own_broadcast).await.unwrap().is_none());
 }
 
-/// A gateway in front of the node answers the sync send with an error that
-/// neither proves the node admitted the send nor that it refused it.
+/// A gateway in front of the node answers the sync send with an error.
 fn gateway_error() -> alloy_json_rpc::ErrorPayload {
     alloy_json_rpc::ErrorPayload {
         code: -32603,
@@ -1024,12 +1023,11 @@ fn gateway_error() -> alloy_json_rpc::ErrorPayload {
     }
 }
 
-/// Only a send the node refuses as already known is another submission's:
-/// any other error answer leaves this server's send possibly admitted, so its
-/// receipt settles now, and a retry after it went unrecovered still finds it
-/// as this server's own.
+/// An error answer other than EIP-7966's code 4 refused this send, as mppx
+/// reads it: a receipt for the same bytes is another submission's, and the
+/// refusal leaves no own-broadcast record a later retry could lean on.
 #[tokio::test]
-async fn test_sponsored_unbound_send_with_unknown_error_is_own() {
+async fn test_sponsored_unbound_refused_send_is_not_own() {
     use crate::store::Store;
 
     let charge = SponsoredServerMemoCharge::new();
@@ -1037,20 +1035,19 @@ async fn test_sponsored_unbound_send_with_unknown_error_is_own() {
     let (tx_hash, result) = charge
         .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), true)
         .await;
-    assert_eq!(result.expect("own send must be recovered"), tx_hash);
+    assert_eq!(
+        result
+            .expect_err("a refused send's receipt is not this server's")
+            .code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
 
-    let charge = SponsoredServerMemoCharge::new();
-    let store = Arc::new(crate::store::MemoryStore::new());
-    let (tx_hash, result) = charge
+    let (_, result) = charge
         .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), false)
         .await;
-    result.expect_err("nothing landed yet");
+    result.expect_err("nothing landed");
     let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
-    assert!(store.get(&own_broadcast).await.unwrap().is_some());
-    let (_, result) = charge
-        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
-        .await;
-    assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+    assert!(store.get(&own_broadcast).await.unwrap().is_none());
 }
 
 /// A store whose reads of own-broadcast records fail, as a transient storage
