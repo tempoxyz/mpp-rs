@@ -264,8 +264,8 @@ impl Base64UrlJson {
 
     /// Decode to a typed struct.
     ///
-    /// Decodes the JCS form that [`Self::canonical_raw`] gives and the
-    /// challenge ID binds, so a respelled number (`4217.0` for `4217`) decodes
+    /// Decodes the JCS (RFC 8785) form of the request, which the challenge ID
+    /// binds, so a respelled number (`4217.0` for `4217`) decodes
     /// as the value the ID covers, as mppx's `JSON.parse` reads it.
     pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
         let bytes = base64url_decode(&self.canonical_raw())?;
