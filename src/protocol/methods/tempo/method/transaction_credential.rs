@@ -177,12 +177,15 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
         }
         // A gateway may carry the node's refusal in an HTTP error body, whatever
         // its status, as mppx matches the message anywhere in the error.
-        RpcError::Transport(TransportErrorKind::HttpError(http))
-            if is_duplicate_send_message(&http.body) =>
+        // A `Retry-After` header doesn't change what the error says.
+        RpcError::Transport(kind)
+            if kind
+                .as_http_error()
+                .is_some_and(|http| is_duplicate_send_message(&http.body)) =>
         {
             SendFailure::Duplicate
         }
-        RpcError::Transport(TransportErrorKind::HttpError(http)) if http.status < 500 => {
+        RpcError::Transport(kind) if kind.as_http_error().is_some_and(|http| http.status < 500) => {
             SendFailure::Refused
         }
         RpcError::Transport(_) | RpcError::NullResp | RpcError::DeserError { .. } => {
@@ -879,5 +882,27 @@ mod tests {
             classify_send_failure(&http_error(429, "rate limited")),
             SendFailure::Refused
         );
+    }
+
+    #[test]
+    fn retry_after_http_errors_classify_like_plain_http_errors() {
+        let retry_after = Some(std::time::Duration::from_secs(1));
+        for (status, body, expected) in [
+            (429, "rate limited", SendFailure::Refused),
+            (400, "already known", SendFailure::Duplicate),
+            (503, "bad gateway", SendFailure::Unknown),
+        ] {
+            let error = TransportErrorKind::http_error_with_retry_after(
+                status,
+                body.to_string(),
+                retry_after,
+            );
+            assert!(matches!(
+                error,
+                RpcError::Transport(TransportErrorKind::HttpErrorWithRetryAfter { .. })
+            ));
+            assert_eq!(classify_send_failure(&error), expected);
+            assert_eq!(classify_send_failure(&http_error(status, body)), expected);
+        }
     }
 }
