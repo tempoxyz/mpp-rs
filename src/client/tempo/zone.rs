@@ -181,10 +181,10 @@ struct PendingWithdrawal {
     /// is set: a request whose outcome was never stored (its task panicked or
     /// was aborted) fails closed under it rather than signing another.
     sent_transaction: std::sync::OnceLock<B256>,
-    /// The first Tempo block the first wait for its settlement searched: a
-    /// resumed wait searches from there again, so a settlement older than
-    /// the lookback window is still found.
-    settlement_cursor: Mutex<Option<u64>>,
+    /// Where the waits for its settlement search Tempo: a resumed wait
+    /// continues from there, so a settlement older than the lookback window
+    /// is still found.
+    settlement_cursor: Mutex<SettlementCursor>,
     /// Set when reconciliation found this withdrawal settled after its
     /// redemption window: the merchant was paid but no Credential can redeem
     /// it, so the entry keeps blocking its terms instead of being evicted.
@@ -1709,6 +1709,7 @@ impl TempoZone {
             .settlement_cursor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .start
             .is_some();
         if pinned {
             return;
@@ -1718,6 +1719,7 @@ impl TempoZone {
                 .settlement_cursor
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .start
                 .get_or_insert(latest.saturating_sub(LOOKBACK_BLOCKS));
         }
     }
@@ -2296,10 +2298,24 @@ pub async fn wait_for_settled_withdrawal(
         to,
         timeout,
         limit,
-        &Mutex::new(None),
+        &Mutex::default(),
     )
     .await?;
     Ok((settlement.hash, settlement.sender_tag))
+}
+
+/// Where the waits for one withdrawal's settlement search Tempo.
+#[derive(Debug, Default)]
+struct SettlementCursor {
+    /// The first block the first wait searched. A resumed wait searches from
+    /// there again unless `scanned` lets it skip ahead.
+    start: Option<u64>,
+    /// The sender tags searched, and the first block after the blocks from
+    /// `start` that a wait searched for them without finding a settlement.
+    /// Only blocks at least the lookback window behind Tempo's latest block are
+    /// recorded, so a resumed wait still covers blocks a lagging log index
+    /// missed, and a wait for other sender tags (after a reorg) skips nothing.
+    scanned: Option<(Vec<B256>, u64)>,
 }
 
 /// A `WithdrawalProcessed` event found on Tempo.
@@ -2312,8 +2328,9 @@ struct Settlement {
     bounced: bool,
 }
 
-/// [`wait_for_settlement`], searching from `cursor`'s block when set instead
-/// of the lookback window, and leaving in it the first block it searched.
+/// [`wait_for_settlement`], searching from `cursor` when set instead of the
+/// lookback window, and leaving in it the first block it searched and how far
+/// it got, so each bounded retry continues where the previous one stopped.
 /// Polling stops at `timeout`; `limit` also bounds the RPC calls, so a stalled
 /// RPC can't hold the payment past it, nor a slow reply settle after it.
 async fn wait_for_settlement_from(
@@ -2323,7 +2340,7 @@ async fn wait_for_settlement_from(
     to: Option<Address>,
     timeout: Duration,
     limit: Duration,
-    cursor: &Mutex<Option<u64>>,
+    cursor: &Mutex<SettlementCursor>,
 ) -> Result<Settlement, MppError> {
     if sender_tags.is_empty() {
         return Err(MppError::Http(
@@ -2356,12 +2373,22 @@ async fn wait_for_settlement_from(
             if let Some(latest) = latest {
                 // Scan the lookback window once, then only blocks added since the
                 // previous poll. A resumed wait searches again from where the first
-                // one started, which also covers blocks a lagging log index missed.
+                // one started, which also covers blocks a lagging log index missed,
+                // skipping the blocks an earlier wait already searched for these
+                // sender tags.
                 let from = *from_block.get_or_insert_with(|| {
-                    *cursor
+                    let mut cursor = cursor
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get_or_insert_with(|| latest.saturating_sub(LOOKBACK_BLOCKS))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let start = *cursor
+                        .start
+                        .get_or_insert_with(|| latest.saturating_sub(LOOKBACK_BLOCKS));
+                    match &cursor.scanned {
+                        Some((tags, next)) if sender_tags.iter().all(|tag| tags.contains(tag)) => {
+                            start.max(*next)
+                        }
+                        _ => start,
+                    }
                 });
                 // Each query covers at most the lookback window, so an RPC that
                 // caps filter ranges still answers a search that resumes far
@@ -2398,6 +2425,17 @@ async fn wait_for_settlement_from(
                             });
                         }
                         from_block = Some(to_block + 1);
+                        if to_block.saturating_add(LOOKBACK_BLOCKS) < latest {
+                            let mut cursor = cursor
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match &mut cursor.scanned {
+                                Some((tags, next)) if tags.as_slice() == sender_tags => {
+                                    *next = (*next).max(to_block + 1);
+                                }
+                                scanned => *scanned = Some((sender_tags.to_vec(), to_block + 1)),
+                            }
+                        }
                         if to_block < latest {
                             continue;
                         }

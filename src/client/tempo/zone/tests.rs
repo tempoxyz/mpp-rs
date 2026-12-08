@@ -164,6 +164,7 @@ async fn test_zone_never_pays_a_challenge_with_server_memo() {
                 &challenge,
                 &request,
                 42431,
+                None,
                 &signer,
                 &TempoSigningMode::Direct
             )
@@ -1955,6 +1956,77 @@ async fn test_resumed_settlement_wait_searches_from_where_the_first_one_started(
 }
 
 #[tokio::test]
+async fn test_bounded_settlement_waits_continue_where_the_previous_one_stopped() {
+    // The settlement is far behind Tempo's latest block, more queries away than
+    // one bounded wait gets through. Each wait continues past the blocks the
+    // previous one searched, so a later one finds it.
+    let sender_tag = B256::repeat_byte(0x01);
+    let settled_at = 40 * (LOOKBACK_BLOCKS + 1) + 5;
+    let from_blocks = Arc::new(Mutex::new(Vec::new()));
+    let (tempo_url, _) = {
+        let from_blocks = from_blocks.clone();
+        spawn_rpc(Arc::new(move |method, params| match method {
+            "eth_blockNumber" => Ok(json!(format!("{:#x}", 60 * (LOOKBACK_BLOCKS + 1)))),
+            "eth_getLogs" => {
+                let block = |key: &str| {
+                    u64::from_str_radix(
+                        params[0][key]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap()
+                };
+                let (from, to) = (block("fromBlock"), block("toBlock"));
+                from_blocks.lock().unwrap().push(from);
+                Ok(if (from..=to).contains(&settled_at) {
+                    json!([settlement_log(sender_tag, true, B256::repeat_byte(0x55))])
+                } else {
+                    json!([])
+                })
+            }
+            _ => Err((-32000, format!("l1: {method}"))),
+        }))
+        .await
+    };
+    let provider = alloy::providers::ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_http(tempo_url.parse().unwrap());
+    let cursor = Mutex::new(SettlementCursor {
+        start: Some(0),
+        scanned: None,
+    });
+    let mut settlement = None;
+    for _ in 0..60 {
+        if let Ok(found) = wait_for_settlement_from(
+            &provider,
+            zone::portal_address(3),
+            &[sender_tag],
+            None,
+            Duration::ZERO,
+            Duration::from_millis(150),
+            &cursor,
+        )
+        .await
+        {
+            settlement = Some(found);
+            break;
+        }
+    }
+    assert_eq!(settlement.unwrap().hash, B256::repeat_byte(0x55));
+    // Only the first wait searched from the start.
+    assert_eq!(
+        from_blocks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|from| **from == 0)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn test_settlement_timeout_of_duration_max_does_not_overflow() {
     // With an expiry, no withdrawal can wait that long before it, and the
     // wait is cut short at the expiry.
@@ -2120,7 +2192,7 @@ async fn test_settlement_wait_bounds_a_stalled_rpc() {
         None,
         Duration::ZERO,
         Duration::from_millis(200),
-        &Mutex::new(None),
+        &Mutex::default(),
     )
     .await;
     assert!(result.is_err());
@@ -2160,7 +2232,7 @@ async fn test_settlement_wait_retries_a_failed_tempo_rpc_call() {
         None,
         Duration::from_secs(30),
         Duration::from_secs(30),
-        &Mutex::new(None),
+        &Mutex::default(),
     )
     .await
     .unwrap();
