@@ -1213,6 +1213,27 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_authorization_rejects_null_source() {
+        // mppx's Credential.deserialize takes an absent source or a string.
+        let json = r#"{"challenge":{"id":"0","realm":"api.example.com","method":"a","intent":"a","request":"e30"},"payload":{},"source":null}"#;
+        let header = format!("Payment {}", base64url_encode(json.as_bytes()));
+
+        let error = parse_authorization(&header).unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid credential JSON"),
+            "{error}"
+        );
+        assert_eq!(
+            header,
+            "Payment eyJjaGFsbGVuZ2UiOnsiaWQiOiIwIiwicmVhbG0iOiJhcGkuZXhhbXBsZS5jb20iLCJtZXRob2QiOiJhIiwiaW50ZW50IjoiYSIsInJlcXVlc3QiOiJlMzAifSwicGF5bG9hZCI6e30sInNvdXJjZSI6bnVsbH0"
+        );
+
+        let without = json.replace(r#","source":null"#, "");
+        let header = format!("Payment {}", base64url_encode(without.as_bytes()));
+        assert!(parse_authorization(&header).unwrap().source.is_none());
+    }
+
+    #[test]
     fn test_parse_receipt_invalid_status() {
         let json = r#"{"status":"failed","method":"tempo","timestamp":"2024-01-01T00:00:00Z","reference":"0xabc"}"#;
         let token = base64url_encode(json.as_bytes());
@@ -1841,8 +1862,7 @@ mod tests {
     fn test_format_www_authenticate_emits_valid_header_values() {
         for text in [
             "caf\u{e9} \u{a3}5",
-            "bell\u{7}",
-            "\u{0}\u{1}\u{1f}\u{7f}\u{80}\u{ff}",
+            "\u{a0}\u{ff}",
             "tab\there",
             "1 \u{d7} Classmatic \u{2014} General Admission \u{1f39f}\u{fe0f}",
         ] {
@@ -1858,6 +1878,25 @@ mod tests {
             );
             let value = axum::http::HeaderValue::from_str(&header).unwrap();
             parse_www_authenticate(value.to_str().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_format_www_authenticate_rejects_control_characters_in_description() {
+        // An escape would change the text and a quoted-string can't carry
+        // control characters, so the description refuses them like every
+        // other parameter.
+        for text in ["bell\u{7}", "\u{1f}", "\u{0}", "del\u{7f}", "c1\u{80}"] {
+            let mut challenge = test_challenge();
+            challenge.description = Some(text.to_string());
+
+            let error = format_www_authenticate(&challenge).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Header value contains a character outside printable ASCII"),
+                "{text:?}: {error}"
+            );
         }
     }
 
