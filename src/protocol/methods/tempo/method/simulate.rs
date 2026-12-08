@@ -487,19 +487,22 @@ where
         }
         // The sender pays, so a revert, a short fee-token balance or too low a
         // gas limit fails the transaction; any other node error (a rate limit,
-        // an internal error) or a transport failure is a failed check.
-        Err(match e.as_error_resp() {
+        // an internal error) or a transport failure is a failed check. The
+        // node's text is the source only, never sent to the client, as mppx
+        // keeps it out of its problem.
+        let error = match e.as_error_resp() {
             Some(err)
                 if err.code == JSONRPC_EXECUTION_REVERTED
                     || err.code == JSONRPC_TRANSACTION_REJECTED
                     || is_gas_limit_error(&e) =>
             {
-                VerificationError::transaction_failed(format!(
-                    "Transaction would fail in pre-broadcast simulation: {e}"
-                ))
+                VerificationError::transaction_failed(
+                    "Transaction would fail in pre-broadcast simulation.",
+                )
             }
             _ => VerificationError::network_error(format!("Pre-broadcast simulation failed: {e}")),
-        })
+        };
+        Err(error.with_source(e))
     }
 
     /// Whether the transaction with `hash` was already used: its hash claimed

@@ -165,8 +165,10 @@ fn transaction_credential(
 
 /// An unsponsored credential's simulation fails the transaction when the
 /// sender cannot pay its fee; any other node error is a retryable failed check.
+/// The node's own text stays out of the problem the client gets, as in mppx.
 #[tokio::test]
 async fn test_unsponsored_simulation_classifies_node_errors() {
+    use crate::error::PaymentError;
     use crate::protocol::traits::ErrorCode;
     use alloy::providers::mock::Asserter;
 
@@ -187,11 +189,21 @@ async fn test_unsponsored_simulation_classifies_node_errors() {
             false,
         ),
         (
+            alloy_json_rpc::ErrorPayload {
+                code: 3,
+                message: "execution reverted: upstream rpc-7.internal".into(),
+                data: Some(serde_json::value::to_raw_value("0xdeadbeef").unwrap()),
+            },
+            ErrorCode::TransactionFailed,
+            false,
+        ),
+        (
             alloy_json_rpc::ErrorPayload::internal_error_message("rate limited".into()),
             ErrorCode::NetworkError,
             true,
         ),
     ] {
+        let node_text = [answer.message.to_string(), "deadbeef".to_owned()];
         let asserter = Asserter::new();
         asserter.push_failure(answer);
         let provider =
@@ -205,6 +217,10 @@ async fn test_unsponsored_simulation_classifies_node_errors() {
             .expect_err("a failed simulation is not a pass");
         assert_eq!(error.code, Some(code), "{error}");
         assert_eq!(error.retryable, retryable, "{error}");
+        let detail = error.to_problem_details(None).detail;
+        for text in &node_text {
+            assert!(!detail.contains(text.as_str()), "{detail}");
+        }
     }
 }
 
