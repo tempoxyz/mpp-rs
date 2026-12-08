@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Store, StoreError};
+use super::{validate_ttl, Store, StoreError};
 
 /// Placeholder style of a [`SqlDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub trait SqlDriver: Send + Sync {
 ///
 /// The table has columns `key TEXT PRIMARY KEY, value TEXT NOT NULL, expires DOUBLE
 /// PRECISION` (`expires` in milliseconds since the Unix epoch, set only by
-/// [`Store::put_if_absent_with_ttl`]). Rows past their `expires` read as absent
+/// [`Store::put_if_absent_with_ttl`] and [`Store::put_with_ttl`]). Rows past their `expires` read as absent
 /// and are replaced by the next insert. Needs `ON CONFLICT` and `RETURNING`
 /// (Postgres, SQLite 3.35+).
 ///
@@ -155,6 +155,17 @@ impl<D: SqlDriver> SqlStore<D> {
         Ok(rows.into_iter().next())
     }
 
+    /// Writes `raw` at `key`, replacing any value and its expiry, in one statement.
+    async fn upsert(&self, key: &str, raw: String, expires: Option<f64>) -> Result<(), StoreError> {
+        self.query(
+            "INSERT INTO {table} (key, value, expires) VALUES (?, ?, ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires",
+            &[text(key), SqlParam::Text(raw), SqlParam::Float(expires)],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Inserts `raw` if `key` is absent or expired, in one statement.
     async fn claim(
         &self,
@@ -224,14 +235,20 @@ impl<D: SqlDriver> Store for SqlStore<D> {
         value: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
         let key = key.to_owned();
+        Box::pin(async move { self.upsert(&key, serialize(&value)?, None).await })
+    }
+
+    fn put_with_ttl(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        ttl: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        let key = key.to_owned();
         Box::pin(async move {
-            self.query(
-                "INSERT INTO {table} (key, value, expires) VALUES (?, ?, ?) \
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires",
-                &[text(&key), SqlParam::Text(serialize(&value)?), SqlParam::Float(None)],
-            )
-            .await?;
-            Ok(())
+            validate_ttl(ttl)?;
+            let expires = now_ms() + ttl.as_secs_f64() * 1000.0;
+            self.upsert(&key, serialize(&value)?, Some(expires)).await
         })
     }
 
@@ -566,6 +583,7 @@ mod tests {
         compare_exchange(&make("compare_exchange").await).await;
         put_if_absent(&make("put_if_absent").await).await;
         expiring_claims(&make("expiring_claims").await).await;
+        expiring_puts(&make("expiring_puts").await).await;
         concurrent_claims(&make("concurrent_claims").await).await;
         purge_expired(&make("purge_expired").await).await;
     }
@@ -724,6 +742,28 @@ mod tests {
             .put_if_absent_with_ttl("zero", json!(1), Duration::ZERO)
             .await
             .unwrap());
+    }
+
+    #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
+    async fn expiring_puts(store: &dyn Store) {
+        let ttl = Duration::from_millis(300);
+        store.put_with_ttl("n", json!(1), ttl).await.unwrap();
+        store.put_with_ttl("replaced", json!(1), ttl).await.unwrap();
+        store.put("replaced", json!(2)).await.unwrap();
+        assert_eq!(store.get("n").await.unwrap(), Some(json!(1)));
+        assert!(!store.put_if_absent("n", json!(2)).await.unwrap());
+        assert!(store
+            .put_with_ttl("zero", json!(1), Duration::ZERO)
+            .await
+            .is_err());
+        assert_eq!(store.get("zero").await.unwrap(), None);
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Expired: reads as missing and can be claimed again; a plain put dropped the expiry.
+        assert_eq!(store.get("n").await.unwrap(), None);
+        assert_eq!(store.get("replaced").await.unwrap(), Some(json!(2)));
+        assert!(store.put_if_absent("n", json!(3)).await.unwrap());
+        assert_eq!(store.get("n").await.unwrap(), Some(json!(3)));
     }
 
     #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]

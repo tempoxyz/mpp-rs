@@ -216,7 +216,7 @@ pub fn with_private_cache_control(value: Option<&str>) -> String {
 /// Like mppx, this checks the form only, not the calendar, so a value such as
 /// `2025-02-30T12:00:00Z` parses. Expiry checks still parse the value and
 /// treat one they cannot read as expired.
-fn is_iso8601_timestamp(s: &str) -> bool {
+pub(crate) fn is_iso8601_timestamp(s: &str) -> bool {
     fn digits(bytes: &[u8]) -> bool {
         !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
     }
@@ -357,13 +357,18 @@ pub(super) fn validate_challenge_fields(
 /// assert_eq!(challenge.id, "abc123");
 /// ```
 pub fn parse_www_authenticate(header: &str) -> Result<PaymentChallenge> {
+    // Like mppx's `Challenge.deserialize`, read the first Payment challenge,
+    // skipping challenges of other schemes before it (`Basic realm="x", Payment ...`).
+    // Its auth-params end at the next scheme (`Payment ..., Bearer realm="y"`).
     let mut tokens = Tokenizer::new(header);
-    match tokens.next() {
-        Some(Ok(token)) if token.is_payment_scheme() => read_challenge(&mut tokens),
-        _ => Err(MppError::invalid_challenge_reason(
-            "Expected 'Payment' scheme".to_string(),
-        )),
+    while let Some(Ok(token)) = tokens.next() {
+        if token.is_payment_scheme() {
+            return read_challenge(&mut tokens);
+        }
     }
+    Err(MppError::invalid_challenge_reason(
+        "Expected 'Payment' scheme".to_string(),
+    ))
 }
 
 /// Reads the auth-params that follow a `Payment` scheme into a challenge.
@@ -419,13 +424,20 @@ fn read_challenge_flagged(tokens: &mut Tokenizer<'_>) -> Result<(PaymentChalleng
             )));
         }
         // Checked after the length and duplicate checks, which reject cheaply.
-        // An empty unquoted value is still read as "", as mppx reads it.
-        if !tokens.quoted() && !value.is_empty() && !is_token(&value) {
+        // token = 1*tchar, so an empty unquoted value is rejected, as mppx does.
+        if !tokens.quoted() && !is_token(&value) {
             return Err(MppError::invalid_challenge_reason(
                 "Invalid auth-param value: expected a token or quoted-string",
             ));
         }
         params.insert(key, value.into_owned());
+    }
+    // A value ends at OWS, then a comma or the end of the field, as in mppx:
+    // text after a closing quote is not another auth-param or challenge.
+    if !params.is_empty() && tokens.followed_without_comma() {
+        return Err(MppError::invalid_challenge_reason(
+            "Expected ',' after auth-param",
+        ));
     }
 
     let id = require_param!(params, "id").clone();
@@ -782,6 +794,14 @@ pub fn parse_authorization(header: &str) -> Result<PaymentCredential> {
         base64url_decode(token).map_err(|_| MppError::malformed_credential("Invalid base64url"))?;
     let mut credential: PaymentCredential = serde_json::from_slice(&decoded)
         .map_err(|e| MppError::malformed_credential(format!("Invalid credential JSON: {}", e)))?;
+
+    // The payload is a required JSON object, as mppx's
+    // `Credential.deserialize` requires: arrays and scalars are rejected.
+    if !credential.payload.is_object() {
+        return Err(MppError::malformed_credential(
+            "Invalid credential payload: expected a JSON object",
+        ));
+    }
 
     credential.challenge.header = super::parse_advertised_credential_header(
         credential.challenge.header.as_deref(),
@@ -1203,6 +1223,74 @@ mod tests {
         let parsed = parse_authorization(&header).unwrap();
 
         assert!(parsed.source.is_none());
+    }
+
+    #[test]
+    fn test_parse_authorization_rejects_null_source() {
+        // mppx's Credential.deserialize takes an absent source or a string.
+        let json = r#"{"challenge":{"id":"0","realm":"api.example.com","method":"a","intent":"a","request":"e30"},"payload":{},"source":null}"#;
+        let header = format!("Payment {}", base64url_encode(json.as_bytes()));
+
+        let error = parse_authorization(&header).unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid credential JSON"),
+            "{error}"
+        );
+        assert_eq!(
+            header,
+            "Payment eyJjaGFsbGVuZ2UiOnsiaWQiOiIwIiwicmVhbG0iOiJhcGkuZXhhbXBsZS5jb20iLCJtZXRob2QiOiJhIiwiaW50ZW50IjoiYSIsInJlcXVlc3QiOiJlMzAifSwicGF5bG9hZCI6e30sInNvdXJjZSI6bnVsbH0"
+        );
+
+        let without = json.replace(r#","source":null"#, "");
+        let header = format!("Payment {}", base64url_encode(without.as_bytes()));
+        assert!(parse_authorization(&header).unwrap().source.is_none());
+    }
+
+    #[test]
+    fn test_parse_authorization_rejects_non_object_payload() {
+        // mppx's Credential.deserialize requires a JSON object payload.
+        let challenge =
+            r#"{"id":"0","realm":"api.example.com","method":"a","intent":"a","request":"e30"}"#;
+        for payload in ["[]", "[1]", "null", "1", "\"x\"", "true"] {
+            let json = format!(r#"{{"challenge":{challenge},"payload":{payload}}}"#);
+            let header = format!("Payment {}", base64url_encode(json.as_bytes()));
+            let error = parse_authorization(&header).unwrap_err();
+            assert!(
+                error.to_string().contains("Invalid credential payload"),
+                "{payload}: {error}"
+            );
+        }
+
+        let json = format!(r#"{{"challenge":{challenge},"payload":{{}}}}"#);
+        let header = format!("Payment {}", base64url_encode(json.as_bytes()));
+        assert_eq!(
+            parse_authorization(&header).unwrap().payload,
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn test_parse_authorization_rejects_null_echo_fields() {
+        // mppx's Challenge schema takes these fields absent or as strings.
+        for field in ["expires", "digest", "description", "opaque"] {
+            let json = format!(
+                r#"{{"challenge":{{"id":"0","realm":"api.example.com","method":"a","intent":"a","request":"e30","{field}":null}},"payload":{{}}}}"#
+            );
+            let header = format!("Payment {}", base64url_encode(json.as_bytes()));
+            let error = parse_authorization(&header).unwrap_err();
+            assert!(
+                error.to_string().contains("Invalid credential JSON"),
+                "{field}: {error}"
+            );
+        }
+
+        let json = r#"{"challenge":{"id":"0","realm":"api.example.com","method":"a","intent":"a","request":"e30"},"payload":{}}"#;
+        let header = format!("Payment {}", base64url_encode(json.as_bytes()));
+        let echo = parse_authorization(&header).unwrap().challenge;
+        assert!(echo.expires.is_none());
+        assert!(echo.digest.is_none());
+        assert!(echo.description.is_none());
+        assert!(echo.opaque.is_none());
     }
 
     #[test]
@@ -1834,8 +1922,7 @@ mod tests {
     fn test_format_www_authenticate_emits_valid_header_values() {
         for text in [
             "caf\u{e9} \u{a3}5",
-            "bell\u{7}",
-            "\u{0}\u{1}\u{1f}\u{7f}\u{80}\u{ff}",
+            "\u{a0}\u{ff}",
             "tab\there",
             "1 \u{d7} Classmatic \u{2014} General Admission \u{1f39f}\u{fe0f}",
         ] {
@@ -1851,6 +1938,25 @@ mod tests {
             );
             let value = axum::http::HeaderValue::from_str(&header).unwrap();
             parse_www_authenticate(value.to_str().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_format_www_authenticate_rejects_control_characters_in_description() {
+        // An escape would change the text and a quoted-string can't carry
+        // control characters, so the description refuses them like every
+        // other parameter.
+        for text in ["bell\u{7}", "\u{1f}", "\u{0}", "del\u{7f}", "c1\u{80}"] {
+            let mut challenge = test_challenge();
+            challenge.description = Some(text.to_string());
+
+            let error = format_www_authenticate(&challenge).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Header value contains a character outside printable ASCII"),
+                "{text:?}: {error}"
+            );
         }
     }
 
@@ -1899,6 +2005,34 @@ mod tests {
 
         let receipt = parse_receipt(&header).unwrap();
         assert_eq!(receipt.extensions["proof"], extension.as_str());
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_reads_first_payment_challenge() {
+        // mppx's Challenge.deserialize reads the first Payment challenge in the
+        // field value, after challenges of other schemes.
+        let challenge =
+            r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30""#;
+        for prefix in [r#"Basic realm="x", "#, "Bearer, ", "Bearer abc==, "] {
+            let header = format!("{prefix}{challenge}");
+            assert_eq!(
+                parse_www_authenticate(&header).unwrap().id,
+                "abc",
+                "{header}"
+            );
+        }
+
+        let header = format!(
+            r#"{challenge}, Payment id="second", realm="api", method="tempo", intent="charge", request="e30""#
+        );
+        assert_eq!(parse_www_authenticate(&header).unwrap().id, "abc");
+
+        for header in [
+            r#"Bearer realm="x""#,
+            r#"Bearer error_description="use Payment challenge""#,
+        ] {
+            assert!(parse_www_authenticate(header).is_err(), "{header}");
+        }
     }
 
     #[test]
@@ -2152,17 +2286,41 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_www_authenticate_keeps_empty_trailing_param() {
-        for tail in ["description=", "description=,", "description=,\t"] {
+    fn test_parse_www_authenticate_rejects_empty_unquoted_value() {
+        for tail in [
+            "description=",
+            "description=,",
+            "description=,\t",
+            "ext=, digest=\"x\"",
+        ] {
             let header = format!(
                 r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30", {tail}"#
             );
-            let single = parse_www_authenticate(&header).unwrap();
-            assert_eq!(single.description.as_deref(), Some(""), "{header:?}");
+            assert!(parse_www_authenticate(&header).is_err(), "{header:?}");
             let all = parse_www_authenticate_all([header.as_str()]);
-            let listed = all[0].as_ref().unwrap();
-            assert_eq!(listed.description.as_deref(), Some(""), "{header:?}");
+            assert!(all[0].is_err(), "{header:?}");
         }
+        let quoted = r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30", description="""#;
+        assert_eq!(
+            parse_www_authenticate(quoted)
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_rejects_text_after_last_quote() {
+        for header in [
+            r#"Payment id="abc", method="tempo", intent="charge", request="e30", realm="api"x.example.com""#,
+            r#"Payment id="abc", method="tempo", intent="charge", request="e30", realm="api" x"#,
+        ] {
+            assert!(parse_www_authenticate(header).is_err(), "{header:?}");
+        }
+        // Another challenge after a comma is still read.
+        let two = r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30", Basic realm="x""#;
+        assert!(parse_www_authenticate_all([two])[0].is_ok());
     }
 
     #[test]

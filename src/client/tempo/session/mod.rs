@@ -1024,6 +1024,63 @@ impl TempoSessionProvider {
         self.origin_configured = configured;
     }
 
+    pub(crate) fn set_default_deposit(&mut self, amount: Option<u128>) {
+        self.default_deposit = amount;
+    }
+
+    pub(crate) fn set_top_up_amount(&mut self, amount: Option<u128>) {
+        self.top_up_amount = amount;
+    }
+
+    pub(crate) fn set_max_deposit(&mut self, amount: Option<u128>) {
+        self.max_deposit = amount;
+    }
+
+    pub(crate) fn set_fee_token(&mut self, token: Option<Address>) {
+        self.fee_token = token;
+    }
+
+    pub(crate) fn set_prepaid_requests(&mut self, requests: u32) {
+        self.prepaid_requests = requests;
+    }
+
+    pub(crate) fn set_events(&mut self, events: ClientEvents) {
+        self.events = events;
+    }
+
+    pub(crate) fn set_hint_client(&mut self, client: Option<reqwest::Client>) {
+        self.hint_client = client;
+    }
+
+    pub(crate) fn set_autoswap(&mut self, config: Option<AutoswapConfig>) {
+        self.autoswap = config;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_deposit(&self) -> Option<u128> {
+        self.max_deposit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_deposit(&self) -> Option<u128> {
+        self.default_deposit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn top_up_amount(&self) -> Option<u128> {
+        self.top_up_amount
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configured_fee_token(&self) -> Option<Address> {
+        self.fee_token
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepaid_requests(&self) -> u32 {
+        self.prepaid_requests
+    }
+
     /// Whether the caller pinned the origin with [`Self::with_origin`].
     #[cfg(test)]
     pub(crate) fn origin_configured(&self) -> bool {
@@ -2361,11 +2418,23 @@ impl TempoSessionProvider {
         spent: u128,
         quoted: Option<u128>,
     ) {
-        if self.prepaid_requests == 0 {
-            return;
-        }
         let url = context.url.to_string();
         let mut prepaid = self.prepaid.lock().unwrap();
+        if self.prepaid_requests == 0 {
+            // A clone sharing this cache may prepay the URL: move its baseline
+            // to this receipt, so its next receipt prices one request, not
+            // every request this caller paid in between.
+            match prepaid.get_mut(&url) {
+                Some(previous) if previous.channel_id == channel_id => {
+                    previous.spent = previous.spent.max(spent);
+                }
+                Some(_) => {
+                    prepaid.remove(&url);
+                }
+                None => {}
+            }
+            return;
+        }
         let price = prepaid
             .get(&url)
             .filter(|previous| previous.channel_id == channel_id && spent > previous.spent)
@@ -11296,6 +11365,57 @@ mod tests {
             Some(1_000),
         );
         assert_eq!(price(), Some(1_000));
+    }
+
+    /// A clone without prepaid requests that shares the cache still moves the
+    /// URL's baseline, so a prepaid sibling's next receipt prices one request.
+    #[tokio::test]
+    async fn receipts_on_a_non_prepaid_clone_advance_the_shared_baseline() {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let prepaid = make_test_provider().with_prepaid_requests(2);
+        let channel_id = seed_precompile_channel(&prepaid, payee, currency, 1_000, 10_000);
+        let mut plain = prepaid.clone();
+        plain.set_prepaid_requests(0);
+        let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        let url = reqwest::Url::parse("https://example.test/paid").unwrap();
+        let context = || PaymentContext {
+            url: url.clone(),
+            headers: reqwest::header::HeaderMap::new(),
+            http_client: None,
+        };
+        let entry = || {
+            prepaid
+                .prepaid
+                .lock()
+                .unwrap()
+                .get(url.as_str())
+                .map(|v| (v.spent, v.price))
+        };
+
+        prepaid.prepay(
+            &context(),
+            &challenge,
+            channel_id.to_string(),
+            1_000,
+            Some(1_000),
+        );
+        assert_eq!(entry(), Some((1_000, 1_000)));
+        // Three requests through the clone without prepaid requests.
+        for spent in [2_000, 3_000, 4_000] {
+            plain.prepay(&context(), &challenge, channel_id.to_string(), spent, None);
+        }
+        assert_eq!(entry(), Some((4_000, 1_000)));
+        prepaid.prepay(
+            &context(),
+            &challenge,
+            channel_id.to_string(),
+            5_000,
+            Some(1_000),
+        );
+        assert_eq!(entry(), Some((5_000, 1_000)));
     }
 
     #[tokio::test]

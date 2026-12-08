@@ -121,12 +121,38 @@ pub enum McpClientError<E> {
 pub struct McpPayment<P> {
     provider: P,
     context: PaymentContext,
+    require_https: bool,
 }
 
 impl<P> McpPayment<P> {
     /// Creates payment state for one MCP resource.
     pub fn new(provider: P, context: PaymentContext) -> Self {
-        Self { provider, context }
+        Self {
+            provider,
+            context,
+            require_https: crate::https::required(),
+        }
+    }
+
+    /// Turns HTTPS-only mode on or off. When on, no Challenge is paid for a
+    /// resource whose context URL is a plain `http:` URL outside loopback, and
+    /// an error is returned before anything is signed. Defaults to the
+    /// `MPP_REQUIRE_HTTPS` environment variable; see [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        self.require_https = enabled;
+        self
+    }
+
+    /// The error message for a resource HTTPS-only mode refuses, or `None`
+    /// when credentials may be sent to it.
+    fn https_refusal(&self) -> Option<String> {
+        let url = &self.context.url;
+        (self.require_https && !crate::https::allows_url(url.scheme(), url.host_str())).then(|| {
+            format!(
+                "Refusing to send a payment credential to {}: HTTPS is required.",
+                url.origin().ascii_serialization()
+            )
+        })
     }
 
     /// Returns the payment provider.
@@ -199,6 +225,11 @@ where
         &self,
         challenges: &[PaymentChallenge],
     ) -> Result<Option<PaymentChallenge>, MppError> {
+        // Refused before a Challenge is selected, so nothing is signed, as
+        // the HTTP client does in HTTPS-only mode.
+        if let Some(refusal) = self.https_refusal() {
+            return Err(MppError::Http(refusal));
+        }
         let mut preferences = self.context.headers.get_all("accept-payment").iter();
         let first = preferences.next();
         if preferences.next().is_some() {
@@ -292,6 +323,8 @@ where
 pub struct McpManagement<'a, C: ToolCaller> {
     caller: &'a C,
     params: Mutex<C::Params>,
+    // Set when HTTPS-only mode refuses the resource: nothing is sent.
+    refusal: Option<String>,
 }
 
 impl<'a, C: ToolCaller> McpManagement<'a, C> {
@@ -301,6 +334,7 @@ impl<'a, C: ToolCaller> McpManagement<'a, C> {
         Self {
             caller,
             params: Mutex::new(params),
+            refusal: None,
         }
     }
 }
@@ -312,6 +346,10 @@ impl<C: ToolCaller> ManagementTransport for McpManagement<'_, C> {
         credential: &'b PaymentCredential,
     ) -> ManagementFuture<'b> {
         Box::pin(async move {
+            if let Some(refusal) = &self.refusal {
+                // Refused before sending, so the credential never leaves.
+                return Err(MppError::InvalidConfig(refusal.clone()));
+            }
             let mut params = self.params.lock().unwrap().clone();
             self.caller.attach_credential(&mut params, credential)?;
             let output = self.caller.call_tool(params).await.map_err(|error| {
@@ -363,6 +401,14 @@ impl<C, P> McpClient<C, P> {
         }
     }
 
+    /// Turns HTTPS-only mode on or off, as
+    /// [`McpPayment::with_require_https`] does. Defaults to the
+    /// `MPP_REQUIRE_HTTPS` environment variable; see [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        self.payment = self.payment.with_require_https(enabled);
+        self
+    }
+
     /// Returns the wrapped MCP SDK adapter.
     pub fn caller(&self) -> &C {
         &self.caller
@@ -376,11 +422,16 @@ impl<C, P> McpClient<C, P> {
     /// Sends session management credentials as `params`, a call of a paid
     /// tool, for example to close a session channel with
     /// [`TempoSessionProvider::close_with`](crate::client::TempoSessionProvider::close_with).
+    /// In HTTPS-only mode it sends nothing for a plain `http:` resource
+    /// outside loopback, as [`call_tool`](Self::call_tool) pays nothing.
     pub fn management(&self, params: C::Params) -> McpManagement<'_, C>
     where
         C: ToolCaller,
     {
-        McpManagement::new(&self.caller, params)
+        McpManagement {
+            refusal: self.payment.https_refusal(),
+            ..McpManagement::new(&self.caller, params)
+        }
     }
 }
 
@@ -450,11 +501,19 @@ where
                 Some(previous) if previous.challenge().id == challenge.id => previous,
                 Some(previous) => {
                     // A refused hash or Zone credential's payment is already
-                    // on chain: paying a new challenge would pay twice.
+                    // on chain: paying a new challenge would pay twice, so, as
+                    // mppx does, hand back its transaction hash to reconcile.
                     let settled = crate::client::flow::already_settled(previous.credential());
+                    let transaction_hash = previous
+                        .credential()
+                        .payload
+                        .get("hash")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
                     previous.rollback().await?;
                     if settled {
-                        return response.map_err(McpClientError::Transport);
+                        return Err(MppError::PaymentOutcomeUnknown { transaction_hash }.into());
                     }
                     let management = McpManagement::new(&self.caller, params.clone());
                     self.payment.pay(challenge, Some(&management)).await?
@@ -857,6 +916,65 @@ mod tests {
         let session = McpPayment::new(provider.clone(), context);
         assert!(session.prepare(&[challenge()]).await.unwrap().is_none());
         assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn https_only_mode_refuses_to_pay_plain_http_resources() {
+        for (url, require_https, paid) in [
+            ("http://mcp.example.test/mcp", true, false),
+            ("http://mcp.example.test/mcp", false, true),
+            ("https://mcp.example.test/mcp", true, true),
+            ("http://127.0.0.1:8080/mcp", true, true),
+        ] {
+            let caller =
+                TestCaller::new([Err(payment_error(true)), Ok(json!({"content": "paid"}))]);
+            let provider = TestProvider::new();
+            let mut context = context();
+            context.url = url.parse().unwrap();
+            let client = McpClient::new(caller.clone(), provider.clone(), context)
+                .with_require_https(require_https);
+
+            let result = client.call_tool(params()).await;
+
+            assert_eq!(result.is_ok(), paid, "{url} {require_https}");
+            let calls = caller.calls.lock().unwrap();
+            assert_eq!(calls.len(), if paid { 2 } else { 1 }, "{url}");
+            assert!(calls[0]["_meta"].get(CREDENTIAL_META_KEY).is_none());
+            assert_eq!(
+                provider.lifecycle.pays.load(Ordering::SeqCst),
+                usize::from(paid),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn https_only_mode_refuses_management_credentials_for_plain_http_resources() {
+        for (url, require_https, sent) in [
+            ("http://mcp.example.test/mcp", true, false),
+            ("http://mcp.example.test/mcp", false, true),
+            ("https://mcp.example.test/mcp", true, true),
+        ] {
+            let caller = TestCaller::new([Ok(json!({"content": "closed"}))]);
+            let mut context = context();
+            context.url = url.parse().unwrap();
+            let client = McpClient::new(caller.clone(), TestProvider::new(), context)
+                .with_require_https(require_https);
+            let credential =
+                PaymentCredential::new(challenge().to_echo(), PaymentPayload::hash("close"));
+
+            let result = client
+                .management(params())
+                .send(&challenge(), &credential)
+                .await;
+
+            assert_eq!(result.is_ok(), sent, "{url} {require_https}");
+            assert_eq!(
+                caller.calls.lock().unwrap().len(),
+                usize::from(sent),
+                "{url}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1968,9 +2086,16 @@ mod tests {
         let provider = TestProvider::new();
         let client = McpClient::new(caller.clone(), provider.clone(), context());
 
-        let result = client.call_tool(params()).await.unwrap();
+        // As in mppx, the push payment's hash comes back to reconcile.
+        let error = client.call_tool(params()).await.unwrap_err();
 
-        assert_eq!(result["isError"], true);
+        assert!(
+            matches!(
+                error,
+                McpClientError::Payment(MppError::PaymentOutcomeUnknown { .. })
+            ),
+            "{error}"
+        );
         assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
         assert_eq!(caller.calls.lock().unwrap().len(), 2);
     }

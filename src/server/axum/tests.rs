@@ -262,6 +262,31 @@ fn test_payment_problem_new_drops_offers_for_bad_request() {
 }
 
 #[test]
+fn test_rejection_problem_sends_retry_after_when_set() {
+    let pending = MppError::verification_failed("settlement pending")
+        .with_retry_after(std::time::Duration::from_secs(5));
+    let resp =
+        MppChargeRejection::from_error(pending, || Ok(vec![test_challenge()])).into_response();
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
+    assert!(resp.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+
+    let internal = MppError::Internal("rpc unavailable".into())
+        .with_retry_after(std::time::Duration::from_secs(30));
+    let resp =
+        MppChargeRejection::from_error(internal, || Ok(vec![test_challenge()])).into_response();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "30");
+
+    let resp =
+        MppChargeRejection::from_error(MppError::verification_failed("amount mismatch"), || {
+            Ok(vec![test_challenge()])
+        })
+        .into_response();
+    assert!(!resp.headers().contains_key(header::RETRY_AFTER));
+}
+
+#[test]
 fn test_rejection_problem_challenges_only_when_paying_again_helps() {
     let cases = [
         (
@@ -1077,6 +1102,57 @@ async fn test_body_extractor_verifies_and_preserves_request_body() {
     assert_eq!(
         seen_verify_body.lock().unwrap().as_deref(),
         Some(br#"{"query":"paid"}"#.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn test_body_extractor_binds_no_digest_without_a_body() {
+    let seen_challenge_body = Arc::new(std::sync::Mutex::new(None));
+    let result = run_body_extractor::<OneCent>(
+        BodyAwareChallenger {
+            seen_challenge_body: seen_challenge_body.clone(),
+            seen_verify_body: Arc::new(std::sync::Mutex::new(None)),
+        },
+        None,
+        "",
+    )
+    .await;
+
+    let challenge = match result.unwrap_err() {
+        MppChargeRejection::Challenge(PaymentRequired(challenge)) => challenge,
+        other => panic!("expected challenge rejection, got {other:?}"),
+    };
+    assert_eq!(challenge.digest, None);
+    assert_eq!(seen_challenge_body.lock().unwrap().as_deref(), None);
+}
+
+#[tokio::test]
+async fn test_body_extractor_checks_an_echoed_digest_against_an_empty_body() {
+    use crate::protocol::core::headers::format_authorization;
+    use crate::protocol::core::{PaymentCredential, PaymentPayload};
+
+    let seen_verify_body = Arc::new(std::sync::Mutex::new(None));
+    let challenger = BodyAwareChallenger {
+        seen_challenge_body: Arc::new(std::sync::Mutex::new(None)),
+        seen_verify_body: seen_verify_body.clone(),
+    };
+    // A Challenge bound to the empty body, as earlier releases issued.
+    let challenge = challenger
+        .challenge_with_body("0.01", ChallengeOptions::default(), b"")
+        .unwrap();
+    let auth = format_authorization(&PaymentCredential::new(
+        challenge.to_echo(),
+        PaymentPayload::hash("0xabc"),
+    ))
+    .unwrap();
+
+    let charge = run_body_extractor::<OneCent>(challenger, Some(&auth), "")
+        .await
+        .unwrap();
+    assert_eq!(charge.receipt.reference, "0xbody-aware");
+    assert_eq!(
+        seen_verify_body.lock().unwrap().as_deref(),
+        Some(b"".as_slice())
     );
 }
 
@@ -1918,6 +1994,103 @@ mod currency_offers {
     }
 }
 
+mod https_only {
+    use super::*;
+
+    /// [`MockChallenger`] in HTTPS-only mode.
+    struct HttpsOnly(MockChallenger);
+
+    impl ChargeChallenger for HttpsOnly {
+        fn challenge(
+            &self,
+            amount: &str,
+            options: ChallengeOptions,
+        ) -> Result<PaymentChallenge, String> {
+            self.0.challenge(amount, options)
+        }
+
+        fn verify_payment(
+            &self,
+            credential_str: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Receipt, String>> + Send>>
+        {
+            self.0.verify_payment(credential_str)
+        }
+
+        fn require_https(&self) -> bool {
+            true
+        }
+    }
+
+    async fn run(headers: &[(&str, &str)]) -> Result<MppCharge<OneCent>, MppChargeRejection> {
+        let state: Arc<dyn ChargeChallenger> = Arc::new(HttpsOnly(MockChallenger { accept: true }));
+        let mut builder = http_types::Request::builder().uri("/test");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let (mut parts, _body) = builder.body(()).unwrap().into_parts();
+        MppCharge::<OneCent>::from_request_parts(&mut parts, &state).await
+    }
+
+    #[tokio::test]
+    async fn test_plain_http_is_400_without_challenge() {
+        for headers in [
+            &[("Host", "10.0.0.1:8080")][..],
+            &[
+                ("Host", "api.example.com"),
+                ("Authorization", "Payment abc"),
+            ][..],
+            &[("Host", "localhost"), ("X-Forwarded-Proto", "http")][..],
+        ] {
+            let response = run(headers).await.unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body["type"].as_str().unwrap().ends_with("/bad-request"));
+            assert!(body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Payment requires HTTPS"));
+        }
+    }
+
+    /// An origin-form request over a TLS connection the server terminates
+    /// itself, marked with `Tls`, gets a Challenge.
+    #[tokio::test]
+    async fn test_tls_marker_gets_a_challenge() {
+        let state: Arc<dyn ChargeChallenger> = Arc::new(HttpsOnly(MockChallenger { accept: true }));
+        let (mut parts, _body) = http_types::Request::builder()
+            .uri("/test")
+            .header("Host", "api.example.com")
+            .extension(crate::https::Tls)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let response = MppCharge::<OneCent>::from_request_parts(&mut parts, &state)
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+    }
+
+    #[tokio::test]
+    async fn test_https_and_loopback_get_a_challenge() {
+        for headers in [
+            &[("Host", "127.0.0.1:8080")][..],
+            &[("Host", "10.0.0.1"), ("X-Forwarded-Proto", "https")][..],
+        ] {
+            let response = run(headers).await.unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+            assert!(response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+        }
+    }
+}
+
 mod core_spec_credentials {
     use super::*;
 
@@ -1975,4 +2148,87 @@ mod core_spec_credentials {
             assert_eq!(body["title"], "Payment Required");
         }
     }
+}
+
+#[test]
+fn test_route_binding_accepts_either_spelling_of_the_same_digest() {
+    use crate::protocol::core::headers::format_authorization;
+    use crate::protocol::core::{PaymentCredential, PaymentPayload};
+
+    let scope = serde_json::json!("GET /paid");
+    let challenge_with = |digest: String| {
+        let mut challenge = PaymentChallenge::new(
+            "mock-id",
+            "mock-realm",
+            "tempo",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "10000",
+                "_mppx_scope": scope,
+            }))
+            .unwrap(),
+        );
+        challenge.digest = Some(digest);
+        challenge
+    };
+    let body = b"{\"query\":\"paid\"}";
+    let current = crate::body_digest::compute(body);
+    // The bare spelling an earlier release issued for the same body.
+    let bare = format!(
+        "sha-256={}",
+        current
+            .strip_prefix("sha-256=:")
+            .unwrap()
+            .strip_suffix(':')
+            .unwrap()
+    );
+    let credential = PaymentCredential::new(
+        challenge_with(bare).to_echo(),
+        PaymentPayload::hash("0xabc"),
+    );
+    let auth = format_authorization(&credential).unwrap();
+
+    assert_eq!(
+        check_route_binding(&auth, &scope, Ok(challenge_with(current))),
+        Ok(())
+    );
+    assert!(check_route_binding(
+        &auth,
+        &scope,
+        Ok(challenge_with(crate::body_digest::compute(b"other")))
+    )
+    .is_err());
+}
+
+#[test]
+fn test_route_binding_compares_unrecognized_digests_as_written() {
+    use crate::protocol::core::headers::format_authorization;
+    use crate::protocol::core::{PaymentCredential, PaymentPayload};
+
+    let scope = serde_json::json!("GET /paid");
+    let challenge_with = |digest: &str| {
+        let mut challenge = PaymentChallenge::new(
+            "mock-id",
+            "mock-realm",
+            "tempo",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "10000",
+                "_mppx_scope": scope,
+            }))
+            .unwrap(),
+        );
+        challenge.digest = Some(digest.to_string());
+        challenge
+    };
+    let credential = PaymentCredential::new(
+        challenge_with("sha-256=:=:").to_echo(),
+        PaymentPayload::hash("0xabc"),
+    );
+    let auth = format_authorization(&credential).unwrap();
+    assert_eq!(
+        check_route_binding(&auth, &scope, Ok(challenge_with("sha-256=:=:"))),
+        Ok(())
+    );
+    assert!(check_route_binding(&auth, &scope, Ok(challenge_with("sha-256=:==:"))).is_err());
 }

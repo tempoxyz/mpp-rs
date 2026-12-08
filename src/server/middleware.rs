@@ -118,6 +118,14 @@ pub trait PaymentVerifier: Send + Sync + 'static {
     fn credential_header(&self) -> &str {
         header::AUTHORIZATION.as_str()
     }
+
+    /// Whether the layers answer a request that did not arrive over HTTPS
+    /// with `400` instead of a Challenge or a verification; see
+    /// [`crate::https`]. Defaults to the `MPP_REQUIRE_HTTPS` environment
+    /// variable; [`ChargeVerifier`] follows its `Mpp`.
+    fn require_https(&self) -> bool {
+        crate::https::required()
+    }
 }
 
 // ==================== FnVerifier ====================
@@ -306,6 +314,11 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         Box::pin(async move {
+            if verifier.require_https()
+                && !crate::https::allows_http_request(req.uri(), req.headers(), req.extensions())
+            {
+                return Ok(https_refusal());
+            }
             // Extract the Payment credential from the header selected by the challenge.
             let auth_header =
                 crate::server::credential_from_headers(req.headers(), verifier.credential_header());
@@ -353,6 +366,9 @@ const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 ///
 /// The request body is buffered, used for body-digest challenge/verification,
 /// and then replayed to the inner service as `http_body_util::Full<Bytes>`.
+/// A request without a body binds no digest: it gets the verifier's unbound
+/// Challenge and is verified without a body, unless its Credential echoes a
+/// digest, which must match the empty body.
 ///
 /// Buffering happens before any payment is made, so bodies larger than
 /// [`max_body_bytes`](Self::max_body_bytes) (2 MiB by default) are rejected
@@ -462,6 +478,11 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         Box::pin(async move {
+            if verifier.require_https()
+                && !crate::https::allows_http_request(req.uri(), req.headers(), req.extensions())
+            {
+                return Ok(https_refusal());
+            }
             let (parts, body) = req.into_parts();
             let body =
                 http_body_util::Limited::new(body.map_err(|e| e.to_string()), max_body_bytes);
@@ -487,12 +508,19 @@ where
                 verifier.credential_header(),
             );
 
+            // A request without a body binds no digest, as mppx's `digest` route option does.
+            let bound = (!body.is_empty()).then_some(&body[..]);
+            let challenge_for = |bound: Option<&[u8]>| match bound {
+                Some(body) => verifier.challenge_with_body(body),
+                None => verifier.challenge(),
+            };
+
             let credential = match auth_header {
                 // More than one Payment credential: 400 without a challenge.
                 Err(error) => return Ok(rejection_response(&error, || Err(String::new()))),
                 Ok(Some(c)) => c,
                 Ok(None) => {
-                    let challenge = match verifier.challenge_with_body(&body) {
+                    let challenge = match challenge_for(bound) {
                         Ok(c) => c,
                         Err(e) => {
                             return Ok(error_response(
@@ -505,12 +533,12 @@ where
                 }
             };
 
-            let receipt_header = match verifier.verify_credential(&credential, Some(&body)).await {
+            let verified_body = crate::server::verified_body(&credential, &body);
+            let receipt_header = match verifier.verify_credential(&credential, verified_body).await
+            {
                 Ok(r) => r,
                 Err(error) => {
-                    return Ok(rejection_response(&error, || {
-                        verifier.challenge_with_body(&body)
-                    }));
+                    return Ok(rejection_response(&error, || challenge_for(bound)));
                 }
             };
 
@@ -598,13 +626,37 @@ fn internal_error_response<B: Default>() -> Response<B> {
     resp
 }
 
+/// The `400` `bad-request` HTTPS-only mode answers, with no Challenge.
+fn https_refusal<B: Default>() -> Response<B> {
+    rejection_response(
+        &MppError::BadRequest(Some(crate::https::HTTPS_REQUIRED_REASON.to_string())),
+        || Err(String::new()),
+    )
+}
+
 /// Build the response for a credential that failed with `error`.
 ///
 /// A payment problem is answered with its status and the fresh challenge
 /// from `challenge` so the client can retry. A server-side failure is
 /// answered with `500`, and a `403` or a `bad-request` (more than one
 /// credential) with its status, all without a challenge.
+///
+/// An error that sets [`MppError::with_retry_after`] also gets a
+/// `Retry-After` header, as mppx's HTTP transport sends.
 fn rejection_response<B: Default>(
+    error: &MppError,
+    challenge: impl FnOnce() -> Result<String, String>,
+) -> Response<B> {
+    let mut response = rejection_without_retry_after(error, challenge);
+    if let Some(seconds) = error.retry_after() {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
+}
+
+fn rejection_without_retry_after<B: Default>(
     error: &MppError,
     challenge: impl FnOnce() -> Result<String, String>,
 ) -> Response<B> {
@@ -614,7 +666,9 @@ fn rejection_response<B: Default>(
     let status = StatusCode::from_u16(error.to_problem_details(None).status)
         .unwrap_or(StatusCode::PAYMENT_REQUIRED);
     // More than one credential is a bad request, answered without a challenge.
-    if status == StatusCode::FORBIDDEN || matches!(error, MppError::BadRequest(_)) {
+    if status == StatusCode::FORBIDDEN
+        || matches!(error.without_retry_after(), MppError::BadRequest(_))
+    {
         let mut resp = error_response(status, "");
         resp.extensions_mut()
             .insert(ProblemDetails(error.to_problem_details(None)));
@@ -647,6 +701,8 @@ pub struct ChargeVerifier {
     challenge_with_body_fn: Box<dyn Fn(&[u8]) -> Result<String, String> + Send + Sync>,
     /// HTTP field containing the Payment credential.
     credential_header: String,
+    /// Whether HTTPS-only mode is on for the `Mpp` it wraps.
+    require_https: bool,
     /// Shared mpp instance for verification (type-erased).
     verify_fn: Box<
         dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<String, MppError>> + Send>>
@@ -700,6 +756,10 @@ impl PaymentVerifier for ChargeVerifier {
 
     fn credential_header(&self) -> &str {
         &self.credential_header
+    }
+
+    fn require_https(&self) -> bool {
+        self.require_https
     }
 }
 
@@ -802,6 +862,7 @@ impl PaymentLayer<ChargeVerifier> {
             challenge_fn,
             challenge_with_body_fn,
             credential_header: mpp.credential_header().to_string(),
+            require_https: mpp.require_https(),
             verify_fn,
             verify_with_body_fn,
         }))
@@ -1129,6 +1190,32 @@ mod tests {
     }
 
     #[test]
+    fn test_rejection_sends_retry_after_when_set() {
+        let challenge = || {
+            Ok(
+                r#"Payment id="x", realm="r", method="tempo", intent="charge", request="e30""#
+                    .to_string(),
+            )
+        };
+        let pending = MppError::verification_failed("settlement pending")
+            .with_retry_after(std::time::Duration::from_secs(5));
+        let resp: Response<()> = rejection_response(&pending, challenge);
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
+        assert!(resp.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+
+        let internal = MppError::Internal("rpc unavailable".into())
+            .with_retry_after(std::time::Duration::from_secs(30));
+        let resp: Response<()> = rejection_response(&internal, challenge);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "30");
+
+        let plain = MppError::verification_failed("amount mismatch");
+        let resp: Response<()> = rejection_response(&plain, challenge);
+        assert!(!resp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[test]
     fn test_bad_request_returns_400_without_challenge() {
         let error = MppError::bad_request("more than one Payment credential in the request");
         let resp: Response<()> = rejection_response(&error, || {
@@ -1317,6 +1404,58 @@ mod tests {
             verify_body.lock().unwrap().as_deref(),
             Some(br#"{"query":"paid"}"#.as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn test_body_service_binds_no_digest_without_a_body() {
+        use tower_service::Service;
+
+        let challenge_body = Arc::new(std::sync::Mutex::new(None));
+        let layer = PaymentBodyLayer::new(BodyAwareVerifier {
+            challenge_body: challenge_body.clone(),
+            verify_body: Arc::new(std::sync::Mutex::new(None)),
+        });
+        let mut svc = layer.layer(BodyEchoService);
+
+        let req = Request::builder()
+            .uri("/premium")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+
+        let resp = svc.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE_HEADER).unwrap(),
+            "Payment id=\"legacy\""
+        );
+        assert_eq!(challenge_body.lock().unwrap().as_deref(), None);
+    }
+
+    #[tokio::test]
+    async fn test_body_service_verifies_without_a_body_unbound() {
+        use tower_service::Service;
+
+        let verify_body = Arc::new(std::sync::Mutex::new(None));
+        let layer = PaymentBodyLayer::new(BodyAwareVerifier {
+            challenge_body: Arc::new(std::sync::Mutex::new(None)),
+            verify_body: verify_body.clone(),
+        });
+        let mut svc = layer.layer(BodyEchoService);
+
+        let req = Request::builder()
+            .uri("/premium")
+            .header(header::AUTHORIZATION, "Payment eyJmYWtlIjp0cnVlfQ")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+
+        // The unbound verifier runs (this mock rejects), and the retry Challenge binds no body.
+        let resp = svc.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE_HEADER).unwrap(),
+            "Payment id=\"legacy\""
+        );
+        assert_eq!(verify_body.lock().unwrap().as_deref(), None);
     }
 
     fn body_aware_layer() -> PaymentBodyLayer<BodyAwareVerifier> {
@@ -1863,6 +2002,40 @@ mod tests {
                 .all(|c| c.digest.as_deref() == Some(digest.as_str())));
         }
 
+        /// A Credential on an empty body that echoes a digest is checked
+        /// against the empty body, so a Challenge bound to the empty body
+        /// (as earlier releases issued) still verifies.
+        #[tokio::test]
+        async fn test_body_layer_checks_an_echoed_digest_against_an_empty_body() {
+            let layer = PaymentBodyLayer::charge(&create_mpp_with_mock(), "0.10").unwrap();
+            let status_for = |challenge: String| {
+                let mut svc = layer.layer(BodyEchoService);
+                async move {
+                    let challenge = parse_www_authenticate(&challenge).unwrap();
+                    let credential = PaymentCredential::new(
+                        challenge.to_echo(),
+                        PaymentPayload::hash("0xdeadbeef"),
+                    );
+                    let req = Request::builder()
+                        .uri("/premium")
+                        .header(
+                            header::AUTHORIZATION,
+                            format_authorization(&credential).unwrap(),
+                        )
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .unwrap();
+                    svc.call(req).await.unwrap().status()
+                }
+            };
+
+            let unbound = layer.verifier.challenge().unwrap();
+            assert_eq!(status_for(unbound).await, StatusCode::OK);
+            let empty_bound = layer.verifier.challenge_with_body(b"").unwrap();
+            assert_eq!(status_for(empty_bound).await, StatusCode::OK);
+            let other_bound = layer.verifier.challenge_with_body(b"{}").unwrap();
+            assert_eq!(status_for(other_bound).await, StatusCode::PAYMENT_REQUIRED);
+        }
+
         #[tokio::test]
         async fn test_garbage_authorization_returns_402() {
             let mpp = create_mpp_with_mock();
@@ -1878,5 +2051,52 @@ mod tests {
 
             assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
         }
+    }
+
+    /// HTTPS-only mode refuses an origin-form request with a non-loopback
+    /// Host, and allows it when the TLS acceptor marked it with `Tls`.
+    #[tokio::test]
+    async fn test_https_only_reads_tls_marker() {
+        use tower_service::Service;
+
+        #[derive(Clone)]
+        struct HttpsOnly(MockVerifier);
+
+        impl PaymentVerifier for HttpsOnly {
+            fn challenge(&self) -> Result<String, String> {
+                self.0.challenge()
+            }
+
+            fn verify(
+                &self,
+                credential: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+                self.0.verify(credential)
+            }
+
+            fn require_https(&self) -> bool {
+                true
+            }
+        }
+
+        let layer = PaymentLayer::new(HttpsOnly(MockVerifier {
+            challenge_value: "Payment id=\"challenge\"".to_string(),
+            accept: true,
+        }));
+        let mut svc = layer.layer(StatusService(StatusCode::OK));
+        let request = |tls: bool| {
+            let mut builder = Request::builder()
+                .uri("/premium")
+                .header("host", "api.example.com");
+            if tls {
+                builder = builder.extension(crate::https::Tls);
+            }
+            builder.body(()).unwrap()
+        };
+        let resp = svc.call(request(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!resp.headers().contains_key(header::WWW_AUTHENTICATE));
+        let resp = svc.call(request(true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
     }
 }

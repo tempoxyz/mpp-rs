@@ -238,6 +238,7 @@ pub struct MppWsConnect<P, V = NoVoucher> {
     keepalive_interval: Duration,
     handshake_timeout: Duration,
     max_payments: usize,
+    require_https: Option<bool>,
     payment_provider: P,
     voucher_provider: V,
     receipt_tx: watch::Sender<Option<Receipt>>,
@@ -296,6 +297,7 @@ impl<P> MppWsConnect<P, NoVoucher> {
             keepalive_interval: Duration::from_secs(DEFAULT_KEEPALIVE_SECS),
             handshake_timeout: Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS),
             max_payments: DEFAULT_MAX_PAYMENT_RETRIES,
+            require_https: None,
             payment_provider,
             voucher_provider: NoVoucher,
             receipt_tx,
@@ -364,6 +366,15 @@ impl<P, V> MppWsConnect<P, V> {
         self
     }
 
+    /// Turns HTTPS-only mode on or off, as the HTTP payment flow does: the
+    /// connector then refuses to connect to a plain `ws:` URL outside
+    /// loopback, so no Challenge is paid over it. Defaults to the
+    /// `MPP_REQUIRE_HTTPS` environment variable; see [`mpp::https`].
+    pub const fn with_require_https(mut self, enabled: bool) -> Self {
+        self.require_https = Some(enabled);
+        self
+    }
+
     /// Plug in a [`VoucherProvider`] for streaming/session intents.
     pub fn with_voucher_provider<V2: VoucherProvider>(
         self,
@@ -378,6 +389,7 @@ impl<P, V> MppWsConnect<P, V> {
             keepalive_interval: self.keepalive_interval,
             handshake_timeout: self.handshake_timeout,
             max_payments: self.max_payments,
+            require_https: self.require_https,
             payment_provider: self.payment_provider,
             voucher_provider,
             receipt_tx: self.receipt_tx,
@@ -439,8 +451,17 @@ where
             .clone()
             .into_client_request()
             .map_err(TransportErrorKind::custom)?;
+        let url = Url::parse(&self.url).map_err(TransportErrorKind::custom)?;
+        if self.require_https.unwrap_or_else(mpp::https::required)
+            && !mpp::https::allows_url(url.scheme(), url.host_str())
+        {
+            return Err(TransportErrorKind::non_retryable_str(&format!(
+                "Refusing to send a payment credential to {}: HTTPS is required.",
+                url.origin().ascii_serialization()
+            )));
+        }
         let payment_context = PaymentContext {
-            url: Url::parse(&self.url).map_err(TransportErrorKind::custom)?,
+            url,
             headers: request.headers().clone(),
             http_client: None,
         };

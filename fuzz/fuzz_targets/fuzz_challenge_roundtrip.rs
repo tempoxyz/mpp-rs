@@ -1,7 +1,8 @@
 //! Format → parse round trip over structured challenges.
 //!
 //! - The formatter accepts exactly the challenges whose `id` and bound
-//!   fields have their wire form and whose `header` can be emitted.
+//!   fields have their wire form, whose `header` can be emitted and
+//!   whose `description` holds no control character other than HTAB.
 //! - Formatted headers are printable ASCII, so they survive any HTTP stack.
 //! - Every challenge the formatter accepts parses back field for field, but
 //!   for `description` characters written as `\uXXXX`, which read back as

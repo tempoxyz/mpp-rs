@@ -74,6 +74,37 @@ pub trait Store: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
         self.put_if_absent(key, value)
     }
+
+    /// Put a value by key that expires after `ttl`, as mppx's `Store.put` with `ttlMs`.
+    ///
+    /// Once the value expires, [`get`](Self::get) returns `None` and the atomic methods
+    /// see the key as absent. A later `put`, `put_with_ttl` or `compare_exchange` of the
+    /// key replaces the value and its expiry. `ttl` must be greater than zero.
+    ///
+    /// [`MemoryStore`] and [`SqlStore`] honor the expiry. Backends without TTL support,
+    /// including [`FileStore`], keep the value permanently through [`put`](Self::put),
+    /// as mppx stores whose `put` ignores `ttlMs` do.
+    fn put_with_ttl(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        ttl: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        if let Err(error) = validate_ttl(ttl) {
+            return Box::pin(async move { Err(error) });
+        }
+        self.put(key, value)
+    }
+}
+
+/// Rejects a zero `ttl` for [`Store::put_with_ttl`], as mppx rejects a `ttlMs` that is not positive.
+pub(crate) fn validate_ttl(ttl: std::time::Duration) -> Result<(), StoreError> {
+    if ttl.is_zero() {
+        return Err(StoreError::Internal(
+            "Store::put_with_ttl: `ttl` must be greater than zero".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "sql-store")]
@@ -296,6 +327,32 @@ impl Store for MemoryStore {
             }
             data.insert_until(key, serialized, Some(deadline));
             Ok(true)
+        })
+    }
+
+    fn put_with_ttl(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        ttl: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            validate_ttl(ttl)?;
+            let serialized = serde_json::to_string(&value)
+                .map_err(|e| StoreError::Serialization(e.to_string()))?;
+            let deadline = std::time::SystemTime::now()
+                .checked_add(ttl)
+                .ok_or_else(|| StoreError::Internal("value lifetime exceeds clock range".into()))?;
+            let mut data = self.lock();
+            let already_expiring = matches!(data.values.get(&key), Some((_, Some(_))));
+            if !already_expiring && data.expirations.len() >= self.expiring_capacity {
+                return Err(StoreError::Internal(
+                    "live replay reservation capacity reached".into(),
+                ));
+            }
+            data.insert_until(key, serialized, Some(deadline));
+            Ok(())
         })
     }
 }
@@ -705,6 +762,71 @@ mod tests {
         data.expire(SystemTime::now() + Duration::from_secs(20));
         assert!(data.values.is_empty());
         assert!(data.expirations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn put_with_ttl_expires_and_a_later_put_replaces_the_expiry() {
+        use std::time::{Duration, SystemTime};
+        let store = MemoryStore::new();
+        store
+            .put_with_ttl("k", serde_json::json!({"n": 1}), Duration::from_secs(10))
+            .await
+            .unwrap();
+        store
+            .put_with_ttl("replaced", serde_json::json!(1), Duration::from_secs(10))
+            .await
+            .unwrap();
+        store.put("replaced", serde_json::json!(2)).await.unwrap();
+        assert_eq!(
+            store.get("k").await.unwrap(),
+            Some(serde_json::json!({"n": 1}))
+        );
+        // A live value blocks an insert; an expired one does not.
+        assert!(!store
+            .put_if_absent("k", serde_json::json!(2))
+            .await
+            .unwrap());
+        store
+            .data
+            .lock()
+            .unwrap()
+            .expire(SystemTime::now() + Duration::from_secs(20));
+        assert_eq!(store.get("k").await.unwrap(), None);
+        assert_eq!(
+            store.get("replaced").await.unwrap(),
+            Some(serde_json::json!(2))
+        );
+        assert!(store
+            .put_if_absent("k", serde_json::json!(2))
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn put_with_ttl_rejects_a_zero_ttl() {
+        let store = MemoryStore::new();
+        let error = store
+            .put_with_ttl("k", serde_json::json!(1), std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("`ttl` must be"), "{error}");
+        assert_eq!(store.get("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn put_with_ttl_keeps_the_value_on_stores_without_ttl_support() {
+        let dir = std::env::temp_dir().join(format!("mpp-put-ttl-{}", std::process::id()));
+        let store = FileStore::new(&dir).unwrap();
+        store
+            .put_with_ttl(
+                "k",
+                serde_json::json!(1),
+                std::time::Duration::from_millis(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get("k").await.unwrap(), Some(serde_json::json!(1)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

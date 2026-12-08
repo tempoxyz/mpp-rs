@@ -152,6 +152,13 @@ where
     ) -> Result<TempoSessionMethodDetails, VerificationError> {
         use super::session::TempoSessionExt;
 
+        // Only absent methodDetails fall back to the configured defaults:
+        // present but malformed details are refused, never replaced.
+        if request.method_details.is_some() {
+            return request.tempo_session_details().map_err(|e| {
+                VerificationError::invalid_challenge(format!("Invalid session methodDetails: {e}"))
+            });
+        }
         match request.tempo_session_details() {
             Ok(details) => Ok(details),
             Err(_) => Ok(TempoSessionMethodDetails {

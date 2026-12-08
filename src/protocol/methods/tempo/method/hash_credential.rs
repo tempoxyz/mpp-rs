@@ -11,6 +11,7 @@ use crate::protocol::core::{ChallengeEcho, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ErrorCode, VerificationError};
 
+use super::super::transfers::sets_server_memo;
 use super::super::zone::IZonePortal;
 use super::super::{proof, TempoChargeExt, METHOD_NAME};
 use super::memo::ChallengeBinding;
@@ -43,13 +44,6 @@ pub(super) fn parse_hash_credential_source(
     Ok(Some(parsed.address))
 }
 
-/// Whether a charge request's `methodDetails` sets a server `memo`.
-fn sets_server_memo(method_details: Option<&serde_json::Value>) -> bool {
-    method_details
-        .and_then(|details| details.get("memo"))
-        .is_some_and(|memo| !memo.is_null())
-}
-
 /// Reject a hash credential for a challenge whose request sets
 /// `methodDetails.memo`, whatever its `supportedModes`.
 ///
@@ -67,6 +61,33 @@ fn ensure_no_server_memo(
     if sets_server_memo(charge.method_details.as_ref()) || sets_server_memo(signed_details) {
         return Err(VerificationError::new(
             "Hash credentials are not supported for a challenge with a memo.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a charge request's `methodDetails` sets `feePayer: true`.
+fn is_fee_sponsored(method_details: Option<&serde_json::Value>) -> bool {
+    method_details
+        .and_then(|details| details.get("feePayer"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Reject a hash credential for a fee-sponsored challenge, whatever its
+/// `supportedModes` (req-tempo-charge-031). Reads the signed Challenge's
+/// request as well as the one being verified, which can differ.
+fn ensure_not_fee_sponsored(
+    charge: &ChargeRequest,
+    challenge: &ChallengeEcho,
+) -> Result<(), VerificationError> {
+    let signed = challenge.request.decode_value().ok();
+    let signed_details = signed
+        .as_ref()
+        .and_then(|request| request.get("methodDetails"));
+    if is_fee_sponsored(charge.method_details.as_ref()) || is_fee_sponsored(signed_details) {
+        return Err(VerificationError::new(
+            "Hash credentials are not supported for a fee-sponsored challenge.",
         ));
     }
     Ok(())
@@ -96,6 +117,7 @@ where
         reserve: bool,
     ) -> Result<(Receipt, Option<Address>), VerificationError> {
         ensure_no_server_memo(charge, challenge)?;
+        ensure_not_fee_sponsored(charge, challenge)?;
 
         // Validate the source before reserving the hash.
         let source_address = parse_hash_credential_source(source, expected_chain_id)?;
@@ -105,6 +127,51 @@ where
             .map_err(|e| VerificationError::new(format!("Invalid transaction hash: {}", e)))?;
 
         let replay_key = tx_hash_replay_key(hash);
+
+        // A server's `credential_grace` lets a hash Credential arrive after
+        // its challenge expired, but never past the grace, and only for a
+        // challenge carrying the marker this release issues: an earlier
+        // release's marker came with replay claims that ended at the expiry.
+        let expired = super::zone_credential::expired_at(challenge.expires.as_deref())?;
+        if let Some(expires_at) = expired {
+            // As mppx checks the grace once before verifying, only a direct
+            // `verify` checks it here, before any RPC call. `Mpp` already
+            // checked it before `validate` and `broadcast_authenticated`, so a
+            // Credential that expires during their RPC calls is still accepted
+            // when its transaction was mined before the expiry.
+            if reserve && !self.authenticated_expiry {
+                let grace = if crate::protocol::core::expiry_grace::has_hash_expiry_grace(
+                    challenge.opaque.as_ref(),
+                ) {
+                    self.credential_grace
+                } else {
+                    std::time::Duration::ZERO
+                };
+                if time::OffsetDateTime::now_utc() - expires_at >= grace {
+                    return Err(VerificationError::expired(format!(
+                        "Challenge expired at {}",
+                        challenge.expires.as_deref().unwrap_or_default()
+                    )));
+                }
+            }
+            // Accepting a late Credential needs a block lookup: refuse one
+            // whose transaction hash is already claimed before reading the
+            // chain.
+            if let Some(store) = &self.store {
+                if store
+                    .get(&replay_key)
+                    .await
+                    .map_err(|e| {
+                        VerificationError::internal(format!("Failed to check tx hash: {e}"))
+                    })?
+                    .is_some()
+                {
+                    return Err(VerificationError::credential_replayed(
+                        "Transaction hash has already been used.",
+                    ));
+                }
+            }
+        }
 
         let receipt = self
             .provider
@@ -171,6 +238,12 @@ where
             },
             &binding,
         )?;
+
+        // Only a transaction mined before the expiry paid for an expired
+        // challenge.
+        if let Some(expires_at) = expired {
+            self.ensure_settled_before(&receipt, expires_at).await?;
+        }
 
         // The payer is the account the matched transfers debited, not the
         // submitter. Settlement-contract transfers are funded by the

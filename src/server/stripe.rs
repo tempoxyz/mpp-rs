@@ -3,7 +3,13 @@
 use super::mpp::detect_realm;
 
 pub use crate::protocol::methods::stripe::method::ChargeMethod as StripeChargeMethod;
-pub use crate::protocol::methods::stripe::{StripeCredentialPayload, StripeMethodDetails};
+pub use crate::protocol::methods::stripe::{
+    ConnectSettlement, StripeCredentialPayload, StripeMethodDetails, TransferData,
+};
+
+use crate::protocol::core::PaymentCredential;
+use crate::protocol::intents::ChargeRequest;
+use crate::protocol::methods::stripe::method::Connect;
 
 /// Configuration for the Stripe payment method.
 ///
@@ -47,8 +53,10 @@ pub struct StripeBuilder {
     pub(crate) request_realm_default: bool,
     pub(crate) trusted_request_hosts: Vec<String>,
     pub(crate) hmac_secret_key: Option<String>,
+    pub(crate) previous_secret_keys: Vec<String>,
     pub(crate) stripe_api_base: Option<String>,
     pub(crate) requires_auth: bool,
+    pub(crate) connect: Option<Connect>,
 }
 
 impl StripeBuilder {
@@ -80,6 +88,22 @@ impl StripeBuilder {
         self
     }
 
+    /// Keep verifying challenges signed with secret keys a rotation retired
+    /// (default: none).
+    ///
+    /// Challenges are issued with [`secret_key`](Self::secret_key) and
+    /// verified against it and these keys, so challenges issued before the
+    /// rotation stay valid until they expire. Each key must be at least 32
+    /// bytes.
+    pub fn previous_secret_keys<I, K>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<String>,
+    {
+        self.previous_secret_keys = keys.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Override the Stripe API base URL (for testing with a mock server).
     pub fn stripe_api_base(mut self, url: &str) -> Self {
         self.stripe_api_base = Some(url.to_string());
@@ -90,6 +114,31 @@ impl StripeBuilder {
     /// remains available for application authentication.
     pub fn requires_auth(mut self, enabled: bool) -> Self {
         self.requires_auth = enabled;
+        self
+    }
+
+    /// Apply this Stripe Connect settlement to every PaymentIntent, as
+    /// mppx's `connect` option does (default: none).
+    ///
+    /// The settlement never appears in the Challenge. Verification rejects
+    /// it before calling Stripe when an account is empty or the application
+    /// fee or transfer amount exceeds the PaymentIntent amount.
+    pub fn connect(mut self, settlement: ConnectSettlement) -> Self {
+        self.connect = Some(Connect::Settlement(settlement));
+        self
+    }
+
+    /// Resolve the Stripe Connect settlement for each Credential from the
+    /// Credential and the route's request, as mppx's `connect` resolver
+    /// does. The resolver returns a future, so it can look the account up
+    /// without blocking; `None` creates the PaymentIntent without Connect
+    /// parameters.
+    pub fn connect_resolver<F, Fut>(mut self, resolve: F) -> Self
+    where
+        F: Fn(&PaymentCredential, &ChargeRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<ConnectSettlement>> + Send + 'static,
+    {
+        self.connect = Some(Connect::resolver(resolve));
         self
     }
 }
@@ -129,7 +178,9 @@ pub fn stripe(config: StripeConfig<'_>) -> StripeBuilder {
         request_realm_default: super::mpp::request_realm_default(),
         trusted_request_hosts: Vec::new(),
         hmac_secret_key: None,
+        previous_secret_keys: Vec::new(),
         stripe_api_base: None,
         requires_auth: false,
+        connect: None,
     }
 }

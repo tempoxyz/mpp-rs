@@ -2,8 +2,9 @@
 //!
 //! - `format_authorization` output is a single `Payment <base64url>` token,
 //!   and it fails only for an echoed `header` that cannot be emitted.
-//! - Every credential whose challenge echo is well formed parses back field
-//!   for field, also when other schemes share the header field.
+//! - Every credential whose challenge echo is well formed and whose payload
+//!   is a JSON object parses back field for field, also when other schemes
+//!   share the header field. A payload of any other JSON type is rejected.
 //! - Charge payloads keep their type and data.
 
 #![no_main]
@@ -56,6 +57,8 @@ fuzz_target!(|input: Input| {
         _ => unreachable!(),
     };
     credential.source = input.source.clone();
+    // mppx rejects a credential whose payload is not a JSON object.
+    let object_payload = credential.payload.is_object();
 
     // Only a `header` that cannot be emitted fails to format.
     let formatted = match format_authorization(&credential) {
@@ -85,6 +88,7 @@ fuzz_target!(|input: Input| {
         Err(error) => {
             assert!(
                 !well_formed
+                    || !object_payload
                     || !has_supported_header(credential.challenge.header.as_deref())
                     || header.len() > 64 * 1024,
                 "{error}: {credential:?}"
@@ -92,7 +96,7 @@ fuzz_target!(|input: Input| {
             return;
         }
     };
-    assert!(well_formed, "parsed {credential:?}");
+    assert!(well_formed && object_payload, "parsed {credential:?}");
     credential.challenge.header = wire_header(credential.challenge.header.as_deref());
     assert_same(&parsed, &credential);
 

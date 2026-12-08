@@ -39,6 +39,7 @@ pub struct TempoBuilder {
     pub(crate) request_realm_default: bool,
     pub(crate) trusted_request_hosts: Vec<String>,
     pub(crate) secret_key: Option<String>,
+    pub(crate) previous_secret_keys: Vec<String>,
     pub(crate) decimals: u32,
     pub(crate) fee_payer: Option<bool>,
     pub(crate) machine_token_enabled: bool,
@@ -54,6 +55,7 @@ pub struct TempoBuilder {
     pub(crate) relay: Option<TempoRelayConfig>,
     pub(crate) requires_auth: bool,
     pub(crate) zones: Option<crate::protocol::methods::tempo::zone::Zones>,
+    pub(crate) credential_grace: Option<std::time::Duration>,
     pub(crate) zone_credential_grace: std::time::Duration,
 }
 
@@ -126,6 +128,22 @@ impl TempoBuilder {
     /// rejects shorter keys.
     pub fn secret_key(mut self, key: &str) -> Self {
         self.secret_key = Some(key.to_string());
+        self
+    }
+
+    /// Keep verifying challenges signed with secret keys a rotation retired
+    /// (default: none).
+    ///
+    /// Challenges are issued with [`secret_key`](Self::secret_key) and
+    /// verified against it and these keys, so challenges issued before the
+    /// rotation stay valid until they expire. Each key must be at least 32
+    /// bytes.
+    pub fn previous_secret_keys<I, K>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<String>,
+    {
+        self.previous_secret_keys = keys.into_iter().map(Into::into).collect();
         self
     }
 
@@ -281,23 +299,48 @@ impl TempoBuilder {
         self
     }
 
-    /// How long after its challenge expires a `zone` Credential is still
-    /// accepted, as mppx's `zoneCredentialGraceMs`. Defaults to zero.
+    /// How long after its challenge expires a `hash` or `zone` Credential is
+    /// still accepted, as mppx's `credentialGraceMs`. Defaults to zero.
     ///
-    /// A Zone withdrawal can settle on Tempo shortly before its challenge
-    /// expires and reach the server only after. Within the grace, a `zone`
-    /// Credential for an expired challenge is accepted when its settlement's
-    /// block is older than the expiry; every other Credential type gets no
-    /// grace. [`Mpp::create()`](super::Mpp::create) rejects a grace above
-    /// [`MAX_ZONE_CREDENTIAL_GRACE`](crate::protocol::methods::tempo::zone::MAX_ZONE_CREDENTIAL_GRACE).
+    /// A push transaction or Zone withdrawal can settle on Tempo shortly
+    /// before its challenge expires and reach the server only after. Within
+    /// the grace, such a Credential for an expired challenge is accepted when
+    /// its transaction's block is older than the expiry, so the payer redeems
+    /// it on retry instead of paying again; every other Credential type gets
+    /// no grace. [`Mpp::create()`](super::Mpp::create) rejects a grace above
+    /// [`MAX_ZONE_CREDENTIAL_GRACE`](crate::protocol::methods::tempo::zone::MAX_ZONE_CREDENTIAL_GRACE)
+    /// or one combined with a relay.
+    ///
+    /// Only a challenge issued while the grace is on gets it: issuance marks
+    /// it in its HMAC-bound `opaque` (`_mppx_expiry_grace`). A `hash`
+    /// Credential gets none for a challenge marked by an earlier release,
+    /// which records a redeemed transaction hash only until the expiry. Enable
+    /// it once no earlier release verifies credentials from the same store.
     ///
     /// The grace marker is a key of the challenge's `opaque` object, so a
     /// route `opaque` pinned with [`Mpp::with_opaque`](super::Mpp::with_opaque)
     /// must be a JSON object for the grace to apply; any other value is issued
     /// unchanged and its challenges get no grace.
+    pub fn credential_grace(mut self, grace: std::time::Duration) -> Self {
+        self.credential_grace = Some(grace);
+        self
+    }
+
+    /// Deprecated alias of [`credential_grace`](Self::credential_grace), which
+    /// now covers `hash` Credentials too, as mppx's deprecated
+    /// `zoneCredentialGraceMs`. [`credential_grace`](Self::credential_grace)
+    /// wins when both are set.
+    #[deprecated(note = "use `credential_grace`, which also covers `hash` Credentials")]
     pub fn zone_credential_grace(mut self, grace: std::time::Duration) -> Self {
         self.zone_credential_grace = grace;
         self
+    }
+
+    /// The configured grace: [`credential_grace`](Self::credential_grace) when
+    /// set, else the deprecated
+    /// [`zone_credential_grace`](Self::zone_credential_grace).
+    pub(crate) fn resolved_credential_grace(&self) -> std::time::Duration {
+        self.credential_grace.unwrap_or(self.zone_credential_grace)
     }
 }
 
@@ -372,6 +415,7 @@ pub fn tempo(config: TempoConfig<'_>) -> TempoBuilder {
         request_realm_default: super::mpp::request_realm_default(),
         trusted_request_hosts: Vec::new(),
         secret_key: None,
+        previous_secret_keys: Vec::new(),
         decimals: 6,
         fee_payer: None,
         machine_token_enabled: false,
@@ -387,6 +431,7 @@ pub fn tempo(config: TempoConfig<'_>) -> TempoBuilder {
         relay: None,
         requires_auth: false,
         zones: None,
+        credential_grace: None,
         zone_credential_grace: std::time::Duration::ZERO,
     }
 }
