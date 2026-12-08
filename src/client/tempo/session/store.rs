@@ -311,6 +311,27 @@ pub fn origin_channel_key(key: &str, origin: &str) -> String {
     format!("{key}@{origin}")
 }
 
+/// Storage key for a payment scope partitioned by payer and effective voucher
+/// signing authority.
+pub(crate) fn wallet_channel_key(key: &str, payer: Address, authorized_signer: Address) -> String {
+    format!("{key}#{payer:#x}:{authorized_signer:#x}")
+}
+
+fn entry_matches_wallet(entry: &StoredChannelEntry, payer: Address, authority: Address) -> bool {
+    let Ok(entry_payer) = entry.descriptor.payer.parse::<Address>() else {
+        return false;
+    };
+    let Ok(raw_authority) = entry.descriptor.authorized_signer.parse::<Address>() else {
+        return false;
+    };
+    let entry_authority = if raw_authority == Address::ZERO {
+        entry_payer
+    } else {
+        raw_authority
+    };
+    entry_payer == payer && entry_authority == authority
+}
+
 /// A session provider's view of its channel store, confined to one
 /// namespace: the provider's HTTP origin once it is bound to one, or the
 /// namespace of channels without an origin while it is not.
@@ -329,6 +350,9 @@ pub fn origin_channel_key(key: &str, origin: &str) -> String {
 pub(crate) struct OriginBoundChannelStore {
     inner: Arc<dyn ChannelStore>,
     origin: Arc<Mutex<Option<String>>>,
+    /// Optional wallet scope `(payer, effective_authorized_signer)` so multiple
+    /// wallets sharing one durable store never overwrite each other's channels.
+    wallet: Option<(Address, Address)>,
     /// The namespace each channel this provider read, wrote or opened
     /// belongs to.
     claims: Mutex<HashMap<B256, Option<String>>>,
@@ -345,6 +369,29 @@ impl OriginBoundChannelStore {
         Self {
             inner,
             origin,
+            wallet: None,
+            claims: Mutex::default(),
+        }
+    }
+
+    /// A wallet-scoped view of `inner` for `(payer, effective_authorized_signer)`.
+    pub(crate) fn with_wallet(
+        inner: Arc<dyn ChannelStore>,
+        origin: Arc<Mutex<Option<String>>>,
+        wallet: (Address, Address),
+    ) -> Self {
+        let mut store = Self::new(inner, origin);
+        store.wallet = Some(wallet);
+        store
+    }
+
+    /// Create a sibling view over the same underlying store and origin for a
+    /// different wallet scope.
+    pub(crate) fn for_wallet(&self, wallet: (Address, Address)) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            origin: self.origin.clone(),
+            wallet: Some(wallet),
             claims: Mutex::default(),
         }
     }
@@ -368,6 +415,45 @@ impl OriginBoundChannelStore {
             }
             _ => key.to_owned(),
         }
+    }
+
+    /// Wallet-partitioned storage location derived from `base`, when this view
+    /// is scoped to a wallet.
+    fn wallet_location(&self, base: &str) -> Option<String> {
+        self.wallet
+            .map(|(payer, authority)| wallet_channel_key(base, payer, authority))
+    }
+
+    /// Choose where to store `entry`, keeping the base scope key for single-wallet
+    /// compatibility and isolating entries in `wallet_location` whenever another
+    /// wallet already occupies `base` (or this wallet already uses `wallet_location`).
+    async fn write_location(
+        &self,
+        base: &str,
+        entry: &StoredChannelEntry,
+        namespace: Option<&str>,
+    ) -> ChannelStoreResult<String> {
+        let Some((payer, authority)) = self.wallet else {
+            return Ok(base.to_owned());
+        };
+        let wallet_at = wallet_channel_key(base, payer, authority);
+        if let Some(current) = self.inner.get(&wallet_at).await? {
+            if current.origin.as_deref() != namespace {
+                return Err(origin_mismatch());
+            }
+            return Ok(wallet_at);
+        }
+        if let Some(current) = self.inner.get(base).await? {
+            if current.origin.as_deref() != namespace {
+                return Err(origin_mismatch());
+            }
+            if current.channel_id != entry.channel_id
+                && !entry_matches_wallet(&current, payer, authority)
+            {
+                return Ok(wallet_at);
+            }
+        }
+        Ok(base.to_owned())
     }
 
     /// Record that `channel_id` belongs to `namespace`, refusing a channel
@@ -410,8 +496,22 @@ impl OriginBoundChannelStore {
         }
         let namespace = self.namespace();
         let own = self.location(key, namespace.as_deref());
+        let wallet_own = self.wallet_location(&own);
         if let Some(stored) = self.inner.find_channel(channel_id).await? {
-            return Ok(stored != own);
+            if wallet_own.as_deref() == Some(stored.as_str()) {
+                return Ok(false);
+            }
+            if stored != own {
+                return Ok(true);
+            }
+            if let Some((payer, authority)) = self.wallet {
+                if let Some(entry) = self.inner.get(&own).await? {
+                    if !entry_matches_wallet(&entry, payer, authority) {
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
         }
         // Without a lookup by channel ID, the namespace without an origin can
         // still be read directly.
@@ -434,8 +534,21 @@ impl OriginBoundChannelStore {
         }
         let namespace = self.namespace();
         let at = self.location(key, namespace.as_deref());
+        if let Some(wallet_at) = self.wallet_location(&at) {
+            if let Some(stored) = self.inner.get(&wallet_at).await? {
+                if stored.channel_id == channel_id && stored.origin == namespace {
+                    self.inner.delete(&wallet_at).await?;
+                }
+            }
+        }
         match self.inner.get(&at).await? {
-            Some(stored) if stored.channel_id == channel_id && stored.origin == namespace => {
+            Some(stored)
+                if stored.channel_id == channel_id
+                    && stored.origin == namespace
+                    && self.wallet.is_none_or(|(payer, authority)| {
+                        entry_matches_wallet(&stored, payer, authority)
+                    }) =>
+            {
                 self.inner.delete(&at).await
             }
             _ => Ok(()),
@@ -460,11 +573,25 @@ impl ChannelStore for OriginBoundChannelStore {
     async fn get(&self, key: &str) -> ChannelStoreResult<Option<StoredChannelEntry>> {
         let namespace = self.namespace();
         let at = self.location(key, namespace.as_deref());
+        if let Some(wallet_at) = self.wallet_location(&at) {
+            if let Some(stored) = self.inner.get(&wallet_at).await? {
+                if stored.origin != namespace {
+                    return Err(origin_mismatch());
+                }
+                self.claim_in(stored.channel_id, namespace.as_deref())?;
+                return Ok(Some(stored));
+            }
+        }
         let Some(stored) = self.inner.get(&at).await? else {
             return Ok(None);
         };
         if stored.origin != namespace {
             return Err(origin_mismatch());
+        }
+        if let Some((payer, authority)) = self.wallet {
+            if !entry_matches_wallet(&stored, payer, authority) {
+                return Ok(None);
+            }
         }
         self.claim_in(stored.channel_id, namespace.as_deref())?;
         Ok(Some(stored))
@@ -482,7 +609,10 @@ impl ChannelStore for OriginBoundChannelStore {
         entry.origin = namespace.clone();
         self.check(entry.channel_id)?;
         let key = entry.key();
-        let at = self.location(&key, namespace.as_deref());
+        let base = self.location(&key, namespace.as_deref());
+        let at = self
+            .write_location(&base, &entry, namespace.as_deref())
+            .await?;
         // A channel lives in exactly one namespace.
         if self
             .inner
@@ -507,7 +637,12 @@ impl ChannelStore for OriginBoundChannelStore {
 
     /// Only [`set`](Self::set) chooses where a provider's channel goes.
     async fn set_at(&self, key: &str, entry: &StoredChannelEntry) -> ChannelStoreResult<()> {
-        if key != entry.key() {
+        let base = entry.key();
+        let matches = key == base
+            || self
+                .wallet_location(&base)
+                .is_some_and(|wallet_key| key == wallet_key);
+        if !matches {
             return Err(ChannelStoreError::InvalidEntry(format!(
                 "session providers choose the key for {key}"
             )));
@@ -524,8 +659,21 @@ impl ChannelStore for OriginBoundChannelStore {
     async fn delete(&self, key: &str) -> ChannelStoreResult<()> {
         let namespace = self.namespace();
         let at = self.location(key, namespace.as_deref());
+        if let Some(wallet_at) = self.wallet_location(&at) {
+            if let Some(stored) = self.inner.get(&wallet_at).await? {
+                if stored.origin == namespace && self.check(stored.channel_id).is_ok() {
+                    self.inner.delete(&wallet_at).await?;
+                }
+            }
+        }
         match self.inner.get(&at).await? {
-            Some(stored) if stored.origin == namespace && self.check(stored.channel_id).is_ok() => {
+            Some(stored)
+                if stored.origin == namespace
+                    && self.check(stored.channel_id).is_ok()
+                    && self.wallet.is_none_or(|(payer, authority)| {
+                        entry_matches_wallet(&stored, payer, authority)
+                    }) =>
+            {
                 self.inner.delete(&at).await
             }
             _ => Ok(()),
@@ -533,6 +681,18 @@ impl ChannelStore for OriginBoundChannelStore {
     }
 
     async fn server_spent(&self, key: &str, channel_id: B256) -> ChannelStoreResult<Option<u128>> {
+        let namespace = self.namespace();
+        let at = self.location(key, namespace.as_deref());
+        if let Some(wallet_at) = self.wallet_location(&at) {
+            if let Some(spent) = self.inner.server_spent(&wallet_at, channel_id).await? {
+                return Ok(Some(spent));
+            }
+        }
+        if at != key {
+            if let Some(spent) = self.inner.server_spent(&at, channel_id).await? {
+                return Ok(Some(spent));
+            }
+        }
         self.inner.server_spent(key, channel_id).await
     }
 
@@ -542,6 +702,30 @@ impl ChannelStore for OriginBoundChannelStore {
         channel_id: B256,
         spent: u128,
     ) -> ChannelStoreResult<()> {
+        let namespace = self.namespace();
+        let at = self.location(key, namespace.as_deref());
+        if let Some(wallet_at) = self.wallet_location(&at) {
+            if self
+                .inner
+                .get(&wallet_at)
+                .await?
+                .is_some_and(|entry| entry.channel_id == channel_id)
+            {
+                return self
+                    .inner
+                    .set_server_spent(&wallet_at, channel_id, spent)
+                    .await;
+            }
+        }
+        if at != key
+            && self
+                .inner
+                .get(&at)
+                .await?
+                .is_some_and(|entry| entry.channel_id == channel_id)
+        {
+            return self.inner.set_server_spent(&at, channel_id, spent).await;
+        }
         self.inner.set_server_spent(key, channel_id, spent).await
     }
 }
