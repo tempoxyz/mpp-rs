@@ -16,6 +16,35 @@ use tempo_alloy::primitives::transaction::{PrimitiveSignature, TempoSignature};
 #[cfg(feature = "tempo")]
 use crate::error::{MppError, Result};
 
+/// Return `signature` with `s` at most half its curve order.
+///
+/// Tempo accepts only low-s secp256k1, P256 and WebAuthn signatures, and the
+/// verifiers here reject the high-s form, but some signers (KMS or HSM
+/// backends) return either. A high `s` becomes the equivalent `n - s`,
+/// flipping the secp256k1 recovery parity, as mppx does.
+#[cfg(feature = "tempo")]
+pub(crate) fn to_low_s(signature: PrimitiveSignature) -> PrimitiveSignature {
+    use tempo_alloy::primitives::transaction::tt_signature::normalize_p256_s;
+
+    match signature {
+        PrimitiveSignature::Secp256k1(signature) => {
+            PrimitiveSignature::Secp256k1(signature.normalized_s())
+        }
+        PrimitiveSignature::P256(mut signature) => {
+            if let Ok(s) = normalize_p256_s(signature.s.as_slice()) {
+                signature.s = s;
+            }
+            PrimitiveSignature::P256(signature)
+        }
+        PrimitiveSignature::WebAuthn(mut signature) => {
+            if let Ok(s) = normalize_p256_s(signature.s.as_slice()) {
+                signature.s = s;
+            }
+            PrimitiveSignature::WebAuthn(signature)
+        }
+    }
+}
+
 /// EIP-712 domain name verified by the precompile.
 pub const PRECOMPILE_DOMAIN_NAME: &str = "TIP20 Channel Reserve";
 
@@ -194,7 +223,7 @@ pub async fn sign_precompile_close_authorization_primitive_with_escrow(
     let signature = signer.sign_hash(&signing_hash).await.map_err(|e| {
         MppError::InvalidSignature(Some(format!("failed to sign close authorization: {e}")))
     })?;
-    Ok(signature.to_bytes())
+    Ok(to_low_s(signature).to_bytes())
 }
 
 /// Sign a TIP-1034 cooperative close authorization with a secp256k1 signer.
@@ -215,7 +244,7 @@ pub async fn sign_precompile_close_authorization_with_escrow(
     let signature = signer.sign_hash(&signing_hash).await.map_err(|e| {
         MppError::InvalidSignature(Some(format!("failed to sign close authorization: {e}")))
     })?;
-    Ok(Bytes::from(signature.as_bytes().to_vec()))
+    Ok(Bytes::from(signature.normalized_s().as_bytes().to_vec()))
 }
 
 /// Sign a TIP-1034 voucher (EIP-712). Returns 65-byte ECDSA signature.
@@ -257,7 +286,7 @@ pub async fn sign_precompile_voucher_with_escrow(
         MppError::InvalidSignature(Some(format!("failed to sign precompile voucher: {e}")))
     })?;
 
-    Ok(Bytes::from(signature.as_bytes().to_vec()))
+    Ok(Bytes::from(signature.normalized_s().as_bytes().to_vec()))
 }
 
 /// Sign a TIP-1034 voucher with a signer that returns a Tempo primitive
@@ -298,7 +327,7 @@ pub async fn sign_precompile_voucher_primitive_with_escrow(
     let signature = signer.sign_hash(&signing_hash).await.map_err(|e| {
         MppError::InvalidSignature(Some(format!("failed to sign precompile voucher: {e}")))
     })?;
-    Ok(signature.to_bytes())
+    Ok(to_low_s(signature).to_bytes())
 }
 
 /// Options for [`verify_precompile_voucher_signature_with`].
@@ -977,6 +1006,193 @@ mod tests {
                 CHAIN
             )
             .unwrap());
+        }
+    }
+
+    #[cfg(feature = "tempo")]
+    mod low_s {
+        use super::super::*;
+        use alloy::primitives::{ChainId, Signature};
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+
+        const SECP256K1_ORDER: U256 = alloy::primitives::uint!(
+            0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
+        );
+
+        /// The high-s twin of a secp256k1 signature: it recovers the same
+        /// signer, but Tempo rejects it.
+        fn high_s(signature: Signature) -> Signature {
+            Signature::new(
+                signature.r(),
+                SECP256K1_ORDER - signature.s(),
+                !signature.v(),
+            )
+        }
+
+        /// A signer that returns the high-s twin of each signature, as some
+        /// KMS backends do.
+        struct HighSSigner(PrivateKeySigner);
+
+        #[async_trait::async_trait]
+        impl Signer for HighSSigner {
+            async fn sign_hash(&self, hash: &B256) -> alloy::signers::Result<Signature> {
+                Ok(high_s(self.0.sign_hash_sync(hash)?))
+            }
+            fn address(&self) -> Address {
+                self.0.address()
+            }
+            fn chain_id(&self) -> Option<ChainId> {
+                None
+            }
+            fn set_chain_id(&mut self, _: Option<ChainId>) {}
+        }
+
+        #[async_trait::async_trait]
+        impl Signer<PrimitiveSignature> for HighSSigner {
+            async fn sign_hash(&self, hash: &B256) -> alloy::signers::Result<PrimitiveSignature> {
+                Ok(PrimitiveSignature::Secp256k1(high_s(
+                    self.0.sign_hash_sync(hash)?,
+                )))
+            }
+            fn address(&self) -> Address {
+                self.0.address()
+            }
+            fn chain_id(&self) -> Option<ChainId> {
+                None
+            }
+            fn set_chain_id(&mut self, _: Option<ChainId>) {}
+        }
+
+        #[tokio::test]
+        async fn signing_normalizes_high_s_signers() {
+            let signer = PrivateKeySigner::random();
+            let high = HighSSigner(signer.clone());
+            let channel_id = B256::repeat_byte(0xab);
+            let escrow = TIP20_CHANNEL_RESERVE_ADDRESS;
+
+            let voucher = sign_precompile_voucher_with_escrow(&high, channel_id, 10, escrow, 4217)
+                .await
+                .unwrap();
+            assert_eq!(
+                voucher,
+                sign_precompile_voucher_with_escrow(&signer, channel_id, 10, escrow, 4217)
+                    .await
+                    .unwrap()
+            );
+            assert!(verify_precompile_voucher_signature(
+                &voucher,
+                signer.address(),
+                channel_id,
+                10,
+                escrow,
+                4217,
+            )
+            .unwrap());
+
+            let primitive =
+                sign_precompile_voucher_primitive_with_escrow(&high, channel_id, 10, escrow, 4217)
+                    .await
+                    .unwrap();
+            assert_eq!(primitive, voucher);
+
+            let close = sign_precompile_close_authorization_with_escrow(
+                &signer, channel_id, 10, escrow, 4217,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                sign_precompile_close_authorization_with_escrow(
+                    &high, channel_id, 10, escrow, 4217
+                )
+                .await
+                .unwrap(),
+                close
+            );
+            assert_eq!(
+                sign_precompile_close_authorization_primitive_with_escrow(
+                    &high, channel_id, 10, escrow, 4217,
+                )
+                .await
+                .unwrap(),
+                close
+            );
+        }
+
+        #[test]
+        fn to_low_s_normalizes_configurable_approvals() {
+            use crate::protocol::methods::tempo::configurable_account::tests::{
+                config, owners, sign,
+            };
+            use crate::protocol::methods::tempo::configurable_account::ConfigurableAccountSignature;
+
+            let keys = owners(2);
+            let cfg = config(&keys, 2);
+            let account = cfg.account_address().unwrap();
+            let inner = B256::repeat_byte(0x42);
+            let signature = sign(&[&keys[0], &keys[1]], account, &cfg, inner);
+            let flipped: Vec<_> = signature
+                .signatures()
+                .iter()
+                .map(|approval| match approval {
+                    PrimitiveSignature::Secp256k1(sig) => {
+                        PrimitiveSignature::Secp256k1(high_s(*sig))
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            let high = ConfigurableAccountSignature::try_new(account, cfg.clone(), flipped.clone())
+                .unwrap();
+            // The high-s twins still recover the owners; only the low-s rule rejects them.
+            assert!(signature.verify_approvals(inner));
+            assert!(!high.verify_approvals(inner));
+
+            let normalized = ConfigurableAccountSignature::try_new(
+                account,
+                cfg,
+                flipped.into_iter().map(to_low_s).collect(),
+            )
+            .unwrap();
+            assert_eq!(normalized.to_bytes(), signature.to_bytes());
+        }
+
+        #[cfg(feature = "client")]
+        #[tokio::test]
+        async fn rejects_high_s_p256_vouchers_and_normalizes_them() {
+            use crate::client::tempo::signing::{P256Jwk, TempoP256Signer};
+            use tempo_alloy::primitives::transaction::tt_signature::P256_ORDER;
+
+            let signer = TempoP256Signer::from_webcrypto_jwk(&P256Jwk {
+                kty: "EC".into(),
+                crv: "P-256".into(),
+                x: "OtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK8".into(),
+                y: "0JYcfjcHWmeRo5xh9WKVsCttJlZ7YV5gqkHuHI6DOI0".into(),
+                d: "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI".into(),
+            })
+            .unwrap();
+            let channel_id = B256::repeat_byte(0xab);
+            let low = sign_precompile_voucher_primitive(&signer, channel_id, 7, 4217)
+                .await
+                .unwrap();
+            let PrimitiveSignature::P256(mut p256) = PrimitiveSignature::from_bytes(&low).unwrap()
+            else {
+                panic!("expected a P256 signature");
+            };
+            p256.s = B256::from(P256_ORDER - U256::from_be_bytes(p256.s.0));
+            let high = PrimitiveSignature::P256(p256);
+            let verify = |signature: &[u8]| {
+                verify_precompile_voucher_signature(
+                    signature,
+                    signer.address(),
+                    channel_id,
+                    7,
+                    TIP20_CHANNEL_RESERVE_ADDRESS,
+                    4217,
+                )
+                .unwrap()
+            };
+            assert!(verify(&low));
+            assert!(!verify(&high.to_bytes()));
+            assert_eq!(to_low_s(high).to_bytes(), low);
         }
     }
 }
