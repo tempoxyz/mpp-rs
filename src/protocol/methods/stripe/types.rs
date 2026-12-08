@@ -32,6 +32,58 @@ pub struct StripeCredentialPayload {
     pub external_id: Option<String>,
 }
 
+/// Server-side Stripe Connect settlement parameters applied to the
+/// PaymentIntent a Stripe charge creates.
+///
+/// These are settlement policy the server controls, never part of the MPP
+/// Challenge, and they are validated before the PaymentIntent is created.
+/// Field names match mppx's `ConnectSettlement`, so a settlement can be
+/// loaded from the same JSON configuration.
+///
+/// See <https://paymentauth.org/draft-stripe-charge-00.html#name-stripe-connect-settlement>
+/// and <https://docs.stripe.com/connect/destination-charges>.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectSettlement {
+    /// Connected account used as the Stripe account context for the request,
+    /// sent as the `Stripe-Account` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_account: Option<String>,
+
+    /// Platform application fee amount in the smallest currency unit
+    /// (`application_fee_amount`). At most the PaymentIntent amount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_fee_amount: Option<u64>,
+
+    /// Connected account used as the business of record (`on_behalf_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+
+    /// Destination transfer created from the PaymentIntent (`transfer_data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_data: Option<TransferData>,
+
+    /// Reconciliation token linking related charges and transfers
+    /// (`transfer_group`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_group: Option<String>,
+}
+
+/// Destination transfer of a [`ConnectSettlement`] (`transfer_data`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferData {
+    /// Connected account that receives the transferred funds
+    /// (`transfer_data[destination]`).
+    pub destination: String,
+
+    /// Amount transferred to `destination` in the smallest currency unit
+    /// (`transfer_data[amount]`). At most the PaymentIntent amount; Stripe
+    /// transfers the whole amount less fees when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<u64>,
+}
+
 /// Result returned by the `create_token` callback.
 #[derive(Debug, Clone)]
 pub struct CreateTokenResult {

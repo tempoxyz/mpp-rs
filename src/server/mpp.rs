@@ -836,6 +836,7 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
         if let Some(api_base) = builder.stripe_api_base {
             method = method.with_api_base(api_base);
         }
+        let method = method.with_connect_config(builder.connect);
 
         Ok(Self::from_config(
             method,

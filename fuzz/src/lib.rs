@@ -331,15 +331,21 @@ pub fn is_quoted_text(c: char) -> bool {
     c == '\t' || (' '..='~').contains(&c)
 }
 
-/// Whether every quoted value but `description` is quoted text. The
-/// formatter refuses other characters in those values, which a quoted-pair
-/// can't carry; it writes them in `description` as `\uXXXX`.
+/// Whether the formatter can write every quoted value. Values other than
+/// `description` must be quoted text, which a quoted-pair can carry.
+/// `description` may also hold characters above ASCII, which the formatter
+/// writes as `\uXXXX`, but no control character other than HTAB, which it
+/// refuses as it does in every other value.
 pub fn has_quoted_text_values(challenge: &PaymentChallenge) -> bool {
     let mut bound = challenge.clone();
-    bound.description = None;
-    quoted_values(&bound)
-        .iter()
-        .all(|value| value.chars().all(is_quoted_text))
+    let description_ok = bound
+        .description
+        .take()
+        .is_none_or(|text| !text.chars().any(|c| c.is_control() && c != '\t'));
+    description_ok
+        && quoted_values(&bound)
+            .iter()
+            .all(|value| value.chars().all(is_quoted_text))
 }
 
 /// The challenge a parser reads back from the formatted header: each UTF-16

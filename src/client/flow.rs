@@ -685,7 +685,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // The challenge came from the final URL of any same-origin redirect,
             // so that is where the credential goes.
             *paid.url_mut() = resp.url().clone();
-            paid.headers_mut().insert(
+            crate::client::set_payment_credential(
+                paid.headers_mut(),
                 crate::client::payment_credential_header_name(&challenge),
                 auth_header,
             );
@@ -899,7 +900,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 .map(Prepaid::Unpaid)
                 .map_err(FlowError::Send);
         };
-        request.headers_mut().insert(
+        crate::client::set_payment_credential(
+            request.headers_mut(),
             crate::client::payment_credential_header_name(&challenge),
             header,
         );

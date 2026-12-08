@@ -197,6 +197,11 @@ impl IntoResponse for PaymentProblem {
         );
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // Tells the client when it may retry a temporary failure, as mppx does.
+        if let Some(seconds) = self.problem.retry_after {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         resp
     }
 }
@@ -388,7 +393,7 @@ impl MppChargeRejection {
         error: MppError,
         offers: impl FnOnce() -> Result<Vec<PaymentChallenge>, String>,
     ) -> Self {
-        if let MppError::InvalidConfig(reason) = &error {
+        if let MppError::InvalidConfig(reason) = error.without_retry_after() {
             tracing::error!("mpp: payment route misconfigured: {reason}");
         }
         if !error.is_payment_problem() || !sends_challenges(&error.to_problem_details(None)) {
