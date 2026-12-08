@@ -612,16 +612,20 @@ impl TempoSessionProvider {
 
     /// Detach per-wallet in-memory caches and re-scope the durable store view
     /// when switching payer or voucher signing authority on a cloned provider.
+    ///
+    /// Payment leases stay shared with `payment_lock`, which they hold, so a
+    /// credential issued by one clone and settled through another releases
+    /// its lease. Uncertain top-ups stay shared too: they are keyed by
+    /// channel ID, and switching back to a wallet must not top up a channel
+    /// whose earlier top-up is still unreconciled.
     fn reset_wallet_cache(&mut self) {
         self.channels = Arc::new(Mutex::new(HashMap::new()));
         self.channel_id_to_key = Arc::new(Mutex::new(HashMap::new()));
         self.pending_opens = Arc::new(Mutex::new(HashMap::new()));
         self.last_challenge = Arc::new(Mutex::new(None));
-        self.pending_payment_leases = Arc::new(Mutex::new(HashMap::new()));
         self.prepaid = Arc::new(Mutex::new(HashMap::new()));
         self.topping_up = Arc::new(Mutex::new(HashSet::new()));
         self.spend = Arc::default();
-        self.uncertain_top_ups = Arc::new(Mutex::new(HashSet::new()));
         self.channel_store = Arc::new(self.channel_store.for_wallet(self.wallet_scope()));
     }
 
@@ -10396,6 +10400,52 @@ mod tests {
             if cumulative_amount.parse::<u128>().unwrap() > channel.cumulative_amount)
         );
         provider.abandon_payment(&challenge, &next);
+    }
+
+    /// A switched clone shares payment leases and the payment lock, so a
+    /// credential issued by the original and settled through the clone
+    /// releases its lease and later payments proceed.
+    #[tokio::test]
+    async fn wallet_switch_shares_payment_leases() {
+        let provider = make_test_provider();
+        let switched = provider
+            .clone()
+            .with_authorized_signer(Address::repeat_byte(0x44));
+        let challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        );
+        let credential = PaymentCredential::new(challenge.to_echo(), serde_json::json!({ "n": 1 }));
+        provider.hold_test_lease(&challenge.id, None).await;
+        assert!(switched.has_pending_lease(&challenge.id));
+
+        switched.abandon_payment(&challenge, &credential);
+        assert!(!provider.has_pending_lease(&challenge.id));
+        assert!(provider.payment_lock.try_lock().is_ok());
+    }
+
+    /// Switching wallets and back keeps a channel's unreconciled top-up, so
+    /// it is not topped up again while the first outcome is unknown.
+    #[test]
+    fn wallet_switch_keeps_uncertain_top_ups() {
+        let provider = make_test_provider();
+        let channel_id = B256::repeat_byte(0x55);
+        provider
+            .uncertain_top_ups
+            .lock()
+            .unwrap()
+            .insert(channel_id);
+        let original = provider.signer.address();
+        let switched_back = provider
+            .clone()
+            .with_authorized_signer(Address::repeat_byte(0x44))
+            .with_authorized_signer(original);
+        assert!(switched_back
+            .uncertain_top_ups
+            .lock()
+            .unwrap()
+            .contains(&channel_id));
     }
 
     /// A Challenge offered again may be paid again after its previous
