@@ -263,8 +263,12 @@ impl Base64UrlJson {
     }
 
     /// Decode to a typed struct.
+    ///
+    /// Decodes the JCS form that [`Self::canonical_raw`] gives and the
+    /// challenge ID binds, so a respelled number (`4217.0` for `4217`) decodes
+    /// as the value the ID covers, as mppx's `JSON.parse` reads it.
     pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
-        let bytes = base64url_decode(&self.raw)?;
+        let bytes = base64url_decode(&self.canonical_raw())?;
         serde_json::from_slice(&bytes).map_err(|e| {
             MppError::invalid_challenge_reason(format!("Failed to decode base64url JSON: {}", e))
         })
@@ -433,6 +437,17 @@ impl fmt::Display for ReceiptStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_decode_reads_respelled_numbers_as_the_bound_value() {
+        #[derive(Deserialize)]
+        struct Details {
+            #[serde(rename = "chainId")]
+            chain_id: u64,
+        }
+        let b64 = Base64UrlJson::from_raw(base64url_encode(br#"{"chainId":4217.0}"#));
+        assert_eq!(b64.decode::<Details>().unwrap().chain_id, 4217);
+    }
 
     #[test]
     fn test_method_name() {
