@@ -321,6 +321,11 @@ struct SessionPaymentLease {
     /// Payload of the leased credential, so settling another credential for
     /// the same challenge (one it replaced) leaves this lease held.
     payload: Option<serde_json::Value>,
+    /// The provider that issued the credential, with its wallet's channel
+    /// caches, so settling the credential through a wallet-switched clone
+    /// (which shares leases but not caches) updates the issuer's channel.
+    /// Its own lease map is detached, so the lease holds no cycle.
+    issuer: Box<TempoSessionProvider>,
     _process: tokio::sync::OwnedMutexGuard<()>,
     _store: Box<dyn ChannelStoreLease>,
 }
@@ -1110,10 +1115,19 @@ impl TempoSessionProvider {
             SessionPaymentLease {
                 channel_id: channel_id.map(str::to_owned),
                 payload: None,
+                issuer: self.lease_issuer(),
                 _process: process,
                 _store: store,
             },
         );
+    }
+
+    /// A clone of this provider for a payment lease to settle through: it
+    /// shares this wallet's caches, but not the lease map holding the lease.
+    fn lease_issuer(&self) -> Box<Self> {
+        let mut issuer = Box::new(self.clone());
+        issuer.pending_payment_leases = Arc::default();
+        issuer
     }
 
     /// Removes the payment lease for `challenge` that `credential` holds.
@@ -1545,6 +1559,25 @@ impl TempoSessionProvider {
         if is_current {
             self.pending_opens.lock().unwrap().remove(channel_id);
         }
+    }
+
+    /// Saves the accepted channel state for `credential` and commits it.
+    async fn commit_settled(&self, credential: &PaymentCredential) -> Result<(), MppError> {
+        if let Some(id) = Self::credential_channel_id(credential) {
+            let entry = {
+                let key = self.channel_id_to_key.lock().unwrap().get(&id).cloned();
+                key.and_then(|key| self.channels.lock().unwrap().get(&key).cloned())
+            };
+            if let Some(entry) = entry.filter(|entry| is_precompile_escrow(entry.escrow_contract)) {
+                self.channel_store
+                    .set(&Self::stored_entry(&entry)?)
+                    .await
+                    .map_err(Self::store_error)?;
+                self.save_server_spent(&id).await;
+            }
+        }
+        self.commit_credential(credential);
+        Ok(())
     }
 
     fn commit_credential(&self, credential: &PaymentCredential) {
@@ -4221,6 +4254,7 @@ impl TempoSessionProvider {
             SessionPaymentLease {
                 channel_id: Self::credential_channel_id(&credential),
                 payload: Some(credential.payload.clone()),
+                issuer: self.lease_issuer(),
                 _process: process_lease,
                 _store: store_lease,
             },
@@ -4949,22 +4983,10 @@ impl PaymentProvider for TempoSessionProvider {
         credential: &PaymentCredential,
     ) -> Result<(), MppError> {
         let lease = self.take_lease(challenge, credential);
-        if let Some(id) = Self::credential_channel_id(credential) {
-            let entry = {
-                let key = self.channel_id_to_key.lock().unwrap().get(&id).cloned();
-                key.and_then(|key| self.channels.lock().unwrap().get(&key).cloned())
-            };
-            if let Some(entry) = entry.filter(|entry| is_precompile_escrow(entry.escrow_contract)) {
-                self.channel_store
-                    .set(&Self::stored_entry(&entry)?)
-                    .await
-                    .map_err(Self::store_error)?;
-                self.save_server_spent(&id).await;
-            }
-        }
-        self.commit_credential(credential);
+        let issuer = lease.as_ref().map_or(self, |lease| lease.issuer.as_ref());
+        let result = issuer.commit_settled(credential).await;
         drop(lease);
-        Ok(())
+        result
     }
 
     async fn rollback_payment(
@@ -4973,7 +4995,8 @@ impl PaymentProvider for TempoSessionProvider {
         credential: &PaymentCredential,
     ) -> Result<(), MppError> {
         let lease = self.take_lease(challenge, credential);
-        let result = self.rollback_credential(challenge, credential).await;
+        let issuer = lease.as_ref().map_or(self, |lease| lease.issuer.as_ref());
+        let result = issuer.rollback_credential(challenge, credential).await;
         drop(lease);
         result
     }
@@ -4984,7 +5007,8 @@ impl PaymentProvider for TempoSessionProvider {
         credential: &PaymentCredential,
     ) -> Result<(), MppError> {
         let lease = self.take_lease(challenge, credential);
-        let result = self.invalidate_credential(challenge, credential).await;
+        let issuer = lease.as_ref().map_or(self, |lease| lease.issuer.as_ref());
+        let result = issuer.invalidate_credential(challenge, credential).await;
         drop(lease);
         result
     }
@@ -10421,6 +10445,64 @@ mod tests {
         assert!(switched.has_pending_lease(&challenge.id));
 
         switched.abandon_payment(&challenge, &credential);
+        assert!(!provider.has_pending_lease(&challenge.id));
+        assert!(provider.payment_lock.try_lock().is_ok());
+    }
+
+    /// A credential settled through a wallet-switched clone settles against
+    /// the provider that issued it: rolling it back forgets the issuer's
+    /// pending open, not the clone's empty caches.
+    #[tokio::test]
+    async fn settling_through_a_wallet_switched_clone_updates_the_issuer() {
+        let mut provider = make_test_provider();
+        provider.rpc_chain_id = Arc::new(tokio::sync::OnceCell::new_with(Some(42431)));
+        mock_rpc(
+            &mut provider,
+            &[&channel_state_response(0), &channel_state_response(0)],
+        );
+        let channel_id = seed_precompile_channel(
+            &provider,
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            0,
+            1_000,
+        );
+        let channel = channel_id.to_string();
+        let challenge = make_test_challenge();
+        provider.pending_opens.lock().unwrap().insert(
+            channel.clone(),
+            PendingOpen {
+                payload: None,
+                challenge_id: challenge.id.clone(),
+                store_key: None,
+            },
+        );
+        provider
+            .hold_test_lease(&challenge.id, Some(&channel))
+            .await;
+        let switched = provider
+            .clone()
+            .with_authorized_signer(Address::repeat_byte(0x44));
+        assert!(!switched.shares_state_with(&provider));
+        let credential = PaymentCredential::with_source(
+            challenge.to_echo(),
+            PaymentCredential::evm_did(42431, &provider.signer.address().to_string()),
+            SessionCredentialPayload::Voucher {
+                channel_id: channel.clone(),
+                descriptor: None,
+                settlement_route: None,
+                cumulative_amount: "100".into(),
+                signature: "0x00".into(),
+            },
+        );
+
+        switched
+            .rollback_payment(&challenge, &credential)
+            .await
+            .unwrap();
+
+        assert!(provider.pending_opens.lock().unwrap().is_empty());
+        assert!(provider.channels.lock().unwrap().is_empty());
         assert!(!provider.has_pending_lease(&challenge.id));
         assert!(provider.payment_lock.try_lock().is_ok());
     }
