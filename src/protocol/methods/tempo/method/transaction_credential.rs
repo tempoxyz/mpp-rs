@@ -177,6 +177,188 @@ fn is_duplicate_send_message(message: &str) -> bool {
     })
 }
 
+/// Largest raw JSON text whose strings are decoded for a duplicate match.
+/// Longer text is matched only raw, as before decoding was added.
+const MAX_DECODED_JSON_BYTES: usize = 64 * 1024;
+
+/// Deepest array or object nesting the decoded match walks into.
+const MAX_DECODED_JSON_DEPTH: usize = 16;
+
+/// Most strings, keys included, the decoded match reads.
+const MAX_DECODED_JSON_STRINGS: usize = 256;
+
+/// Object keys under which an error carries its message. Decoded strings
+/// count only when every key on their path is one of these, so a gateway's
+/// own text, such as retry advice that quotes a node's message, names no
+/// duplicate.
+const DUPLICATE_SEND_MESSAGE_KEYS: [&str; 7] = [
+    "data", "detail", "details", "error", "errors", "message", "reason",
+];
+
+/// Whether raw JSON text, such as an error answer's `data` or an HTTP error
+/// body, names a duplicate: in its raw text, or in a string it decodes to
+/// under a message key (see [`DUPLICATE_SEND_MESSAGE_KEYS`]). Escapes in the
+/// raw text, such as `\nalready known`, would otherwise hide a message from
+/// the whole-word match.
+///
+/// The decoded match streams the JSON without building a tree, reads keys
+/// as plain text, and stays within [`MAX_DECODED_JSON_BYTES`],
+/// [`MAX_DECODED_JSON_DEPTH`] and [`MAX_DECODED_JSON_STRINGS`]: past any
+/// of them it names no duplicate, so the send's error code decides.
+fn is_duplicate_send_json(raw: &str) -> bool {
+    if is_duplicate_send_message(raw) {
+        return true;
+    }
+    if raw.len() > MAX_DECODED_JSON_BYTES {
+        return false;
+    }
+    let scan = JsonScan::default();
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    // A match ends the walk with an error, so read the flag whatever the
+    // result.
+    let _ = serde::de::DeserializeSeed::deserialize(
+        JsonScanSeed {
+            depth: 0,
+            in_message: true,
+            scan: &scan,
+        },
+        &mut deserializer,
+    );
+    scan.found.get()
+}
+
+/// State shared across one decoded match.
+#[derive(Default)]
+struct JsonScan {
+    found: std::cell::Cell<bool>,
+    strings: std::cell::Cell<usize>,
+}
+
+impl JsonScan {
+    /// Counts one string read, failing past [`MAX_DECODED_JSON_STRINGS`].
+    fn count_string<E: serde::de::Error>(&self) -> Result<(), E> {
+        let strings = self.strings.get() + 1;
+        self.strings.set(strings);
+        if strings > MAX_DECODED_JSON_STRINGS {
+            return Err(E::custom("too many strings"));
+        }
+        Ok(())
+    }
+}
+
+/// Walks one JSON value at `depth`; `in_message` says whether every key on
+/// its path is a message key.
+#[derive(Clone, Copy)]
+struct JsonScanSeed<'a> {
+    depth: usize,
+    in_message: bool,
+    scan: &'a JsonScan,
+}
+
+impl JsonScanSeed<'_> {
+    /// The seed for a value nested in this one, failing past
+    /// [`MAX_DECODED_JSON_DEPTH`].
+    fn nested<E: serde::de::Error>(self, in_message: bool) -> Result<Self, E> {
+        if self.depth >= MAX_DECODED_JSON_DEPTH {
+            return Err(E::custom("nested too deeply"));
+        }
+        Ok(Self {
+            depth: self.depth + 1,
+            in_message,
+            scan: self.scan,
+        })
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonScanSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for JsonScanSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        self.scan.count_string()?;
+        if self.in_message && is_duplicate_send_message(text) {
+            self.scan.found.set(true);
+            return Err(E::custom("duplicate found"));
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        let item = self.nested(self.in_message)?;
+        while items.next_element_seed(item)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<(), A::Error> {
+        let field = self.nested(self.in_message)?;
+        while let Some(is_message_key) = fields.next_key_seed(JsonKeySeed(self.scan))? {
+            fields.next_value_seed(JsonScanSeed {
+                in_message: self.in_message && is_message_key,
+                ..field
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads an object key as plain text, whatever it says, and returns whether
+/// it is a message key.
+struct JsonKeySeed<'a>(&'a JsonScan);
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonKeySeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for JsonKeySeed<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<bool, E> {
+        self.0.count_string()?;
+        Ok(DUPLICATE_SEND_MESSAGE_KEYS
+            .iter()
+            .any(|message_key| key.eq_ignore_ascii_case(message_key)))
+    }
+}
+
 fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
     match error {
         // The node admitted this send and no receipt arrived in time: whatever
@@ -192,7 +374,7 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
                 || payload
                     .data
                     .as_ref()
-                    .is_some_and(|data| is_duplicate_send_message(data.get())) =>
+                    .is_some_and(|data| is_duplicate_send_json(data.get())) =>
         {
             SendFailure::Duplicate
         }
@@ -203,7 +385,7 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
         RpcError::Transport(kind)
             if kind
                 .as_http_error()
-                .is_some_and(|http| is_duplicate_send_message(&http.body)) =>
+                .is_some_and(|http| is_duplicate_send_json(&http.body)) =>
         {
             SendFailure::Duplicate
         }
@@ -1039,6 +1221,122 @@ mod tests {
         assert_eq!(
             classify_send_failure(&error_answer(-32000, "insufficient funds", Some("0x"))),
             SendFailure::Refused
+        );
+    }
+
+    /// A duplicate after an escape in the raw JSON, such as a newline, still
+    /// names a duplicate once the JSON is decoded.
+    #[test]
+    fn test_classify_duplicate_after_json_escape() {
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("node error:\nalready known")
+            )),
+            SendFailure::Duplicate
+        );
+        let payload = RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+            code: -32603,
+            message: "upstream request failed".to_string().into(),
+            data: Some(
+                serde_json::value::RawValue::from_string(
+                    r#"{"errors":["node error:\tnonce too low"]}"#.to_string(),
+                )
+                .unwrap(),
+            ),
+        });
+        assert_eq!(classify_send_failure(&payload), SendFailure::Duplicate);
+        assert_eq!(
+            classify_send_failure(&http_error(
+                502,
+                r#"{"error":{"message":"node error:\nalready known"}}"#
+            )),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("node error:\nunknown transaction")
+            )),
+            SendFailure::Unknown
+        );
+    }
+
+    /// A decoded string names a duplicate only under message keys: a
+    /// gateway's own text that quotes a node's message names none.
+    #[test]
+    fn test_classify_decoded_duplicate_only_under_message_keys() {
+        let payload = |data: &str| {
+            RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+                code: -32603,
+                message: "upstream request failed".to_string().into(),
+                data: Some(serde_json::value::RawValue::from_string(data.to_string()).unwrap()),
+            })
+        };
+        assert_eq!(
+            classify_send_failure(&payload(
+                r#"{"diagnostics":{"retryAdvice":"Do not retry if the node says:\nalready known"}}"#
+            )),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&payload(
+                r#"{"error":{"data":{"reason":"node error:\nalready known"}}}"#
+            )),
+            SendFailure::Duplicate
+        );
+        // A key is plain text, never JSON to read again.
+        assert_eq!(
+            classify_send_failure(&http_error(
+                502,
+                r#"{"$serde_json::private::RawValue":"{\"message\":\"node error:\\nalready known\"}"}"#
+            )),
+            SendFailure::Unknown
+        );
+    }
+
+    /// The decoded match stays within its size, depth and string budgets,
+    /// and past them leaves the error code to decide.
+    #[test]
+    fn test_classify_decoded_duplicate_within_budget() {
+        let escaped = r#"{"message":"node error:\nalready known"}"#;
+        let padded = format!("[{}0, {escaped}]", "0,".repeat(MAX_DECODED_JSON_BYTES / 2));
+        assert!(padded.len() > MAX_DECODED_JSON_BYTES);
+        assert_eq!(
+            classify_send_failure(&http_error(502, &padded)),
+            SendFailure::Unknown
+        );
+
+        let nested = |depth: usize| {
+            format!(
+                "{}{escaped}{}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        assert_eq!(
+            classify_send_failure(&http_error(502, &nested(MAX_DECODED_JSON_DEPTH))),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(502, &nested(MAX_DECODED_JSON_DEPTH + 1))),
+            SendFailure::Unknown
+        );
+
+        let strings = |count: usize| {
+            let mut items = vec![r#""""#; count - 1];
+            items.push(r#""node error:\nalready known""#);
+            format!("[{}]", items.join(","))
+        };
+        assert_eq!(
+            classify_send_failure(&http_error(502, &strings(MAX_DECODED_JSON_STRINGS))),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(502, &strings(MAX_DECODED_JSON_STRINGS + 1))),
+            SendFailure::Unknown
         );
     }
 
