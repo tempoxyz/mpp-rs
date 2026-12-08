@@ -126,21 +126,31 @@ pub(super) struct TransactionValidationOptions<'a> {
     pub(super) bound_memo_optional: bool,
 }
 
-/// The error code `eth_sendRawTransactionSync` answers with when the node
-/// admitted the transaction but no receipt arrived in time (EIP-7966).
-const SYNC_SEND_TIMEOUT_CODE: i64 = 4;
+/// Messages with which a node refuses a send because it already holds or has
+/// mined a transaction with this hash or nonce, matched case-insensitively.
+const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
+    "already known",
+    "known transaction",
+    "expiringnoncereplay",
+    "nonce too low",
+    "nonce already used",
+];
 
-/// Whether a failed `eth_sendRawTransactionSync` leaves open that the node
-/// admitted this very send: the reply was lost or unreadable, or the node
-/// pooled the transaction but no receipt arrived in time (EIP-7966 code 4).
-/// Any other error answer refused this send, so a receipt for the same hash
-/// comes from a submission made elsewhere.
-fn may_have_admitted_send(error: &RpcError<TransportErrorKind>) -> bool {
-    match error {
-        RpcError::ErrorResp(payload) => payload.code == SYNC_SEND_TIMEOUT_CODE,
-        RpcError::Transport(_) | RpcError::NullResp | RpcError::DeserError { .. } => true,
-        _ => false,
-    }
+/// Whether a failed `eth_sendRawTransactionSync` proves the node refused this
+/// very send because it already holds the transaction: an error answer
+/// saying the transaction or its nonce is already known (mppx's
+/// `isDuplicateBroadcastError`). A receipt for the same hash then comes from
+/// a submission made elsewhere, unless this server made it on an earlier
+/// attempt. Every other failure, such as a lost reply, an EIP-7966 timeout
+/// (code 4) or a gateway error, leaves open that the node admitted this send.
+fn refused_as_duplicate(error: &RpcError<TransportErrorKind>) -> bool {
+    let RpcError::ErrorResp(payload) = error else {
+        return false;
+    };
+    let message = payload.message.to_ascii_lowercase();
+    DUPLICATE_SEND_MESSAGES
+        .iter()
+        .any(|duplicate| message.contains(duplicate))
 }
 
 /// The store key of a transaction this server sent without learning the
@@ -383,31 +393,46 @@ where
     }
 
     /// Whether this server sent `tx_hash` for `challenge_id` on an earlier
-    /// attempt whose outcome it could not learn (mppx's `isOwnBroadcast`).
-    async fn is_own_broadcast(&self, tx_hash: B256, challenge_id: &str) -> bool {
+    /// attempt (mppx's `isOwnBroadcast`). A store fault is a retryable error,
+    /// never a sign that the send came from elsewhere.
+    async fn is_own_broadcast(
+        &self,
+        tx_hash: B256,
+        challenge_id: &str,
+    ) -> Result<bool, VerificationError> {
         let Some(store) = &self.store else {
-            return false;
+            return Ok(false);
         };
-        let Ok(Some(record)) = store.get(&own_broadcast_key(tx_hash)).await else {
-            return false;
-        };
-        record
-            .get("challengeId")
+        let record = store
+            .get(&own_broadcast_key(tx_hash))
+            .await
+            .map_err(|e| VerificationError::internal(format!("Failed to read broadcast: {e}")))?;
+        Ok(record
+            .as_ref()
+            .and_then(|record| record.get("challengeId"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|recorded| crate::protocol::core::constant_time_eq(recorded, challenge_id))
+            .is_some_and(|recorded| {
+                crate::protocol::core::constant_time_eq(recorded, challenge_id)
+            }))
     }
 
     /// Record that this server sent `tx_hash` for `challenge_id`, kept until
     /// the settlement is claimed (mppx's broadcast record).
-    async fn record_own_broadcast(&self, tx_hash: B256, challenge_id: &str) {
-        if let Some(store) = &self.store {
-            let _ = store
-                .put(
-                    &own_broadcast_key(tx_hash),
-                    serde_json::json!({ "challengeId": challenge_id }),
-                )
-                .await;
-        }
+    async fn record_own_broadcast(
+        &self,
+        tx_hash: B256,
+        challenge_id: &str,
+    ) -> Result<(), VerificationError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        store
+            .put(
+                &own_broadcast_key(tx_hash),
+                serde_json::json!({ "challengeId": challenge_id }),
+            )
+            .await
+            .map_err(|e| VerificationError::internal(format!("Failed to record broadcast: {e}")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -621,8 +646,10 @@ where
                 Ok(receipt) => {
                     // This server's send landed: keep that on record until
                     // the settlement is claimed, so a retry after a failed
-                    // claim still recovers it as this server's own.
-                    self.record_own_broadcast(final_hash, challenge_id).await;
+                    // claim still recovers it as this server's own. This
+                    // attempt settles with the receipt in hand even if the
+                    // record cannot be written.
+                    let _ = self.record_own_broadcast(final_hash, challenge_id).await;
                     (receipt, false)
                 }
                 Err(broadcast_error) => {
@@ -638,24 +665,30 @@ where
                         Some(_) => self.recover_broadcast_receipt(final_hash).await,
                         None => None,
                     };
-                    let admitted = may_have_admitted_send(&broadcast_error);
-                    if admitted {
-                        // Remember a send the node may hold, for this
+                    let duplicate = refused_as_duplicate(&broadcast_error);
+                    if !duplicate {
+                        // The node may hold this send: remember it, for this
                         // Challenge only, until the settlement is claimed, so
                         // a retry that finds the node already holding it
                         // recovers it as this server's own.
-                        self.record_own_broadcast(final_hash, challenge_id).await;
+                        let recorded = self.record_own_broadcast(final_hash, challenge_id).await;
+                        if recovered.is_none() {
+                            // Without the record a retry could not tell this
+                            // send from another submission's.
+                            recorded?;
+                        }
                     }
                     let Some(receipt) = recovered else {
                         return Err(VerificationError::network_error(format!(
                             "Failed to broadcast: {broadcast_error}"
                         )));
                     };
-                    // The node refused this send yet has a receipt for its
-                    // hash: someone else submitted the transaction, unless
-                    // this server did on an earlier attempt for this Challenge.
+                    // The node refused this send as already known yet has a
+                    // receipt for its hash: someone else submitted the
+                    // transaction, unless this server did on an earlier
+                    // attempt for this Challenge.
                     let elsewhere =
-                        !admitted && !self.is_own_broadcast(final_hash, challenge_id).await;
+                        duplicate && !self.is_own_broadcast(final_hash, challenge_id).await?;
                     (receipt, elsewhere)
                 }
             };
