@@ -1024,6 +1024,63 @@ impl TempoSessionProvider {
         self.origin_configured = configured;
     }
 
+    pub(crate) fn set_default_deposit(&mut self, amount: Option<u128>) {
+        self.default_deposit = amount;
+    }
+
+    pub(crate) fn set_top_up_amount(&mut self, amount: Option<u128>) {
+        self.top_up_amount = amount;
+    }
+
+    pub(crate) fn set_max_deposit(&mut self, amount: Option<u128>) {
+        self.max_deposit = amount;
+    }
+
+    pub(crate) fn set_fee_token(&mut self, token: Option<Address>) {
+        self.fee_token = token;
+    }
+
+    pub(crate) fn set_prepaid_requests(&mut self, requests: u32) {
+        self.prepaid_requests = requests;
+    }
+
+    pub(crate) fn set_events(&mut self, events: ClientEvents) {
+        self.events = events;
+    }
+
+    pub(crate) fn set_hint_client(&mut self, client: Option<reqwest::Client>) {
+        self.hint_client = client;
+    }
+
+    pub(crate) fn set_autoswap(&mut self, config: Option<AutoswapConfig>) {
+        self.autoswap = config;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_deposit(&self) -> Option<u128> {
+        self.max_deposit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_deposit(&self) -> Option<u128> {
+        self.default_deposit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn top_up_amount(&self) -> Option<u128> {
+        self.top_up_amount
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configured_fee_token(&self) -> Option<Address> {
+        self.fee_token
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepaid_requests(&self) -> u32 {
+        self.prepaid_requests
+    }
+
     /// Whether the caller pinned the origin with [`Self::with_origin`].
     #[cfg(test)]
     pub(crate) fn origin_configured(&self) -> bool {

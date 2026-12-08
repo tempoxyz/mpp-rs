@@ -596,65 +596,54 @@ impl TempoAccountsProvider {
         {
             return Ok(self.session_for_caller(provider, origin.as_ref()));
         }
-        let settings = &self.session_settings;
         let mut provider = self.session_provider(session.store.clone())?;
-        if let Some(amount) = settings.default_deposit {
-            provider = provider.with_default_deposit(amount);
-        }
-        if let Some(amount) = settings.top_up_amount {
-            provider = provider.with_top_up_amount(amount);
-        }
-        if let Some(amount) = settings.max_deposit {
-            provider = provider.with_max_deposit(amount);
-        }
-        if let Some(token) = settings.fee_token {
-            provider = provider.with_fee_token(token);
-        }
-        if let Some(requests) = settings.prepaid_requests {
-            provider = provider.with_prepaid_requests(requests);
-        }
-        if let Some(events) = &settings.events {
-            provider = provider.with_events(events.clone());
-        }
-        if let Some(client) = &settings.hint_client {
-            provider = provider.with_hint_client(client.clone());
-        }
         if let Some(origin) = &origin {
-            if settings.origins.contains(origin) {
-                let url = reqwest::Url::parse(origin).map_err(|error| {
-                    MppError::InvalidConfig(format!("invalid session origin: {error}"))
-                })?;
-                provider = provider.with_origin(&url)?;
-            } else {
-                provider.bind_origin(origin)?;
-            }
+            provider.bind_origin(origin)?;
         }
+        let caller = self.session_for_caller(&provider, origin.as_ref());
         if let Some(chain_id) = self.expected_chain_id {
-            // The cache is shared by clones, which may pin other origins and
-            // realms: it keeps only channel state, and each caller adds its own.
-            let mut shared = provider.clone();
-            shared.replace_trusted_tempo_proof_realms(&[]);
-            shared.set_origin_configured(false);
-            cached.insert((chain_id, origin), shared);
+            // The cache is shared by clones, which may configure different
+            // spending limits, origins, realms or autoswap settings: it keeps
+            // only shared channel state, and each caller applies its own policy.
+            provider.replace_trusted_tempo_proof_realms(&[]);
+            provider.set_origin_configured(false);
+            provider.set_default_deposit(None);
+            provider.set_top_up_amount(None);
+            provider.set_max_deposit(None);
+            provider.set_fee_token(None);
+            provider.set_prepaid_requests(0);
+            provider.set_events(ClientEvents::default());
+            provider.set_hint_client(None);
+            provider.set_autoswap(None);
+            cached.insert((chain_id, origin), provider);
         }
-        Ok(provider)
+        Ok(caller)
     }
 
     /// A clone of the cached session `provider` for `origin`, with this
-    /// caller's realm pins and its own authorization for server snapshot
-    /// recovery: only an origin pinned with [`Self::with_session_origin`] on
-    /// this `TempoAccountsProvider`, or the origin of a session store that
-    /// keeps only that origin's channels, may recover a channel from a
-    /// snapshot.
+    /// caller's session settings, spending limits, autoswap config, realm pins
+    /// and its own authorization for server snapshot recovery: only an origin
+    /// pinned with [`Self::with_session_origin`] on this
+    /// `TempoAccountsProvider`, or the origin of a session store that keeps
+    /// only that origin's channels, may recover a channel from a snapshot.
     fn session_for_caller(
         &self,
         provider: &TempoSessionProvider,
         origin: Option<&String>,
     ) -> TempoSessionProvider {
         let mut provider = provider.clone();
+        let settings = &self.session_settings;
         provider.replace_trusted_tempo_proof_realms(&self.trusted_tempo_proof_realms);
-        let pinned = origin.is_some_and(|origin| self.session_settings.origins.contains(origin));
+        let pinned = origin.is_some_and(|origin| settings.origins.contains(origin));
         provider.set_origin_configured(pinned || provider.store_pins_origin());
+        provider.set_default_deposit(settings.default_deposit);
+        provider.set_top_up_amount(settings.top_up_amount);
+        provider.set_max_deposit(settings.max_deposit);
+        provider.set_fee_token(settings.fee_token);
+        provider.set_prepaid_requests(settings.prepaid_requests.unwrap_or(0));
+        provider.set_events(settings.events.clone().unwrap_or_default());
+        provider.set_hint_client(settings.hint_client.clone());
+        provider.set_autoswap(self.autoswap.clone());
         provider
     }
 
@@ -1297,6 +1286,116 @@ mod tests {
             .session_for("https://b.example/pay")
             .unwrap()
             .origin_configured());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_session_enforces_each_clones_deposit_limits_and_settings() {
+        let (provider, path, _) = provider();
+        let base = provider
+            .with_expected_chain_id(4217)
+            .with_session_store(Arc::new(
+                super::super::session::store::MemoryChannelStore::default(),
+            ));
+        let fee_token = Address::repeat_byte(0x44);
+        let swap_token = Address::repeat_byte(0x55);
+        let permissive = base
+            .clone()
+            .with_session_default_deposit(500_000)
+            .with_session_top_up_amount(200_000)
+            .with_session_fee_token(fee_token)
+            .with_session_prepaid_requests(3)
+            .with_autoswap(AutoswapConfig::new(swap_token, 50));
+        let strict = base
+            .clone()
+            .with_session_max_deposit(10_000)
+            .with_session_default_deposit(5_000);
+
+        for permissive_first in [true, false] {
+            let (permissive_session, strict_session) = if permissive_first {
+                let a = permissive.session_for("https://a.example/pay").unwrap();
+                let b = strict.session_for("https://a.example/pay").unwrap();
+                (a, b)
+            } else {
+                let b = strict.session_for("https://a.example/pay").unwrap();
+                let a = permissive.session_for("https://a.example/pay").unwrap();
+                (a, b)
+            };
+
+            assert!(permissive_session.shares_state_with(&strict_session));
+            assert_eq!(permissive_session.max_deposit(), None);
+            assert_eq!(permissive_session.default_deposit(), Some(500_000));
+            assert_eq!(permissive_session.top_up_amount(), Some(200_000));
+            assert_eq!(permissive_session.configured_fee_token(), Some(fee_token));
+            assert_eq!(permissive_session.prepaid_requests(), 3);
+            assert_eq!(
+                permissive_session.autoswap().map(|cfg| cfg.token_in),
+                Some(swap_token)
+            );
+
+            assert_eq!(strict_session.max_deposit(), Some(10_000));
+            assert_eq!(strict_session.default_deposit(), Some(5_000));
+            assert_eq!(strict_session.top_up_amount(), None);
+            assert_eq!(strict_session.configured_fee_token(), None);
+            assert_eq!(strict_session.prepaid_requests(), 0);
+            assert!(strict_session.autoswap().is_none());
+
+            base.session
+                .as_ref()
+                .unwrap()
+                .provider
+                .lock()
+                .unwrap()
+                .clear();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn strict_clone_rejects_deposit_above_cap_after_permissive_clone_cached_session() {
+        let (rpc_url, _, server) = crate::client::tempo::test_rpc::spawn().await;
+        let (provider, path, _) = provider();
+        let permissive = provider
+            .with_expected_chain_id(4217)
+            .with_rpc_url(rpc_url)
+            .with_session_store(Arc::new(
+                super::super::session::store::MemoryChannelStore::default(),
+            ))
+            .with_session_max_deposit(1_000_000);
+        let strict = permissive.clone().with_session_max_deposit(10_000);
+
+        // Permissive clone populates the shared cache first.
+        let cached = permissive.session_for("https://a.example/pay").unwrap();
+        assert_eq!(cached.max_deposit(), Some(1_000_000));
+
+        // A challenge asking for 20_000 (with suggestedDeposit 50_000) exceeds
+        // the strict clone's 10_000 max_deposit cap even on a cache hit.
+        let request = Base64UrlJson::from_value(&serde_json::json!({
+            "amount": "20000",
+            "suggestedDeposit": "50000",
+            "currency": "0x20c0000000000000000000000000000000000000",
+            "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+            "methodDetails": { "chainId": 4217 },
+        }))
+        .unwrap();
+        let challenge =
+            PaymentChallenge::new("session-over-cap", "a.example", "tempo", "session", request);
+        let context = PaymentContext {
+            url: "https://a.example/pay".parse().unwrap(),
+            headers: reqwest::header::HeaderMap::new(),
+            http_client: None,
+        };
+
+        let error = strict
+            .pay_with_context(&challenge, context)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("below request amount")
+                || error.to_string().contains("max_deposit"),
+            "{error}"
+        );
+        server.abort();
         std::fs::remove_file(path).unwrap();
     }
 
