@@ -455,11 +455,12 @@ impl TempoZone {
         // A withdrawal can't be undone, so an unresolved one for this
         // challenge, origin, or recipient is resumed or fails closed before
         // any mode/zone/expiry check can fall through to a second payment.
-        if self
-            .find_pending(challenge, origin, signer, signing_mode)?
-            .is_some()
-        {
-            return Ok(true);
+        match self.find_pending(challenge, origin, signer, signing_mode) {
+            PendingMatch::None => {}
+            PendingMatch::Resume { .. } | PendingMatch::ReconcileExpired { .. } => {
+                return Ok(true);
+            }
+            PendingMatch::Blocked(error) => return Err(error),
         }
         let details = request.tempo_method_details()?;
         let supports_push = request
@@ -574,15 +575,31 @@ impl TempoZone {
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
     ) -> bool {
-        if self.zone_id.is_none() {
+        if self.zone_id.is_none() || self.check_parent_chain_id().is_err() {
+            return false;
+        }
+        let Ok(request) = challenge.request.decode::<ChargeRequest>() else {
+            return false;
+        };
+        let Ok(amount) = request.amount_u256() else {
+            return false;
+        };
+        let challenge_chain_id = {
+            use crate::protocol::methods::tempo::charge::TempoChargeExt;
+            request.chain_id()
+        };
+        if amount.is_zero()
+            || self.parent_chain_id.is_none()
+            || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id))
+        {
             return false;
         }
         match self.find_pending(challenge, None, signer, signing_mode) {
-            Ok(None) => false,
-            Ok(Some((_, entry))) => {
+            PendingMatch::None => false,
+            PendingMatch::Resume { entry, .. } | PendingMatch::ReconcileExpired { entry, .. } => {
                 entry.request.initialized() || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
             }
-            Err(_) => true,
+            PendingMatch::Blocked(_) => true,
         }
     }
 
@@ -606,7 +623,7 @@ impl TempoZone {
         origin: Option<&str>,
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
-    ) -> Result<Option<(String, Arc<PendingWithdrawal>)>, MppError> {
+    ) -> PendingMatch {
         let mut pending = self
             .pending
             .lock()
@@ -623,10 +640,25 @@ impl TempoZone {
         origin: Option<&str>,
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
-    ) -> Result<Option<(String, Arc<PendingWithdrawal>)>, MppError> {
+    ) -> PendingMatch {
         let key = self.pending_key(challenge, signer, signing_mode);
         if let Some(own) = pending.get(&key) {
-            return Ok(Some((key, own.clone())));
+            let unresolved = own
+                .redeemed_late
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none();
+            if !is_redeemable(&own.challenge) && unresolved {
+                return PendingMatch::ReconcileExpired {
+                    key,
+                    entry: own.clone(),
+                    same_terms: true,
+                };
+            }
+            return PendingMatch::Resume {
+                key,
+                entry: own.clone(),
+            };
         }
         let zone_id = self.zone_id.unwrap_or_default();
         // Only a withdrawal whose settlement was already reconciled (and
@@ -661,57 +693,300 @@ impl TempoZone {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
                 if let Some(sender_tag) = redeemed_late {
-                    return Err(settlement_pending(
+                    return PendingMatch::Blocked(settlement_pending(
                         &entry.challenge,
                         vec![sender_tag],
                         zone_id,
                     ));
                 }
+                let has_waiters = entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0;
+                if !is_redeemable(&entry.challenge) {
+                    if has_waiters {
+                        return PendingMatch::Blocked(settlement_pending(
+                            &entry.challenge,
+                            entry.known_sender_tags(),
+                            zone_id,
+                        ));
+                    }
+                    return PendingMatch::ReconcileExpired {
+                        key: (*entry_key).clone(),
+                        entry: (*entry).clone(),
+                        same_terms: true,
+                    };
+                }
                 // A payment still waiting on it is another payment in flight,
                 // not one this challenge retries: sharing its Credential would
                 // leave one of the two unpaid.
-                if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                if has_waiters {
                     continue;
                 }
-                if !is_redeemable(&entry.challenge) {
-                    return Err(settlement_pending(
-                        &entry.challenge,
-                        entry.known_sender_tags(),
-                        zone_id,
-                    ));
-                }
-                return Ok(Some(((*entry_key).clone(), (*entry).clone())));
+                return PendingMatch::Resume {
+                    key: (*entry_key).clone(),
+                    entry: (*entry).clone(),
+                };
             }
         }
         // A retry with changed challenge terms (amount, opaque metadata, method
         // details, digest, realm, etc.) targeting the same origin or merchant
         // must not start a second payment while a prior withdrawal from this
-        // signer is still unresolved.
+        // signer is still unresolved. Already-reconciled late settlements
+        // (`redeemed_late.is_some()`) do not block different-terms Challenges.
         let scope = self.signer_scope(signer, signing_mode);
         let challenge_recipient = challenge
             .request
             .decode::<ChargeRequest>()
             .ok()
             .and_then(|request| request.recipient_address().ok());
-        for (_, entry) in &entries {
+        for (entry_key, entry) in &entries {
             if entry.signer_scope != scope {
                 continue;
             }
-            if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            if entry
+                .redeemed_late
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+            {
                 continue;
             }
             let same_origin = origin.is_some() && entry.origin.as_deref() == origin;
             let same_recipient =
                 challenge_recipient.is_some() && challenge_recipient == Some(entry.recipient);
-            if same_origin || same_recipient {
-                return Err(settlement_pending(
-                    &entry.challenge,
-                    entry.known_sender_tags(),
-                    zone_id,
-                ));
+            if !(same_origin || same_recipient) {
+                continue;
             }
+            let has_waiters = entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            if !is_redeemable(&entry.challenge) {
+                if has_waiters {
+                    return PendingMatch::Blocked(settlement_pending(
+                        &entry.challenge,
+                        entry.known_sender_tags(),
+                        zone_id,
+                    ));
+                }
+                return PendingMatch::ReconcileExpired {
+                    key: (*entry_key).clone(),
+                    entry: (*entry).clone(),
+                    same_terms: false,
+                };
+            }
+            if has_waiters {
+                continue;
+            }
+            return PendingMatch::Blocked(settlement_pending(
+                &entry.challenge,
+                entry.known_sender_tags(),
+                zone_id,
+            ));
         }
-        Ok(None)
+        PendingMatch::None
+    }
+
+    /// Reconcile any expired, unresolved Zone withdrawal blocking `challenge`
+    /// against Tempo settlement logs before deciding whether to pay or fail
+    /// closed, without ever issuing an expired Credential.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reconcile_expired_blocking(
+        &self,
+        challenge: &PaymentChallenge,
+        request: &ChargeRequest,
+        chain_id: u64,
+        origin: Option<&str>,
+        signer: &TempoPrimitiveSigner,
+        signing_mode: &TempoSigningMode,
+        tempo: &impl Provider<TempoNetwork>,
+    ) -> Result<(), MppError> {
+        let Some(zone_id) = self.zone_id else {
+            return Ok(());
+        };
+        self.check_parent_chain_id()?;
+        let challenge_chain_id = {
+            use crate::protocol::methods::tempo::charge::TempoChargeExt;
+            request.chain_id()
+        };
+        if request.amount_u256()?.is_zero()
+            || self.parent_chain_id != Some(chain_id)
+            || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id))
+        {
+            return Ok(());
+        }
+        let own_key = self.pending_key(challenge, signer, signing_mode);
+        loop {
+            let next = {
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match self.find_pending_in(&mut pending, challenge, origin, signer, signing_mode) {
+                    PendingMatch::ReconcileExpired {
+                        key,
+                        entry,
+                        same_terms,
+                    } => {
+                        let waiting = Waiting::new(&entry);
+                        Some((key, entry, same_terms, waiting))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((key, entry, same_terms, waiting)) = next else {
+                return Ok(());
+            };
+            let is_own = key == own_key;
+            let result = self
+                .reconcile_expired_entry(&key, &entry, zone_id, is_own, same_terms, tempo)
+                .await;
+            drop(waiting);
+            result?;
+        }
+    }
+
+    async fn reconcile_expired_entry(
+        &self,
+        key: &str,
+        withdrawal: &Arc<PendingWithdrawal>,
+        zone_id: u32,
+        is_own: bool,
+        same_terms: bool,
+        tempo: &impl Provider<TempoNetwork>,
+    ) -> Result<(), MppError> {
+        let paid = &withdrawal.challenge;
+        let Some(outcome) = withdrawal.request.get() else {
+            return Err(settlement_pending(
+                paid,
+                withdrawal.known_sender_tags(),
+                zone_id,
+            ));
+        };
+        let sent = match outcome {
+            Ok(sent) => sent,
+            Err(WithdrawalFailure::Retryable(_) | WithdrawalFailure::Abandoned) => {
+                self.forget(key, withdrawal);
+                return Ok(());
+            }
+            Err(failure) => return Err(failure.to_error()),
+        };
+        let settlement = self
+            .scan_sent_withdrawal(paid, withdrawal.recipient, zone_id, withdrawal, sent, tempo)
+            .await?;
+        let sender_tag = format!("{:#x}", settlement.sender_tag);
+        if settlement.bounced {
+            self.forget(key, withdrawal);
+            if is_own || is_resume_only() {
+                return Err(MppError::ZoneWithdrawalBounced {
+                    challenge_id: paid.id.clone(),
+                    sender_tag,
+                    zone_id,
+                });
+            }
+            return Ok(());
+        }
+        *withdrawal
+            .redeemed_late
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender_tag.clone());
+        if is_own || same_terms || is_resume_only() {
+            return Err(settlement_pending(paid, vec![sender_tag], zone_id));
+        }
+        Ok(())
+    }
+
+    /// Scan Tempo settlement logs for an already-sent withdrawal, deriving
+    /// candidate sender tags from the Zone block when the Zone RPC redacted
+    /// them from the receipt.
+    async fn scan_sent_withdrawal(
+        &self,
+        paid: &PaymentChallenge,
+        recipient: Address,
+        zone_id: u32,
+        withdrawal: &Arc<PendingWithdrawal>,
+        sent: &SentWithdrawal,
+        tempo: &impl Provider<TempoNetwork>,
+    ) -> Result<Settlement, MppError> {
+        let pending_error =
+            |sender_tags: Vec<String>| settlement_pending(paid, sender_tags, zone_id);
+        let cursor = &withdrawal.settlement_cursor;
+        let scan = |sender_tags: Vec<B256>| async move {
+            let timeout = settlement_timeout(paid, self.settlement_timeout);
+            // Even the first search ends at the challenge's expiry. After it,
+            // the wait looks once: only a settlement from before then can
+            // still be redeemed.
+            let limit = if is_expired(paid) {
+                FIRST_SCAN_TIMEOUT
+            } else {
+                settlement_timeout(paid, timeout.max(FIRST_SCAN_TIMEOUT))
+            };
+            let settled = wait_for_settlement_from(
+                tempo,
+                zone::portal_address(zone_id),
+                &sender_tags,
+                Some(recipient),
+                timeout,
+                limit,
+                cursor,
+            )
+            .await;
+            (sender_tags, settled)
+        };
+        let (sender_tags, settlement) = match &sent.sender_tags {
+            Some(sender_tags) => scan(sender_tags.clone()).await,
+            None => {
+                // Tags kept from an earlier attempt are searched for on Tempo
+                // at once, while the receipt is looked up again, so a slow
+                // lookup can't use up the time left to redeem a settlement
+                // they already find. They give way only when the lookup shows
+                // the transaction in another block.
+                let cached = withdrawal.cached_sender_tags();
+                let refreshed = cached.is_some();
+                let resumed = match cached {
+                    Some(cached) => {
+                        let refresh = self.refresh_inclusion(paid, sent, withdrawal);
+                        let search = scan(cached);
+                        tokio::pin!(refresh, search);
+                        tokio::select! {
+                            (tags, settled) = &mut search => match settled {
+                                Ok(found) => Some((tags, Ok(found))),
+                                // A miss waits for the lookup, which may name
+                                // the block whose tags settle.
+                                Err(error) => (!refresh.await).then_some((tags, Err(error))),
+                            },
+                            moved = &mut refresh => {
+                                if moved { None } else { Some(search.await) }
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                match resumed {
+                    Some(resumed) => resumed,
+                    None => match self
+                        .derived_sender_tags(paid, sent, withdrawal, refreshed)
+                        .await
+                    {
+                        Ok(derived) => scan(derived).await,
+                        Err(CandidateError::Refused(_)) => {
+                            return Err(MppError::PaymentOutcomeUnknown {
+                                transaction_hash: format!("{:#x}", sent.transaction_hash),
+                            });
+                        }
+                        Err(CandidateError::Read(_)) => {
+                            // Pin where the settlement search starts now, so a
+                            // retry that reads the tags much later still covers
+                            // a settlement made in between.
+                            self.pin_settlement_search(tempo, withdrawal).await;
+                            return Err(pending_error(Vec::new()));
+                        }
+                    },
+                }
+            }
+        };
+        let tag_strings = || {
+            sender_tags
+                .iter()
+                .map(|tag| format!("{tag:#x}"))
+                .collect::<Vec<_>>()
+        };
+        settlement.map_err(|_| pending_error(tag_strings()))
     }
 
     fn forget(&self, key: &str, withdrawal: &Arc<PendingWithdrawal>) {
@@ -795,8 +1070,10 @@ impl TempoZone {
                 .pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match self.find_pending_in(&mut pending, challenge, origin, signer, signing_mode)? {
-                Some((key, entry)) => {
+            match self.find_pending_in(&mut pending, challenge, origin, signer, signing_mode) {
+                PendingMatch::Blocked(error) => return Err(error),
+                PendingMatch::Resume { key, entry }
+                | PendingMatch::ReconcileExpired { key, entry, .. } => {
                     // A payment that may only resume joins a withdrawal that
                     // was sent: the one checked earlier may have been replaced
                     // by one that is not sent yet, which is a new payment.
@@ -808,7 +1085,7 @@ impl TempoZone {
                     let waiting = Waiting::new(&entry);
                     (key, entry, waiting, false)
                 }
-                None => {
+                PendingMatch::None => {
                     ensure_not_resume_only(challenge)?;
                     // With nothing outstanding, an expired challenge can't be
                     // paid: its server refuses any Credential for it.
@@ -863,9 +1140,15 @@ impl TempoZone {
                 return Err(pending_error(Vec::new()));
             }
             // Past its redemption window, the server refuses the challenge's
-            // Credential, but the withdrawal may still have paid it: fail
-            // closed rather than withdraw again.
-            if !is_redeemable(paid) {
+            // Credential, so never start a new withdrawal or issue one.
+            if !is_redeemable(paid)
+                && (withdrawal
+                    .redeemed_late
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some()
+                    || withdrawal.request.get().is_none())
+            {
                 return Err(pending_error(withdrawal.known_sender_tags()));
             }
             let request: ChargeRequest = paid.request.decode()?;
@@ -1017,88 +1300,9 @@ impl TempoZone {
         // that HTTP and MCP flows retry. A block whose state shows no
         // withdrawal of this payer's, or too many, never changes, so that
         // outcome is unknown rather than retryable.
-        let cursor = &withdrawal.settlement_cursor;
-        let scan = |sender_tags: Vec<B256>| async move {
-            let timeout = settlement_timeout(paid, self.settlement_timeout);
-            // Even the first search ends at the challenge's expiry. After it,
-            // the wait looks once: only a settlement from before then can
-            // still be redeemed.
-            let limit = if is_expired(paid) {
-                FIRST_SCAN_TIMEOUT
-            } else {
-                settlement_timeout(paid, timeout.max(FIRST_SCAN_TIMEOUT))
-            };
-            let settled = wait_for_settlement_from(
-                tempo,
-                zone::portal_address(zone_id),
-                &sender_tags,
-                Some(recipient),
-                timeout,
-                limit,
-                cursor,
-            )
-            .await;
-            (sender_tags, settled)
-        };
-        let (sender_tags, settlement) = match &sent.sender_tags {
-            Some(sender_tags) => scan(sender_tags.clone()).await,
-            None => {
-                // Tags kept from an earlier attempt are searched for on Tempo
-                // at once, while the receipt is looked up again, so a slow
-                // lookup can't use up the time left to redeem a settlement
-                // they already find. They give way only when the lookup shows
-                // the transaction in another block.
-                let cached = withdrawal.cached_sender_tags();
-                let refreshed = cached.is_some();
-                let resumed = match cached {
-                    Some(cached) => {
-                        let refresh = self.refresh_inclusion(paid, &sent, &withdrawal);
-                        let search = scan(cached);
-                        tokio::pin!(refresh, search);
-                        tokio::select! {
-                            (tags, settled) = &mut search => match settled {
-                                Ok(found) => Some((tags, Ok(found))),
-                                // A miss waits for the lookup, which may name
-                                // the block whose tags settle.
-                                Err(error) => (!refresh.await).then_some((tags, Err(error))),
-                            },
-                            moved = &mut refresh => {
-                                if moved { None } else { Some(search.await) }
-                            }
-                        }
-                    }
-                    None => None,
-                };
-                match resumed {
-                    Some(resumed) => resumed,
-                    None => match self
-                        .derived_sender_tags(paid, &sent, &withdrawal, refreshed)
-                        .await
-                    {
-                        Ok(derived) => scan(derived).await,
-                        Err(CandidateError::Refused(_)) => {
-                            return Err(MppError::PaymentOutcomeUnknown {
-                                transaction_hash: format!("{:#x}", sent.transaction_hash),
-                            });
-                        }
-                        Err(CandidateError::Read(_)) => {
-                            // Pin where the settlement search starts now, so a
-                            // retry that reads the tags much later still covers
-                            // a settlement made in between.
-                            self.pin_settlement_search(tempo, &withdrawal).await;
-                            return Err(pending_error(Vec::new()));
-                        }
-                    },
-                }
-            }
-        };
-        let tag_strings = || {
-            sender_tags
-                .iter()
-                .map(|tag| format!("{tag:#x}"))
-                .collect::<Vec<_>>()
-        };
-        let settlement = settlement.map_err(|_| pending_error(tag_strings()))?;
+        let settlement = self
+            .scan_sent_withdrawal(paid, recipient, zone_id, &withdrawal, &sent, tempo)
+            .await?;
         // The tag of the withdrawal that settled, among the candidates.
         let sender_tag = settlement.sender_tag;
         // The Credential pays once: a later challenge with the same terms is a
@@ -1128,6 +1332,11 @@ impl TempoZone {
                 sender_tag: format!("{sender_tag:#x}"),
                 zone_id,
             });
+        }
+        // Never issue a Credential once the Challenge has passed its
+        // redemption window.
+        if !is_redeemable(paid) {
+            return Err(pending_error(vec![format!("{sender_tag:#x}")]));
         }
         let hash = settlement.hash;
 
@@ -1893,6 +2102,30 @@ tokio::task_local! {
 /// [`MppError::InvalidChallenge`].
 pub(crate) async fn resume_only<F: std::future::Future>(payment: F) -> F::Output {
     RESUME_ONLY.scope((), payment).await
+}
+
+/// Result of looking up pending Zone withdrawals for a Challenge.
+enum PendingMatch {
+    /// No pending withdrawal applies.
+    None,
+    /// A redeemable withdrawal that can be resumed directly.
+    Resume {
+        key: String,
+        entry: Arc<PendingWithdrawal>,
+    },
+    /// An expired, unresolved withdrawal whose on-chain settlement must be
+    /// reconciled before deciding whether to unblock or fail closed.
+    ReconcileExpired {
+        key: String,
+        entry: Arc<PendingWithdrawal>,
+        same_terms: bool,
+    },
+    /// A blocking withdrawal that fails closed immediately.
+    Blocked(MppError),
+}
+
+fn is_resume_only() -> bool {
+    RESUME_ONLY.try_with(|_| ()).is_ok()
 }
 
 /// Refuses a payment that may only resume a withdrawal when none is

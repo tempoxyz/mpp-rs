@@ -703,6 +703,16 @@ impl TempoProvider {
         }
         if let Some(zone) = &self.zone {
             let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
+            zone.reconcile_expired_blocking(
+                challenge,
+                &request,
+                chain_id,
+                origin.as_deref(),
+                &self.signer,
+                &self.signing_mode,
+                &rpc_provider,
+            )
+            .await?;
             if zone.pays(
                 challenge,
                 &request,

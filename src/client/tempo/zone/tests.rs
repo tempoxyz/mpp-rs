@@ -3268,3 +3268,254 @@ async fn test_sent_unresolved_withdrawal_stays_pending_past_expiry_until_reconci
         1
     );
 }
+
+#[tokio::test]
+async fn test_expired_unresolved_withdrawal_bounced_reconciles_and_allows_fresh_payment() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let origin = "https://api.example.com/paid";
+    let expired = challenge_with(
+        json!({}),
+        Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::seconds(301))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    );
+    let sender_tag = B256::repeat_byte(0xA1);
+    insert_withdrawal(&provider, &expired, "https://api.example.com", sender_tag);
+
+    // While still unresolved on-chain, a retry fails closed.
+    let next = same_terms(json!({}), "zone-challenge-after-bounce");
+    let error = provider
+        .pay_with_context(&next, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), expired.id);
+    assert!(sent.lock().unwrap().is_empty());
+
+    // Once the expired withdrawal bounces on-chain, reconciling removes it and
+    // lets the fresh payment proceed.
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, false, B256::repeat_byte(0x44))]);
+    let error = provider
+        .pay_with_context(&next, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), next.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    {
+        let zone = provider.zone.as_ref().unwrap();
+        let pending = zone.pending.lock().unwrap();
+        assert!(!pending
+            .values()
+            .any(|entry| entry.challenge.id == expired.id));
+        assert!(pending.values().any(|entry| entry.challenge.id == next.id));
+    }
+
+    // Retrying the expired challenge itself after its withdrawal bounces
+    // removes the pending entry and reports ZoneWithdrawalBounced without
+    // paying an expired Challenge.
+    let (provider2, sent2, logs2) = resumable_provider().await;
+    let sender_tag2 = B256::repeat_byte(0xA2);
+    insert_withdrawal(&provider2, &expired, "https://api.example.com", sender_tag2);
+    *logs2.lock().unwrap() = json!([settlement_log(sender_tag2, false, B256::repeat_byte(0x45))]);
+    match provider2
+        .pay_with_context(&expired, context_for(origin))
+        .await
+        .unwrap_err()
+    {
+        MppError::ZoneWithdrawalBounced {
+            challenge_id,
+            sender_tag: reported,
+            ..
+        } => {
+            assert_eq!(challenge_id, expired.id);
+            assert_eq!(reported, format!("{sender_tag2:#x}"));
+        }
+        other => panic!("expected ZoneWithdrawalBounced, got {other}"),
+    }
+    assert!(sent2.lock().unwrap().is_empty());
+    assert!(provider2
+        .zone
+        .as_ref()
+        .unwrap()
+        .pending
+        .lock()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_expired_unresolved_withdrawal_late_settlement_reconciles_without_expired_credential_and_unblocks_other_terms(
+) {
+    let (provider, sent, logs) = resumable_provider().await;
+    let origin = "https://api.example.com/paid";
+    let expired = challenge_with(
+        json!({}),
+        Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::seconds(301))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    );
+    let sender_tag = B256::repeat_byte(0xB1);
+    let entry = insert_withdrawal(&provider, &expired, "https://api.example.com", sender_tag);
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, true, B256::repeat_byte(0x55))]);
+
+    // Retrying same terms reconciles the expired withdrawal as redeemed_late
+    // without issuing an expired Credential and fails closed.
+    let same = same_terms(json!({}), "zone-challenge-same-after-late-settle");
+    match provider
+        .pay_with_context(&same, context_for(origin))
+        .await
+        .unwrap_err()
+    {
+        MppError::ZoneSettlementPending {
+            challenge_id,
+            sender_tag: reported,
+            ..
+        } => {
+            assert_eq!(challenge_id, expired.id);
+            assert_eq!(reported, format!("{sender_tag:#x}"));
+        }
+        other => panic!("expected ZoneSettlementPending, got {other}"),
+    }
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(
+        *entry.redeemed_late.lock().unwrap(),
+        Some(format!("{sender_tag:#x}"))
+    );
+
+    // A different-terms Challenge to the same origin/recipient is now unblocked.
+    let mut different = same_terms(json!({}), "zone-challenge-different-after-late-settle");
+    let mut req = different.request.decode_value().unwrap();
+    req["amount"] = json!("2000000");
+    different.request = Base64UrlJson::from_value(&req).unwrap();
+    let error = provider
+        .pay_with_context(&different, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), different.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_redeemed_late_withdrawal_does_not_block_different_terms_challenge() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let origin = "https://api.example.com/paid";
+    let expired_in_grace = challenge_with(
+        json!({}),
+        Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::seconds(60))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    );
+    let sender_tag = B256::repeat_byte(0xC1);
+    let entry = insert_withdrawal(
+        &provider,
+        &expired_in_grace,
+        "https://api.example.com",
+        sender_tag,
+    );
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, true, B256::repeat_byte(0x66))]);
+
+    // Redeem the late settlement within the grace window so redeemed_late is set
+    // while the entry remains in pending.
+    let credential = provider
+        .pay_with_context(&expired_in_grace, context_for(origin))
+        .await
+        .unwrap();
+    assert_eq!(credential.challenge.id, expired_in_grace.id);
+    assert_eq!(
+        *entry.redeemed_late.lock().unwrap(),
+        Some(format!("{sender_tag:#x}"))
+    );
+
+    // Same-terms retries still fail closed during the grace window.
+    let same = same_terms(json!({}), "zone-challenge-same-grace");
+    let error = provider
+        .pay_with_context(&same, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), expired_in_grace.id);
+    assert!(sent.lock().unwrap().is_empty());
+
+    // Different-terms Challenges to the same origin/recipient are NOT blocked
+    // by an already-reconciled redeemed_late entry.
+    let mut different = same_terms(json!({}), "zone-challenge-different-grace");
+    let mut req = different.request.decode_value().unwrap();
+    req["amount"] = json!("2000000");
+    different.request = Base64UrlJson::from_value(&req).unwrap();
+    let error = provider
+        .pay_with_context(&different, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), different.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_limited_provider_does_not_resume_zero_amount_or_other_chain_challenges() {
+    let (provider, sent, _) = resumable_provider().await;
+    let origin = "https://api.example.com/paid";
+    let first = challenge_with(json!({}), expires_in(600));
+    insert_withdrawal(
+        &provider,
+        &first,
+        "https://api.example.com",
+        B256::repeat_byte(0xD1),
+    );
+    let (limits, calls) = counting_limits();
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+
+    // Zero-amount proof Challenge targeting the same merchant must NOT trigger
+    // resumes_payment or fail with resume_only InvalidChallenge.
+    let mut zero_amount = same_terms(json!({}), "zero-proof-challenge");
+    let mut req = zero_amount.request.decode_value().unwrap();
+    req["amount"] = json!("0");
+    zero_amount.request = Base64UrlJson::from_value(&req).unwrap();
+    assert!(!limited.resumes_payment(&zero_amount));
+    let credential = limited
+        .pay_with_context(&zero_amount, context_for(origin))
+        .await
+        .unwrap();
+    assert_eq!(credential.challenge.id, zero_amount.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Other-chain offer targeting the same merchant must NOT trigger
+    // resumes_payment: LimitedProvider enforces spending bounds normally and,
+    // when the chain is allowed, TempoProvider returns ChainIdMismatch rather
+    // than resume_only's InvalidChallenge.
+    let other_chain = challenge_with(json!({ "chainId": 99999 }), expires_in(600));
+    assert!(!limited.resumes_payment(&other_chain));
+    let error = limited
+        .pay_with_context(&other_chain, context_for(origin))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Payment limit exceeded"),
+        "expected spending limit enforcement, got {error}"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+
+    let allow_other = crate::client::spend::LimitedProvider::new(
+        limited.inner().clone(),
+        crate::client::spend::SpendingLimits::new().max_payment([
+            crate::client::spend::AssetLimit::new(
+                "eip155:99999",
+                format!("{CURRENCY:#x}"),
+                10_000_000,
+            ),
+        ]),
+    );
+    assert!(!allow_other.resumes_payment(&other_chain));
+    let error = allow_other
+        .pay_with_context(&other_chain, context_for(origin))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, MppError::ChainIdMismatch { .. }),
+        "expected ChainIdMismatch, got {error}"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+}
