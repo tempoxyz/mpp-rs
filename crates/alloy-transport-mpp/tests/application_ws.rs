@@ -1054,3 +1054,72 @@ async fn malformed_caller_accept_payment_fails_closed() {
     );
     assert!(provider.paid_intents.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn unparsable_provider_accept_payment_header_still_connects() {
+    let observed_accept = Arc::new(StdMutex::new(None::<String>));
+    let observed_for_route = Arc::clone(&observed_accept);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            get(
+                move |headers: HeaderMap,
+                      upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| {
+                    let observed = Arc::clone(&observed_for_route);
+                    async move {
+                        match upgrade {
+                            Ok(ws) => ws.on_upgrade(|mut socket| async move {
+                                let Some(Ok(Message::Text(_))) = socket.next().await else {
+                                    return;
+                                };
+                                let receipt = json!({
+                                    "mpp": "payment-receipt",
+                                    "data": receipt(),
+                                });
+                                let _ = socket
+                                    .send(Message::Text(receipt.to_string().into()))
+                                    .await;
+                            }),
+                            Err(_) => {
+                                *observed.lock().unwrap() = headers
+                                    .get("accept-payment")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let session =
+                                    mpp::format_www_authenticate(&challenge_with_id("session-1"))
+                                        .expect("format session");
+                                (
+                                    StatusCode::PAYMENT_REQUIRED,
+                                    [(WWW_AUTHENTICATE, HeaderValue::from_str(&session).unwrap())],
+                                )
+                                    .into_response()
+                            }
+                        }
+                    }
+                },
+            ),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for custom_header in ["", "Tempo/Charge"] {
+        let provider = MultiIntentProvider::new(Some(custom_header));
+        let connector = MppApplicationWsConnect::new(
+            format!("ws://{address}/"),
+            provider.clone(),
+            provider.clone(),
+        );
+        let ws = connector.connect().await.unwrap();
+        ws.disconnect().await.unwrap();
+        assert_eq!(
+            observed_accept.lock().unwrap().as_deref(),
+            Some(custom_header)
+        );
+        assert_eq!(
+            provider.paid_intents.lock().unwrap().as_slice(),
+            ["session"]
+        );
+    }
+}

@@ -535,13 +535,11 @@ fn resolve_accept_payment<P: PaymentProvider>(
     let Some(accept) = provider.accept_payment_header() else {
         return Ok((None, None));
     };
-    let entries = accept_payment::parse(&accept).map_err(|error| {
-        MppError::InvalidConfig(format!("invalid Accept-Payment header: {error}"))
-    })?;
     let header = accept.parse().map_err(|error| {
         MppError::InvalidConfig(format!("invalid Accept-Payment header: {error}"))
     })?;
-    Ok((Some(header), Some(entries)))
+    let entries = accept_payment::parse(&accept).ok();
+    Ok((Some(header), entries))
 }
 
 /// Verify that a prepared or refreshed challenge remains supported, unexpired,
