@@ -185,10 +185,13 @@ struct PendingWithdrawal {
     /// continues from there, so a settlement older than the lookback window
     /// is still found.
     settlement_cursor: Mutex<SettlementCursor>,
-    /// Set when reconciliation found this withdrawal settled after its
+    /// When reconciliation found this withdrawal settled after its
     /// redemption window: the merchant was paid but no Credential can redeem
-    /// it, so the entry keeps blocking its terms instead of being evicted.
-    settled_after_window: std::sync::atomic::AtomicBool,
+    /// it. The entry keeps blocking its terms for
+    /// [`zone::MAX_ZONE_CREDENTIAL_GRACE`] after that, long enough for the
+    /// payment that found it to stop retrying, and is then evicted so a later
+    /// purchase with the same terms can pay.
+    settled_after_window: Mutex<Option<time::OffsetDateTime>>,
 }
 
 /// What the Zone showed of a withdrawal whose receipt had no
@@ -674,11 +677,7 @@ impl TempoZone {
         // window ends. Unresolved withdrawals stay until reconciled so retries
         // never pay the merchant a second time.
         pending.retain(|_, entry| {
-            if is_redeemable(&entry.challenge)
-                || entry
-                    .settled_after_window
-                    .load(std::sync::atomic::Ordering::SeqCst)
-            {
+            if is_redeemable(&entry.challenge) || blocks_after_window(entry) {
                 return true;
             }
             entry
@@ -913,7 +912,9 @@ impl TempoZone {
         if !is_redeemable(paid) {
             withdrawal
                 .settled_after_window
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_or_insert_with(time::OffsetDateTime::now_utc);
         }
         if is_own || same_terms || is_resume_only() {
             return Err(settlement_pending(paid, vec![sender_tag], zone_id));
@@ -2245,6 +2246,23 @@ fn is_redeemable(challenge: &PaymentChallenge) -> bool {
             )
             .is_none_or(|end| time::OffsetDateTime::now_utc() < end)
     })
+}
+
+/// Whether `entry`, found settled after its redemption window, still blocks
+/// its terms: for [`zone::MAX_ZONE_CREDENTIAL_GRACE`] after it was found.
+fn blocks_after_window(entry: &PendingWithdrawal) -> bool {
+    entry
+        .settled_after_window
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some_and(|found| {
+            found
+                .checked_add(
+                    time::Duration::try_from(zone::MAX_ZONE_CREDENTIAL_GRACE)
+                        .unwrap_or(time::Duration::MAX),
+                )
+                .is_none_or(|end| time::OffsetDateTime::now_utc() < end)
+        })
 }
 
 /// How long to wait for settlement: `timeout`, cut short at the challenge's

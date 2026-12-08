@@ -3503,6 +3503,45 @@ async fn test_expired_unresolved_withdrawal_late_settlement_reconciles_without_e
 }
 
 #[tokio::test]
+async fn test_withdrawal_settled_after_window_stops_blocking_its_terms_after_the_grace() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let origin = "https://api.example.com/paid";
+    let expired = challenge_with(
+        json!({}),
+        Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::seconds(301))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    );
+    let sender_tag = B256::repeat_byte(0xB2);
+    let entry = insert_withdrawal(&provider, &expired, "https://api.example.com", sender_tag);
+    *logs.lock().unwrap() = json!([settlement_log(sender_tag, true, B256::repeat_byte(0x56))]);
+
+    // Reconciling finds the settlement after the window and fails closed.
+    let same = same_terms(json!({}), "zone-challenge-same-after-window");
+    let error = provider
+        .pay_with_context(&same, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), expired.id);
+    assert!(entry.settled_after_window.lock().unwrap().is_some());
+    assert!(sent.lock().unwrap().is_empty());
+
+    // Once the grace has passed since it was found, the entry is evicted and
+    // a later purchase with the same terms pays.
+    *entry.settled_after_window.lock().unwrap() =
+        Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(301));
+    let later = same_terms(json!({}), "zone-challenge-same-after-grace");
+    let error = provider
+        .pay_with_context(&later, context_for(origin))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), later.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn test_redeemed_late_withdrawal_does_not_block_different_terms_challenge() {
     let (provider, sent, logs) = resumable_provider().await;
     let origin = "https://api.example.com/paid";
