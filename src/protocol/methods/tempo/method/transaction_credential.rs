@@ -157,20 +157,30 @@ const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
     "nonce already used",
 ];
 
+fn is_duplicate_send_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    DUPLICATE_SEND_MESSAGES
+        .iter()
+        .any(|duplicate| message.contains(duplicate))
+}
+
 fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
     match error {
         RpcError::ErrorResp(payload) => {
-            let message = payload.message.to_ascii_lowercase();
-            if DUPLICATE_SEND_MESSAGES
-                .iter()
-                .any(|duplicate| message.contains(duplicate))
-            {
+            if is_duplicate_send_message(&payload.message) {
                 SendFailure::Duplicate
             } else if payload.code == SYNC_SEND_TIMEOUT_CODE {
                 SendFailure::Unknown
             } else {
                 SendFailure::Refused
             }
+        }
+        // A gateway may carry the node's refusal in an HTTP error body, whatever
+        // its status, as mppx matches the message anywhere in the error.
+        RpcError::Transport(TransportErrorKind::HttpError(http))
+            if is_duplicate_send_message(&http.body) =>
+        {
+            SendFailure::Duplicate
         }
         RpcError::Transport(TransportErrorKind::HttpError(http)) if http.status < 500 => {
             SendFailure::Refused
@@ -836,4 +846,38 @@ fn parse_hosted_record(
         .and_then(|address| address.parse::<Address>().ok())
         .ok_or_else(invalid)?;
     Ok((transaction.to_vec(), fee_payer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::transports::HttpError;
+
+    fn http_error(status: u16, body: &str) -> RpcError<TransportErrorKind> {
+        RpcError::Transport(TransportErrorKind::HttpError(HttpError {
+            status,
+            body: body.to_string(),
+        }))
+    }
+
+    #[test]
+    fn test_classify_http_error_body_duplicate_whatever_status() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Already Known"}}"#;
+        assert_eq!(
+            classify_send_failure(&http_error(502, body)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(400, body)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(503, "bad gateway")),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(429, "rate limited")),
+            SendFailure::Refused
+        );
+    }
 }
