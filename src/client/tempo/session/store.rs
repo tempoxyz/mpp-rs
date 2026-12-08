@@ -355,7 +355,7 @@ pub(crate) struct OriginBoundChannelStore {
     wallet: Option<(Address, Address)>,
     /// The namespace each channel this provider read, wrote or opened
     /// belongs to.
-    claims: Mutex<HashMap<B256, Option<String>>>,
+    claims: Arc<Mutex<HashMap<B256, Option<String>>>>,
 }
 
 impl OriginBoundChannelStore {
@@ -370,7 +370,7 @@ impl OriginBoundChannelStore {
             inner,
             origin,
             wallet: None,
-            claims: Mutex::default(),
+            claims: Arc::default(),
         }
     }
 
@@ -392,7 +392,7 @@ impl OriginBoundChannelStore {
             inner: self.inner.clone(),
             origin: self.origin.clone(),
             wallet: Some(wallet),
-            claims: Mutex::default(),
+            claims: self.claims.clone(),
         }
     }
 
