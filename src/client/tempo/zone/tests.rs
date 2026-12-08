@@ -126,48 +126,56 @@ async fn test_pays_from_zone_on_challenge_chain() {
     }
 }
 
-/// A push-only challenge with a server memo can't be paid with a hash, but
-/// a Zone that accepts it still pays it with a `zone` Credential.
+/// A Zone withdrawal is a push payment, so a challenge with a server memo is
+/// never paid from the Zone, as mppx's client: a push-only one is skipped and
+/// fails before anything is sent, and one that allows pull is paid on Tempo.
 #[tokio::test]
-async fn test_zone_pays_push_only_challenge_with_server_memo() {
+async fn test_zone_never_pays_a_challenge_with_server_memo() {
     let (zone_url, zone_calls) = unused_zone_rpc().await;
     let (provider, _) =
         provider_with_zone(TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap()).await;
     let memo = format!("0x{}", "ab".repeat(32));
-    let challenge = challenge_with(json!({ "memo": memo, "supportedModes": ["push"] }), None);
+    let push_only = challenge_with(json!({ "memo": memo, "supportedModes": ["push"] }), None);
 
-    assert_eq!(
-        provider.select_challenge(&[&challenge]).map(|c| &c.id),
-        Some(&challenge.id)
+    assert!(provider.select_challenge(&[&push_only]).is_none());
+    let error = provider.pay(&push_only).await.unwrap_err();
+    assert!(
+        error.to_string().contains("does not support pull mode"),
+        "{error}"
     );
-    let error = provider.pay(&challenge).await.unwrap_err();
-    assert!(error.to_string().contains("zone used"), "{error}");
-    assert!(!zone_calls.lock().unwrap().is_empty());
 
-    // Without a Zone that accepts it, the offer is skipped.
-    let elsewhere = challenge_with(
-        json!({ "memo": memo, "supportedModes": ["push"], "zones": [4] }),
-        None,
-    );
-    assert!(provider.select_challenge(&[&elsewhere]).is_none());
-    let (tempo_url, _) = tempo_rpc(Arc::new(Mutex::new(json!([])))).await;
-    let plain = TempoProvider::new(payer(), tempo_url).unwrap();
-    assert!(plain.select_challenge(&[&challenge]).is_none());
-
-    // When the Zone would decline it (here, too close to its expiry to
-    // settle), a later pull offer is chosen instead.
-    let mut expiring = challenge_with(
-        json!({ "memo": memo, "supportedModes": ["push"] }),
-        expires_in(5),
-    );
-    expiring.id = "expiring".into();
     let mut pull = challenge_with(json!({ "memo": memo, "supportedModes": ["pull"] }), None);
     pull.id = "pull".into();
     assert_eq!(
         provider
-            .select_challenge(&[&expiring, &pull])
+            .select_challenge(&[&push_only, &pull])
             .map(|c| c.id.as_str()),
         Some("pull")
+    );
+    for modes in [json!(["push", "pull"]), json!(null)] {
+        let challenge = challenge_with(json!({ "memo": memo, "supportedModes": modes }), None);
+        let request: ChargeRequest = challenge.request.decode().unwrap();
+        let signer = TempoPrimitiveSigner::from(payer());
+        assert!(!provider
+            .zone
+            .as_ref()
+            .unwrap()
+            .pays(
+                &challenge,
+                &request,
+                42431,
+                &signer,
+                &TempoSigningMode::Direct
+            )
+            .unwrap());
+    }
+    assert!(zone_calls.lock().unwrap().is_empty());
+
+    // Without a memo, the Zone pays a push-only challenge.
+    let plain = challenge_with(json!({ "supportedModes": ["push"] }), None);
+    assert_eq!(
+        provider.select_challenge(&[&plain]).map(|c| &c.id),
+        Some(&plain.id)
     );
 }
 
@@ -180,8 +188,7 @@ async fn test_zone_may_pay_keeps_an_offer_it_cannot_decide() {
     let zone = TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap();
     let signer = TempoPrimitiveSigner::from(payer());
     let signing_mode = TempoSigningMode::Direct;
-    let memo = format!("0x{}", "ab".repeat(32));
-    let details = json!({ "memo": memo, "supportedModes": ["push"] });
+    let details = json!({ "supportedModes": ["push"] });
 
     // An expired challenge with no withdrawal outstanding: `pays` errors.
     let expired = challenge_with(details.clone(), expires_in(-60));

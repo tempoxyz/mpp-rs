@@ -14,11 +14,36 @@ use super::types::Base64UrlJson;
 /// Reserved metadata key of the expiry grace marker.
 pub(crate) const EXPIRY_GRACE_KEY: &str = "_mppx_expiry_grace";
 
-/// Whether `opaque` carries the expiry grace marker.
-pub(crate) fn has_expiry_grace(opaque: Option<&Base64UrlJson>) -> bool {
+/// Marker value this release issues. Earlier releases issued `"1"` and held
+/// only Zone withdrawal claims through the grace, so only `"2"` grants the
+/// grace to `hash` Credentials, as in mppx.
+const EXPIRY_GRACE_VERSION: &str = "2";
+
+/// The expiry grace marker's value in `opaque`, if any.
+fn expiry_grace(opaque: Option<&Base64UrlJson>) -> Option<String> {
     opaque
         .and_then(|opaque| opaque.decode_value().ok())
-        .is_some_and(|meta| meta.get(EXPIRY_GRACE_KEY).and_then(|v| v.as_str()) == Some("1"))
+        .and_then(|meta| {
+            meta.get(EXPIRY_GRACE_KEY)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+}
+
+/// Whether `opaque` carries the expiry grace marker, from this or an earlier
+/// release.
+pub(crate) fn has_expiry_grace(opaque: Option<&Base64UrlJson>) -> bool {
+    matches!(
+        expiry_grace(opaque).as_deref(),
+        Some("1" | EXPIRY_GRACE_VERSION)
+    )
+}
+
+/// Whether `opaque` carries the expiry grace marker this release issues,
+/// which an earlier release never did: only such a challenge's `hash`
+/// Credential gets the grace.
+pub(crate) fn has_hash_expiry_grace(opaque: Option<&Base64UrlJson>) -> bool {
+    expiry_grace(opaque).as_deref() == Some(EXPIRY_GRACE_VERSION)
 }
 
 /// `opaque` with the expiry grace marker when `grace` is true, and without
@@ -38,7 +63,7 @@ pub(crate) fn with_expiry_grace(
     }
     meta.remove(EXPIRY_GRACE_KEY);
     if grace {
-        meta.insert(EXPIRY_GRACE_KEY.into(), "1".into());
+        meta.insert(EXPIRY_GRACE_KEY.into(), EXPIRY_GRACE_VERSION.into());
     }
     if meta.is_empty() && opaque.is_none() {
         return None;
@@ -60,6 +85,7 @@ mod tests {
     fn marks_and_unmarks_opaque() {
         let marked = with_expiry_grace(None, true).unwrap();
         assert!(has_expiry_grace(Some(&marked)));
+        assert!(has_hash_expiry_grace(Some(&marked)));
         assert_eq!(
             with_expiry_grace(Some(&marked), false),
             Some(opaque(serde_json::json!({})))
@@ -72,6 +98,14 @@ mod tests {
         assert!(!has_expiry_grace(Some(&route)));
         assert_eq!(with_expiry_grace(Some(&marked), false), Some(route.clone()));
         assert_eq!(with_expiry_grace(Some(&route), false), Some(route.clone()));
+    }
+
+    #[test]
+    fn earlier_marker_grants_no_hash_grace() {
+        let earlier = opaque(serde_json::json!({ EXPIRY_GRACE_KEY: "1" }));
+        assert!(has_expiry_grace(Some(&earlier)));
+        assert!(!has_hash_expiry_grace(Some(&earlier)));
+        assert!(!has_hash_expiry_grace(None));
     }
 
     #[test]

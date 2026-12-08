@@ -556,6 +556,144 @@ async fn test_instances_sharing_a_store_reject_a_replayed_hash() {
     second.verify(&credential, &request).await.unwrap();
 }
 
+// ==================== Credential grace ====================
+
+/// [`hash_replay_fixture`] for a challenge that expired `ago` before now,
+/// marked with the expiry grace `marker` (`None` for none), and the expiry
+/// in whole seconds.
+fn expired_hash_fixture(
+    ago: time::Duration,
+    marker: Option<&str>,
+) -> (ChargeRequest, PaymentCredential, serde_json::Value, u64) {
+    let (request, mut credential, receipt) = hash_replay_fixture();
+    let expires_at = (time::OffsetDateTime::now_utc() - ago)
+        .replace_nanosecond(0)
+        .unwrap();
+    credential.challenge.expires = Some(
+        expires_at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+    );
+    credential.challenge.opaque = marker.map(|marker| {
+        Base64UrlJson::from_value(&serde_json::json!({ "_mppx_expiry_grace": marker })).unwrap()
+    });
+    let expires = u64::try_from(expires_at.unix_timestamp()).unwrap();
+    (request, credential, receipt, expires)
+}
+
+/// A method with a 60-second credential grace whose provider answers
+/// `answers` in order.
+fn grace_hash_method(
+    answers: &[serde_json::Value],
+    grace: std::time::Duration,
+) -> ChargeMethod<impl alloy::providers::Provider<tempo_alloy::TempoNetwork> + Clone + 'static> {
+    let asserter = alloy::providers::mock::Asserter::new();
+    for answer in answers {
+        asserter.push_success(answer);
+    }
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider)
+        .with_credential_grace(grace)
+        .unwrap();
+    method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();
+    method
+}
+
+/// A hash Credential presented after its challenge expired is accepted
+/// within the grace for a transaction mined before the expiry, once: a
+/// replay is refused before reading the chain, as in mppx.
+#[tokio::test]
+async fn test_credential_grace_accepts_hash_mined_before_expiry_once() {
+    use super::zone_credential::block_at;
+    let (request, credential, receipt, expires) =
+        expired_hash_fixture(time::Duration::seconds(1), Some("2"));
+    let grace = std::time::Duration::from_secs(60);
+    let method = grace_hash_method(&[receipt, block_at(expires - 30)], grace);
+    method.verify(&credential, &request).await.unwrap();
+
+    // No RPC answers are left: reading the chain would fail differently.
+    let error = method.verify(&credential, &request).await.unwrap_err();
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "{error}"
+    );
+}
+
+/// A hash Credential for a transaction mined at or after the expiry did not
+/// pay for the expired challenge.
+#[tokio::test]
+async fn test_credential_grace_rejects_hash_mined_after_expiry() {
+    use super::zone_credential::block_at;
+    let (request, credential, receipt, expires) =
+        expired_hash_fixture(time::Duration::seconds(1), Some("2"));
+    let method = grace_hash_method(
+        &[receipt, block_at(expires)],
+        std::time::Duration::from_secs(60),
+    );
+    let error = method.verify(&credential, &request).await.unwrap_err();
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Expired),
+        "{error}"
+    );
+}
+
+/// A hash Credential gets no grace by default, past the grace, without the
+/// issuance marker, or for the marker an earlier release issued (whose
+/// replay claims ended at the expiry), and is refused without reading the
+/// chain.
+#[tokio::test]
+async fn test_credential_grace_needs_a_grace_and_this_release_marker() {
+    for (ago, marker, grace) in [
+        (1, Some("2"), 0),
+        (61, Some("2"), 60),
+        (1, None, 60),
+        (1, Some("1"), 60),
+    ] {
+        let (request, credential, _, _) =
+            expired_hash_fixture(time::Duration::seconds(ago), marker);
+        // No RPC answers are queued: reading the chain would fail differently.
+        let method = grace_hash_method(&[], std::time::Duration::from_secs(grace));
+        let error = method.verify(&credential, &request).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            Some(crate::protocol::traits::ErrorCode::Expired),
+            "{ago} {marker:?} {grace}: {error}"
+        );
+    }
+}
+
+/// After `Mpp` checked the expiry, a hash Credential whose challenge expires
+/// during verification's RPC calls is still accepted, even with no grace,
+/// when its transaction was mined before the expiry.
+#[tokio::test]
+async fn test_hash_expiring_after_the_server_check_is_accepted() {
+    use super::zone_credential::block_at;
+    let (request, credential, receipt, expires) =
+        expired_hash_fixture(time::Duration::seconds(1), None);
+    let mut method = grace_hash_method(
+        &[receipt.clone(), block_at(expires - 30)],
+        std::time::Duration::ZERO,
+    );
+    method.authenticated_expiry = true;
+    method.verify(&credential, &request).await.unwrap();
+
+    // It still has to be mined before the expiry.
+    let (request, credential, receipt, expires) =
+        expired_hash_fixture(time::Duration::seconds(1), None);
+    let mut method = grace_hash_method(&[receipt, block_at(expires)], std::time::Duration::ZERO);
+    method.authenticated_expiry = true;
+    let error = method.verify(&credential, &request).await.unwrap_err();
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Expired),
+        "{error}"
+    );
+}
+
 // ==================== Push payments and attribution ====================
 
 const PUSH_REALM: &str = "api.example.com";

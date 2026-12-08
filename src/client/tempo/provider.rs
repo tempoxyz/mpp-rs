@@ -847,9 +847,9 @@ impl PaymentProvider for TempoProvider {
     }
 
     /// Skip offers that violate the currency or amount policy, or that only a
-    /// hash credential could pay when servers refuse one (a `methodDetails.memo`
-    /// with only `push` in `supportedModes`) and the configured Zone can't,
-    /// so an acceptable offer can be chosen.
+    /// push payment could pay when servers refuse one (a `methodDetails.memo`
+    /// with only `push` in `supportedModes`), so an acceptable offer can be
+    /// chosen. The configured Zone keeps an offer it pays.
     fn select_challenge<'a>(
         &self,
         challenges: &[&'a PaymentChallenge],
@@ -862,8 +862,7 @@ impl PaymentProvider for TempoProvider {
             return challenges.first().copied();
         }
         challenges.iter().copied().find(|challenge| {
-            // A Zone withdrawal pays with a `zone` Credential, which a memo
-            // doesn't rule out.
+            // The Zone never pays an offer with a server memo.
             (super::charge::can_pay_offer(challenge)
                 || self
                     .zone

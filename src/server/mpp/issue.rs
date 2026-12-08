@@ -75,7 +75,7 @@ where
 
     /// [`apply_pinned_opaque`](Self::apply_pinned_opaque) for a Tempo charge
     /// challenge, with a nonce when `nonce` is set: while
-    /// `zone_credential_grace` is on, its `opaque` also carries the HMAC-bound
+    /// `credential_grace` is on, its `opaque` also carries the HMAC-bound
     /// expiry grace marker (`_mppx_expiry_grace`), as mppx's
     /// `CredentialExpiry.issuanceMeta`. Only a challenge issued with the
     /// marker gets the grace.
@@ -85,11 +85,7 @@ where
         challenge: PaymentChallenge,
         nonce: bool,
     ) -> Result<PaymentChallenge> {
-        self.pin_opaque(
-            challenge,
-            nonce,
-            !self.config.zone_credential_grace.is_zero(),
-        )
+        self.pin_opaque(challenge, nonce, !self.config.credential_grace.is_zero())
     }
 
     /// Stamp the route's `opaque`, adding the nonce only when `nonce` is
@@ -117,7 +113,7 @@ where
             &challenge.realm,
             challenge.method.as_str(),
             challenge.intent.as_str(),
-            challenge.request.raw(),
+            challenge.request.canonical_raw().as_ref(),
             challenge.expires.as_deref(),
             challenge.digest.as_deref(),
             challenge.opaque.as_ref().map(|o| o.raw()),
@@ -301,7 +297,7 @@ where
         #[cfg(feature = "tempo")]
         self.check_tempo_request(&mut challenge)?;
         #[cfg(feature = "tempo")]
-        let expiry_grace = !self.config.zone_credential_grace.is_zero();
+        let expiry_grace = !self.config.credential_grace.is_zero();
         #[cfg(not(feature = "tempo"))]
         let expiry_grace = false;
         let opaque = crate::protocol::core::expiry_grace::with_expiry_grace(
@@ -319,7 +315,7 @@ where
             &challenge.realm,
             challenge.method.as_str(),
             challenge.intent.as_str(),
-            challenge.request.raw(),
+            challenge.request.canonical_raw().as_ref(),
             challenge.expires.as_deref(),
             challenge.digest.as_deref(),
             challenge.opaque.as_ref().map(|o| o.raw()),
@@ -680,7 +676,7 @@ where
             &challenge.realm,
             challenge.method.as_str(),
             challenge.intent.as_str(),
-            challenge.request.raw(),
+            challenge.request.canonical_raw().as_ref(),
             challenge.expires.as_deref(),
             Some(&digest),
             challenge.opaque.as_ref().map(|o| o.raw()),

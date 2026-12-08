@@ -275,9 +275,13 @@ fn is_tchar_symbol(byte: u8) -> bool {
     )
 }
 
-/// Whether a field value starts with the `Payment` auth-scheme.
-pub(super) fn starts_with_payment_scheme(input: &str) -> bool {
-    matches!(Tokenizer::new(input).next(), Some(Ok(token)) if token.is_payment_scheme())
+/// Whether a field value holds a `Payment` auth-scheme, also after challenges
+/// of other schemes, read up to the first token that fails to tokenize, as
+/// `parse_www_authenticate` reads it.
+pub(super) fn has_payment_scheme(input: &str) -> bool {
+    Tokenizer::new(input)
+        .map_while(|token| token.ok())
+        .any(|token| token.is_payment_scheme())
 }
 
 /// Escape a string for use in a quoted-string header value.

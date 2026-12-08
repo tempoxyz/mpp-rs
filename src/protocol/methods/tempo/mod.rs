@@ -629,8 +629,9 @@ pub fn generate_challenge_id(
 
 /// Generate a challenge ID from a JSON request value using HMAC-SHA256.
 ///
-/// This is a convenience function that serializes the request to compact JSON,
-/// base64url encodes it, and generates the challenge ID.
+/// This is a convenience function that serializes the request to its JCS
+/// (RFC 8785) canonical form, base64url encodes it, and generates the challenge
+/// ID, so the ID matches the one verification computes.
 ///
 /// # Arguments
 ///
@@ -676,7 +677,7 @@ pub fn generate_challenge_id_from_request(
 ) -> crate::error::Result<String> {
     use crate::protocol::core::base64url_encode;
 
-    let request_json = serde_json::to_string(request)?;
+    let request_json = serde_json_canonicalizer::to_string(request)?;
     let request_b64 = base64url_encode(request_json.as_bytes());
 
     Ok(generate_challenge_id(
@@ -996,6 +997,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_challenge_id_from_request_binds_canonical_request() {
+        // Verification hashes the JCS form of the request, so a float such as
+        // 1.0 must hash as 1, matching the ID a server checks.
+        use crate::protocol::core::base64url_encode;
+        let id = generate_challenge_id_from_request(
+            "test-secret-key-12345",
+            "api.example.com",
+            "tempo",
+            "charge",
+            &serde_json::json!({"b": 1.0, "a": "1"}),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let canonical = base64url_encode(br#"{"a":"1","b":1}"#);
+        assert_eq!(
+            id,
+            generate_challenge_id(
+                "test-secret-key-12345",
+                "api.example.com",
+                "tempo",
+                "charge",
+                &canonical,
+                None,
+                None,
+                None,
+            )
+        );
+    }
+
     /// Cross-SDK compatibility tests using conformance test vectors.
     /// These test cases are from mpp-sdks/conformance/vectors/challenge-id.json
     /// and verify that Rust produces the same challenge IDs as TypeScript and Python.
@@ -1086,7 +1119,7 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(id, "JYtuAXY3wf1gGVFa4L0MsUOwQ90BQISm7wkepNiHbeM");
+            assert_eq!(id, "J6w7zq6nHLnchss3AYbLxNirdpuaV8_Msn37DQSz6Bw");
         }
 
         #[test]
@@ -1146,7 +1179,7 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(id, "54NwtlhzrjHd2Qox2EaElEA9dl73bZ1Y-rig6Ri8Xy8");
+            assert_eq!(id, "1_GKJqATKvVnIUY3f8MFq48bMs18JHz_3CBK8pu52yA");
         }
 
         #[test]
@@ -1171,7 +1204,7 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(id, "BdPQxVJ56pvRJnM-r7wh_ppka5hOJH_6XpRK4gM9paI");
+            assert_eq!(id, "VkSq83C7vQFvdX3MqHM7s-N1QOo2nae4F1iHmbV5pgg");
         }
     }
 }

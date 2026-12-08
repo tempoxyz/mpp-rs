@@ -59,7 +59,7 @@ where
     /// Reject unless the credential's echoed `opaque` equals the configured
     /// one, ignoring the per-challenge `_mpp_nonce` and mppx's `_mppx_nonce`,
     /// and the expiry grace marker (`_mppx_expiry_grace`) that Tempo charge
-    /// challenges carry while `zone_credential_grace` is on.
+    /// challenges carry while `credential_grace` is on.
     pub(super) fn verify_opaque(
         &self,
         credential: &PaymentCredential,
@@ -301,7 +301,7 @@ where
                 })?;
 
         if expires_at <= time::OffsetDateTime::now_utc()
-            && !self.in_zone_grace(credential, expires_at)
+            && !self.in_credential_grace(credential, expires_at)
         {
             return Err(VerificationError::expired(format!(
                 "Challenge expired at {}",
@@ -312,31 +312,37 @@ where
         Ok(())
     }
 
-    /// Whether an expired challenge's credential is a `zone` Credential still
-    /// within the handler's `zone_credential_grace`. Only a Zone withdrawal
-    /// gets the grace: the method then requires its settlement to predate the
-    /// expiry.
+    /// Whether an expired challenge's credential is a `hash` or `zone`
+    /// Credential still within the handler's `credential_grace`, as mppx's
+    /// `credentialGraceMs`. Only those get the grace: the method then requires
+    /// their transaction to predate the expiry.
     #[cfg(feature = "tempo")]
-    fn in_zone_grace(
+    fn in_credential_grace(
         &self,
         credential: &PaymentCredential,
         expires_at: time::OffsetDateTime,
     ) -> bool {
-        let grace = self.config.zone_credential_grace;
+        use crate::protocol::core::expiry_grace::{has_expiry_grace, has_hash_expiry_grace};
+        let grace = self.config.credential_grace;
+        if grace.is_zero() {
+            return false;
+        }
         // Only a challenge issued with the grace on, which carries the
-        // HMAC-bound marker, gets it.
-        !grace.is_zero()
-            && crate::protocol::core::expiry_grace::has_expiry_grace(
-                credential.challenge.opaque.as_ref(),
-            )
-            && credential
-                .charge_payload()
-                .is_ok_and(|payload| payload.is_zone())
-            && time::OffsetDateTime::now_utc() < expires_at + grace
+        // HMAC-bound marker, gets it; a `hash` Credential only for the marker
+        // this release issues.
+        let opaque = credential.challenge.opaque.as_ref();
+        let eligible = credential.charge_payload().is_ok_and(|payload| {
+            (payload.is_zone() && has_expiry_grace(opaque))
+                || (payload.is_hash() && has_hash_expiry_grace(opaque))
+        });
+        // Compare the time since expiry with the grace instead of adding the
+        // grace to the expiry: a custom method's grace is unbounded, and the
+        // sum can overflow.
+        eligible && time::OffsetDateTime::now_utc() - expires_at < grace
     }
 
     #[cfg(not(feature = "tempo"))]
-    fn in_zone_grace(
+    fn in_credential_grace(
         &self,
         _credential: &PaymentCredential,
         _expires_at: time::OffsetDateTime,
@@ -356,7 +362,7 @@ where
                     &self.config.realm,
                     credential.challenge.method.as_str(),
                     credential.challenge.intent.as_str(),
-                    credential.challenge.request.raw(),
+                    credential.challenge.request.canonical_raw().as_ref(),
                     credential.challenge.expires.as_deref(),
                     credential.challenge.digest.as_deref(),
                     credential.challenge.opaque.as_ref().map(|o| o.raw()),
