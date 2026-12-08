@@ -6,6 +6,7 @@ use alloy::eips::Decodable2718;
 use alloy::network::ReceiptResponse;
 use alloy::primitives::{keccak256, Address, Bytes, TxKind, B256};
 use alloy::providers::Provider;
+use alloy::transports::{RpcError, TransportErrorKind};
 use tempo_alloy::primitives::transaction::Call;
 use tempo_alloy::TempoNetwork;
 
@@ -123,6 +124,29 @@ pub(super) struct TransactionValidationOptions<'a> {
     /// attribution memo, but may carry no other Challenge's: see
     /// [`bound_memo_optional`].
     pub(super) bound_memo_optional: bool,
+}
+
+/// The error code `eth_sendRawTransactionSync` answers with when the node
+/// admitted the transaction but no receipt arrived in time (EIP-7966).
+const SYNC_SEND_TIMEOUT_CODE: i64 = 4;
+
+/// Whether a failed `eth_sendRawTransactionSync` leaves open that the node
+/// admitted this very send: the reply was lost or unreadable, or the node
+/// pooled the transaction but no receipt arrived in time (EIP-7966 code 4).
+/// Any other error answer refused this send, so a receipt for the same hash
+/// comes from a submission made elsewhere.
+fn may_have_admitted_send(error: &RpcError<TransportErrorKind>) -> bool {
+    match error {
+        RpcError::ErrorResp(payload) => payload.code == SYNC_SEND_TIMEOUT_CODE,
+        RpcError::Transport(_) | RpcError::NullResp | RpcError::DeserError { .. } => true,
+        _ => false,
+    }
+}
+
+/// The store key of a transaction this server sent without learning the
+/// outcome, recording the Challenge it was sent for (mppx's broadcast record).
+fn own_broadcast_key(tx_hash: B256) -> String {
+    format!("mpp:charge:own-broadcast:{tx_hash:#x}")
 }
 
 /// Whether a pull transaction for `charge` may pay without the Challenge's
@@ -358,6 +382,21 @@ where
         (receipt.transaction_hash() == tx_hash).then_some(receipt)
     }
 
+    /// Whether this server sent `tx_hash` for `challenge_id` on an earlier
+    /// attempt whose outcome it could not learn (mppx's `isOwnBroadcast`).
+    async fn is_own_broadcast(&self, tx_hash: B256, challenge_id: &str) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let Ok(Some(record)) = store.get(&own_broadcast_key(tx_hash)).await else {
+            return false;
+        };
+        record
+            .get("challengeId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|recorded| crate::protocol::core::constant_time_eq(recorded, challenge_id))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn broadcast_transaction(
         &self,
@@ -564,8 +603,8 @@ where
                 self.provider
                     .raw_request("eth_sendRawTransactionSync".into(), [raw_hex])
                     .await;
-            let receipt = match broadcast {
-                Ok(receipt) => receipt,
+            let (receipt, submitted_elsewhere) = match broadcast {
+                Ok(receipt) => (receipt, false),
                 Err(broadcast_error) => {
                     // The node may have included the transaction before its
                     // reply failed. Recover only when the store reserved this
@@ -575,18 +614,34 @@ where
                     // broadcast releases the reservation below, so a retry of
                     // the same bytes can reach recovery once the transaction
                     // lands; the replay claim still prevents double acceptance.
+                    let final_hash = keccak256(&final_tx_bytes);
                     let recovered = match &submission_key {
-                        Some(_) => {
-                            self.recover_broadcast_receipt(keccak256(&final_tx_bytes))
-                                .await
-                        }
+                        Some(_) => self.recover_broadcast_receipt(final_hash).await,
                         None => None,
                     };
-                    recovered.ok_or_else(|| {
-                        VerificationError::network_error(format!(
+                    let admitted = may_have_admitted_send(&broadcast_error);
+                    let Some(receipt) = recovered else {
+                        // Remember a send the node may hold, for this
+                        // Challenge only, so a retry that finds the node
+                        // already holding it recovers it as this server's own.
+                        if let (true, Some(store)) = (admitted, &self.store) {
+                            let _ = store
+                                .put(
+                                    &own_broadcast_key(final_hash),
+                                    serde_json::json!({ "challengeId": challenge_id }),
+                                )
+                                .await;
+                        }
+                        return Err(VerificationError::network_error(format!(
                             "Failed to broadcast: {broadcast_error}"
-                        ))
-                    })?
+                        )));
+                    };
+                    // The node refused this send yet has a receipt for its
+                    // hash: someone else submitted the transaction, unless
+                    // this server did on an earlier attempt for this Challenge.
+                    let elsewhere =
+                        !admitted && !self.is_own_broadcast(final_hash, challenge_id).await;
+                    (receipt, elsewhere)
                 }
             };
 
@@ -611,7 +666,17 @@ where
                     settlement_senders: &settlement_senders,
                 },
             )?;
-            if bound_memo_optional(charge, digest) {
+            if !bound_memo_optional(charge, digest) {
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            } else if submitted_elsewhere {
+                // Only this server's own broadcast ties a transfer without
+                // attribution to this Challenge. Another server with its own
+                // store, such as another realm with the same payment terms and
+                // fee payer, may have sponsored and accepted the same
+                // transaction: its receipt must carry this Challenge's memo.
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)
+                    .map_err(|error| VerificationError::credential_replayed(error.message))?;
+            } else {
                 reject_unbound_attribution(
                     matched_logs.iter().filter_map(|log| match log {
                         MatchedTransferLog::Transfer => None,
@@ -621,8 +686,6 @@ where
                     realm,
                 )
                 .map_err(|error| VerificationError::credential_replayed(error.message))?;
-            } else {
-                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
             }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the
@@ -656,9 +719,14 @@ where
             if let (Some(store), Some(key)) = (&self.store, &submission_key) {
                 let _ = store.delete(key).await;
             }
-        } else if let (Some(store), Some(key)) = (&self.store, &hosted_record) {
+        } else if let Some(store) = &self.store {
             // Settled: the transaction hash claim now guards it.
-            let _ = store.delete(key).await;
+            if let Some(key) = &hosted_record {
+                let _ = store.delete(key).await;
+            }
+            let _ = store
+                .delete(&own_broadcast_key(keccak256(&final_tx_bytes)))
+                .await;
         }
         result
     }
