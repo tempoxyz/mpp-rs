@@ -409,6 +409,52 @@ async fn test_does_not_pay_a_challenge_on_another_chain_from_the_zone() {
     assert!(zone_calls.lock().unwrap().is_empty());
 }
 
+/// A Challenge on another chain to a merchant a sent withdrawal pays fails
+/// closed rather than paying it again there.
+#[tokio::test]
+async fn test_challenge_on_another_chain_never_pays_a_merchant_a_withdrawal_may_pay() {
+    let (provider, sent, _) = resumable_provider().await;
+    let first = challenge_with(json!({}), expires_in(600));
+    insert_withdrawal(
+        &provider,
+        &first,
+        "https://api.example.com",
+        B256::repeat_byte(0xE1),
+    );
+    let zone = provider.zone.as_ref().unwrap();
+    let other_chain = same_terms(json!({ "chainId": 4217 }), "zone-challenge-other-chain");
+    let request: ChargeRequest = other_chain.request.decode().unwrap();
+    let signer = TempoPrimitiveSigner::from(payer());
+    for chain_id in [42431, 4217] {
+        let error = zone
+            .pays(
+                &other_chain,
+                &request,
+                chain_id,
+                Some("https://api.example.com"),
+                &signer,
+                &TempoSigningMode::Direct,
+            )
+            .unwrap_err();
+        assert_eq!(pending_challenge_id(error), first.id);
+    }
+    // A retry of the withdrawal's own challenge, signed for another chain,
+    // fails closed too.
+    let request: ChargeRequest = first.request.decode().unwrap();
+    let error = zone
+        .pays(
+            &first,
+            &request,
+            4217,
+            Some("https://api.example.com"),
+            &signer,
+            &TempoSigningMode::Direct,
+        )
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), first.id);
+    assert!(sent.lock().unwrap().is_empty());
+}
+
 #[test]
 fn test_rejects_zone_without_zone_id() {
     let zone = TempoZone::new("http://127.0.0.1:1", 42_431).unwrap();
@@ -2027,6 +2073,86 @@ async fn test_bounded_settlement_waits_continue_where_the_previous_one_stopped()
 }
 
 #[tokio::test]
+async fn test_resumed_settlement_wait_searches_again_blocks_first_searched_near_the_tip() {
+    // The first query covers the settlement's block while it is near Tempo's
+    // latest block, and a lagging log index answers it without the event.
+    // Tempo then moves far ahead, and the wait searches the newer blocks.
+    // Those are not where the search continues: a resumed wait searches the
+    // first blocks again and finds the settlement.
+    let sender_tag = B256::repeat_byte(0x01);
+    let settled_at = 50;
+    let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lagging = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tempo_url, _) = {
+        let (heads, lagging) = (heads.clone(), lagging.clone());
+        spawn_rpc(Arc::new(move |method, params| match method {
+            "eth_blockNumber" => {
+                let head = if heads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    100
+                } else {
+                    100 + 3 * (LOOKBACK_BLOCKS + 1)
+                };
+                Ok(json!(format!("{head:#x}")))
+            }
+            "eth_getLogs" => {
+                let block = |key: &str| {
+                    u64::from_str_radix(
+                        params[0][key]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap()
+                };
+                let (from, to) = (block("fromBlock"), block("toBlock"));
+                Ok(
+                    if (from..=to).contains(&settled_at)
+                        && lagging.fetch_add(1, Ordering::SeqCst) > 0
+                    {
+                        json!([settlement_log(sender_tag, true, B256::repeat_byte(0x55))])
+                    } else {
+                        json!([])
+                    },
+                )
+            }
+            _ => Err((-32000, format!("l1: {method}"))),
+        }))
+        .await
+    };
+    let provider = alloy::providers::ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_http(tempo_url.parse().unwrap());
+    let cursor = Mutex::new(SettlementCursor {
+        start: Some(0),
+        scanned: None,
+    });
+    let first = wait_for_settlement_from(
+        &provider,
+        zone::portal_address(3),
+        &[sender_tag],
+        None,
+        Duration::from_millis(1200),
+        Duration::from_secs(5),
+        &cursor,
+    )
+    .await;
+    assert!(first.is_err());
+    assert!(heads.load(Ordering::SeqCst) > 1);
+    let resumed = wait_for_settlement_from(
+        &provider,
+        zone::portal_address(3),
+        &[sender_tag],
+        None,
+        Duration::ZERO,
+        Duration::from_secs(5),
+        &cursor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.hash, B256::repeat_byte(0x55));
+}
+
+#[tokio::test]
 async fn test_settlement_timeout_of_duration_max_does_not_overflow() {
     // With an expiry, no withdrawal can wait that long before it, and the
     // wait is cut short at the expiry.
@@ -3539,6 +3665,48 @@ async fn test_withdrawal_settled_after_window_stops_blocking_its_terms_after_the
         .unwrap_err();
     assert_eq!(pending_challenge_id(error), later.id);
     assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_redeemable_withdrawal_for_the_same_terms_resumes_before_an_expired_one() {
+    // Two withdrawals for the same terms: one past its redemption window,
+    // sorted first, and one still redeemable that no payment waits on. A new
+    // challenge recovers the redeemable one rather than reconciling the other.
+    let (provider, _, _) = resumable_provider().await;
+    let mut expired = challenge_with(
+        json!({}),
+        Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::seconds(301))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        ),
+    );
+    expired.id = "zone-challenge-a".into();
+    let redeemable = same_terms(json!({}), "zone-challenge-b");
+    insert_withdrawal(
+        &provider,
+        &expired,
+        "https://api.example.com",
+        B256::repeat_byte(0xA1),
+    );
+    insert_withdrawal(
+        &provider,
+        &redeemable,
+        "https://api.example.com",
+        B256::repeat_byte(0xB1),
+    );
+    let zone = provider.zone.as_ref().unwrap();
+    let later = same_terms(json!({}), "zone-challenge-c");
+    let signer = TempoPrimitiveSigner::from(payer());
+    match zone.find_pending(
+        &later,
+        Some("https://api.example.com"),
+        &signer,
+        &TempoSigningMode::Direct,
+    ) {
+        PendingMatch::Resume { entry, .. } => assert_eq!(entry.challenge.id, redeemable.id),
+        _ => panic!("expected the redeemable withdrawal to resume"),
+    }
 }
 
 #[tokio::test]
