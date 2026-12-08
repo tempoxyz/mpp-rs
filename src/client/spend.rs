@@ -41,7 +41,9 @@ use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::provider::{ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider};
+use super::provider::{
+    sealed, ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider,
+};
 use crate::error::MppError;
 use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
 
@@ -612,6 +614,16 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
 
     fn abandon_payment(&self, challenge: &PaymentChallenge, credential: &PaymentCredential) {
         self.inner.abandon_payment(challenge, credential)
+    }
+
+    fn release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool {
+        self.inner
+            .release_unsent_payment(challenge, credential, token)
     }
 
     async fn prepaid_credential(
