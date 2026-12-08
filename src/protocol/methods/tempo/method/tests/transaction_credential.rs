@@ -208,6 +208,83 @@ async fn test_unsponsored_simulation_classifies_node_errors() {
     }
 }
 
+/// A resent unsponsored credential whose transaction is already used, claimed
+/// in the store or mined on chain, fails its simulation as the replay it is,
+/// as mppx does, in validation and before broadcast.
+#[tokio::test]
+async fn test_unsponsored_simulation_answers_a_used_transaction_as_replayed() {
+    use crate::protocol::traits::ErrorCode;
+    use alloy::providers::mock::Asserter;
+
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let amount = U256::from(100u64);
+    let tx_bytes = encode_signed_tx(
+        vec![challenge_bound_transfer_call(currency, recipient, amount)],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    );
+    let request = challenge_bound_request(currency, recipient, amount);
+    let credential = transaction_credential(&request, &tx_bytes, None);
+    let hash = keccak256(&tx_bytes);
+
+    for (claimed, mined, broadcast) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let asserter = Asserter::new();
+        asserter.push_failure(super::simulate::revert("transfer amount exceeds balance"));
+        if !claimed {
+            asserter.push_success(&if mined {
+                serde_json::json!({ "transactionHash": format!("{hash:#x}") })
+            } else {
+                serde_json::Value::Null
+            });
+        }
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter);
+        let store = Arc::new(crate::store::MemoryStore::new());
+        if claimed {
+            store
+                .put(
+                    &format!("mpp:charge:{hash:#x}"),
+                    serde_json::Value::Bool(true),
+                )
+                .await
+                .unwrap();
+        }
+        let method = ChargeMethod::new(provider).with_store(store);
+        method.cached_chain_id.set(CHAIN_ID).unwrap();
+
+        let error = if broadcast {
+            method
+                .broadcast_transaction(
+                    &alloy::hex::encode_prefixed(&tx_bytes),
+                    &request,
+                    None,
+                    CHAIN_ID,
+                    &credential.challenge.id,
+                    &credential.challenge.realm,
+                    None,
+                    None,
+                )
+                .await
+        } else {
+            ChargeMethodTrait::validate(&method, &credential, &request)
+                .await
+                .map(|_| B256::ZERO)
+        }
+        .expect_err("a used transaction is not a pass");
+        assert_eq!(
+            error.code,
+            Some(ErrorCode::CredentialReplayed),
+            "claimed: {claimed}, mined: {mined}, broadcast: {broadcast}: {error}"
+        );
+        assert!(error.to_string().contains("already been used"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn test_validate_binds_transaction_credential_source_to_sender() {
     use alloy::eips::Decodable2718;

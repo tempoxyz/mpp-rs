@@ -101,7 +101,7 @@ fn sim_method_with(
     (ChargeMethod::new(provider), asserter)
 }
 
-fn revert(message: &str) -> alloy_json_rpc::ErrorPayload {
+pub(super) fn revert(message: &str) -> alloy_json_rpc::ErrorPayload {
     alloy_json_rpc::ErrorPayload {
         code: 3,
         message: message.to_owned().into(),

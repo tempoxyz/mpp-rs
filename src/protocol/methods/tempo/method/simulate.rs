@@ -27,7 +27,7 @@
 
 use alloy::consensus::transaction::SignerRecoverable;
 use alloy::eips::Decodable2718;
-use alloy::primitives::{Address, Bytes, Signature};
+use alloy::primitives::{keccak256, Address, Bytes, Signature, B256};
 use alloy::providers::Provider;
 use alloy::transports::{RpcError, TransportErrorKind};
 use tempo_alloy::primitives::transaction::{PrimitiveSignature, TempoSignature};
@@ -478,6 +478,13 @@ where
         let Err(e) = result else {
             return Ok(());
         };
+        // A settled transaction that is sent again fails simulation too: answer
+        // it as the replay it is, as mppx does, from the store or the chain.
+        if self.transaction_used(keccak256(tx_bytes)).await {
+            return Err(VerificationError::credential_replayed(
+                "Transaction hash has already been used.",
+            ));
+        }
         // The sender pays, so a revert, a short fee-token balance or too low a
         // gas limit fails the transaction; any other node error (a rate limit,
         // an internal error) or a transport failure is a failed check.
@@ -493,6 +500,21 @@ where
             }
             _ => VerificationError::network_error(format!("Pre-broadcast simulation failed: {e}")),
         })
+    }
+
+    /// Whether the transaction with `hash` was already used: its hash claimed
+    /// in the store, or its receipt on chain. A failed lookup counts as unused.
+    async fn transaction_used(&self, hash: B256) -> bool {
+        if let Some(store) = &self.store {
+            if let Ok(Some(_)) = store.get(&format!("mpp:charge:{hash:#x}")).await {
+                return true;
+            }
+        }
+        let receipt: Result<Option<serde_json::Value>, _> = self
+            .provider
+            .raw_request("eth_getTransactionReceipt".into(), (hash,))
+            .await;
+        matches!(receipt, Ok(Some(_)))
     }
 
     /// Simulate the co-signed transaction the sponsor will pay for, right
