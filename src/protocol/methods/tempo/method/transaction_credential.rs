@@ -6,6 +6,7 @@ use alloy::eips::Decodable2718;
 use alloy::network::ReceiptResponse;
 use alloy::primitives::{keccak256, Address, Bytes, TxKind, B256};
 use alloy::providers::Provider;
+use alloy::transports::{RpcError, TransportErrorKind};
 use tempo_alloy::primitives::transaction::Call;
 use tempo_alloy::TempoNetwork;
 
@@ -123,6 +124,140 @@ pub(super) struct TransactionValidationOptions<'a> {
     /// attribution memo, but may carry no other Challenge's: see
     /// [`bound_memo_optional`].
     pub(super) bound_memo_optional: bool,
+}
+
+/// The error code `eth_sendRawTransactionSync` answers with when the node
+/// admitted the transaction but no receipt arrived in time (EIP-7966).
+const SYNC_SEND_TIMEOUT_CODE: i64 = 4;
+
+/// The JSON-RPC internal error code. A gateway that fails with a 5xx often
+/// answers with it, and alloy reads a JSON-RPC error body of a 5xx as an
+/// error answer, dropping the status mppx reads as ambiguous, so this code
+/// proves no refusal of this send.
+const INTERNAL_ERROR_CODE: i64 = -32603;
+
+/// How a failed `eth_sendRawTransactionSync` left this server's send, as
+/// mppx classifies it (`isAmbiguousBroadcastError` and
+/// `isDuplicateBroadcastError` in `tempo/server/Charge.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendFailure {
+    /// The node may hold this send: the reply was lost or unreadable, a
+    /// gateway failed with an internal error (-32603) or an HTTP error that is
+    /// no JSON-RPC answer, or the node pooled the transaction but no receipt
+    /// arrived in time (EIP-7966 code 4).
+    Unknown,
+    /// The node refused this send because it already holds or has mined the
+    /// transaction or its nonce: whoever sent it, this send was not it.
+    Duplicate,
+    /// Any other JSON-RPC error answer: the send was refused and proves
+    /// nothing about who sent the transaction.
+    Refused,
+}
+
+/// Messages with which a node refuses a send because it already holds or has
+/// mined a transaction with this hash or nonce, matched case-insensitively as
+/// whole words, as mppx's `\b` pattern does: "unknown transaction" names no
+/// duplicate.
+const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
+    "already known",
+    "known transaction",
+    "expiringnoncereplay",
+    "nonce too low",
+    "nonce already used",
+];
+
+fn is_duplicate_send_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    DUPLICATE_SEND_MESSAGES.iter().any(|duplicate| {
+        message.match_indices(duplicate).any(|(start, _)| {
+            !message[..start].ends_with(is_word)
+                && !message[start + duplicate.len()..].starts_with(is_word)
+        })
+    })
+}
+
+fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
+    match error {
+        // The node admitted this send and no receipt arrived in time: whatever
+        // its text or `data` adds, such as a receipt lookup's diagnostics, the
+        // send may land.
+        RpcError::ErrorResp(payload) if payload.code == SYNC_SEND_TIMEOUT_CODE => {
+            SendFailure::Unknown
+        }
+        // A gateway may carry the node's refusal in `data` under a generic
+        // message, as mppx matches the message anywhere in the error.
+        RpcError::ErrorResp(payload)
+            if is_duplicate_send_message(&payload.message)
+                || payload
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| is_duplicate_send_message(data.get())) =>
+        {
+            SendFailure::Duplicate
+        }
+        RpcError::ErrorResp(payload) => classify_error_code(payload.code),
+        // A gateway may carry the node's refusal in an HTTP error body,
+        // whatever its status. A `Retry-After` header doesn't change what the
+        // error says.
+        RpcError::Transport(kind)
+            if kind
+                .as_http_error()
+                .is_some_and(|http| is_duplicate_send_message(&http.body)) =>
+        {
+            SendFailure::Duplicate
+        }
+        // alloy reads a JSON-RPC error body as an error answer whatever the
+        // HTTP status, so any other HTTP error is no answer from the node,
+        // such as a proxy's rate-limit page after it forwarded the send: like
+        // a lost reply, it leaves the send's outcome unknown.
+        RpcError::Transport(_) | RpcError::NullResp | RpcError::DeserError { .. } => {
+            SendFailure::Unknown
+        }
+        _ => SendFailure::Refused,
+    }
+}
+
+/// How a JSON-RPC error answer's `code` reads, once its text is known not to
+/// name a duplicate: EIP-7966's timeout (4) or an internal error (-32603)
+/// leave the send's outcome unknown; any other code refused it.
+fn classify_error_code(code: i64) -> SendFailure {
+    if code == SYNC_SEND_TIMEOUT_CODE || code == INTERNAL_ERROR_CODE {
+        SendFailure::Unknown
+    } else {
+        SendFailure::Refused
+    }
+}
+
+/// The store key of a transaction this server sent without learning the
+/// outcome, recording the Challenge it was sent for (mppx's broadcast record).
+fn own_broadcast_key(tx_hash: B256) -> String {
+    format!("mpp:charge:own-broadcast:{tx_hash:#x}")
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Whether an own-broadcast record has not yet expired at `now` (ms).
+fn broadcast_record_live(record: &serde_json::Value, now: u64) -> bool {
+    record
+        .get("expires")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|expires| expires > now)
+}
+
+/// Whether an own-broadcast record is live at `now` (ms) and records
+/// `challenge_id`, as mppx's `isOwnBroadcast` checks.
+fn broadcast_record_holds(record: &serde_json::Value, challenge_id: &str, now: u64) -> bool {
+    broadcast_record_live(record, now)
+        && record
+            .get("challengeId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|recorded| crate::protocol::core::constant_time_eq(recorded, challenge_id))
 }
 
 /// Whether a pull transaction for `charge` may pay without the Challenge's
@@ -358,6 +493,94 @@ where
         (receipt.transaction_hash() == tx_hash).then_some(receipt)
     }
 
+    /// Whether this server sent `tx_hash` for `challenge_id` on an earlier
+    /// attempt (mppx's `isOwnBroadcast`). A store fault is a retryable error,
+    /// never a sign that the send came from elsewhere.
+    async fn is_own_broadcast(
+        &self,
+        tx_hash: B256,
+        challenge_id: &str,
+    ) -> Result<bool, VerificationError> {
+        let Some(store) = &self.store else {
+            return Ok(false);
+        };
+        let record = store
+            .get(&own_broadcast_key(tx_hash))
+            .await
+            .map_err(|e| VerificationError::internal(format!("Failed to read broadcast: {e}")))?;
+        Ok(record
+            .as_ref()
+            .is_some_and(|record| broadcast_record_holds(record, challenge_id, unix_now_ms())))
+    }
+
+    /// Record that this server sent `tx_hash` for `challenge_id` (mppx's
+    /// broadcast record). It is deleted when the settlement is claimed and
+    /// otherwise expires a minute after the later of the Challenge's expiry
+    /// (an hour from now without one) and the transaction's `validBefore`,
+    /// as mppx's does. A live record for another Challenge is kept: that
+    /// Challenge sent the transaction first, so this one cannot claim it.
+    /// Returns whether the record now names this Challenge.
+    ///
+    /// The record's `expires` bounds it, not a store TTL, as mppx writes it:
+    /// a TTL write would take a slot of the store's live reservations, which
+    /// it shares with proof replay protection
+    /// ([`MemoryStore::with_expiring_capacity`](crate::store::MemoryStore::with_expiring_capacity)).
+    async fn record_own_broadcast(
+        &self,
+        tx_hash: B256,
+        challenge_id: &str,
+        expires: Option<&str>,
+        valid_before: Option<u64>,
+    ) -> Result<bool, VerificationError> {
+        let Some(store) = &self.store else {
+            return Ok(false);
+        };
+        let failed = |e: crate::store::StoreError| {
+            VerificationError::internal(format!("Failed to record broadcast: {e}"))
+        };
+        let now = unix_now_ms();
+        let challenge_expiry = expires
+            .and_then(|expires| {
+                time::OffsetDateTime::parse(expires, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .map_or(now.saturating_add(3_600_000), |expires| {
+                u64::try_from(expires.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+            });
+        let record_expiry = challenge_expiry
+            .max(valid_before.unwrap_or(0).saturating_mul(1_000))
+            .saturating_add(60_000);
+        let key = own_broadcast_key(tx_hash);
+        let record = serde_json::json!({ "challengeId": challenge_id, "expires": record_expiry });
+        for _ in 0..2 {
+            if store
+                .put_if_absent(&key, record.clone())
+                .await
+                .map_err(failed)?
+            {
+                return Ok(true);
+            }
+            let Some(existing) = store.get(&key).await.map_err(failed)? else {
+                // The record was deleted between the two calls: write it again.
+                continue;
+            };
+            if broadcast_record_holds(&existing, challenge_id, now) {
+                return Ok(true);
+            }
+            if broadcast_record_live(&existing, now) {
+                return Ok(false);
+            }
+            // A lapsed record proves nothing: replace it. Best-effort: a
+            // record left in place proves no send of this Challenge, so its
+            // receipt is refused rather than accepted.
+            return Ok(store
+                .compare_exchange(&key, Some(existing), Some(record.clone()))
+                .await
+                .unwrap_or(false));
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn broadcast_transaction(
         &self,
@@ -529,17 +752,16 @@ where
             // Simulation and the dedup claim took round trips since co-signing:
             // right before broadcasting, make sure the sponsored transaction
             // still has time to land before paying for it.
+            let mut valid_before = None;
             if charge.fee_payer() {
                 let signed =
                     tempo_alloy::primitives::AASigned::decode_2718(&mut &final_tx_bytes[..])
                         .map_err(|e| {
                             VerificationError::new(format!("Failed to decode transaction: {e}"))
                         })?;
-                let valid_before = signed.tx().valid_before.map_or(0, |vb| vb.get());
-                super::fee_payer::ensure_remaining_validity(
-                    valid_before,
-                    super::fee_payer::unix_now()?,
-                )?;
+                let before = signed.tx().valid_before.map_or(0, |vb| vb.get());
+                super::fee_payer::ensure_remaining_validity(before, super::fee_payer::unix_now()?)?;
+                valid_before = Some(before);
             }
 
             // Authorize before the irreversible send. Expiry is not re-checked
@@ -564,8 +786,25 @@ where
                 self.provider
                     .raw_request("eth_sendRawTransactionSync".into(), [raw_hex])
                     .await;
-            let receipt = match broadcast {
-                Ok(receipt) => receipt,
+            let final_hash = keccak256(&final_tx_bytes);
+            // Only a sponsored transfer that may omit attribution needs to
+            // know whether this server sent it (see below), so only that one
+            // keeps an own-broadcast record.
+            let track_own = bound_memo_optional(charge, digest);
+            let (receipt, submitted_elsewhere) = match broadcast {
+                Ok(receipt) => {
+                    // This server's send landed: keep that on record until
+                    // the settlement is claimed, so a retry after a failed
+                    // claim still recovers it as this server's own. This
+                    // attempt settles with the receipt in hand even if the
+                    // record cannot be written.
+                    if track_own {
+                        let _ = self
+                            .record_own_broadcast(final_hash, challenge_id, expires, valid_before)
+                            .await;
+                    }
+                    (receipt, false)
+                }
                 Err(broadcast_error) => {
                     // The node may have included the transaction before its
                     // reply failed. Recover only when the store reserved this
@@ -576,21 +815,55 @@ where
                     // the same bytes can reach recovery once the transaction
                     // lands; the replay claim still prevents double acceptance.
                     let recovered = match &submission_key {
-                        Some(_) => {
-                            self.recover_broadcast_receipt(keccak256(&final_tx_bytes))
-                                .await
-                        }
+                        Some(_) => self.recover_broadcast_receipt(final_hash).await,
                         None => None,
                     };
-                    recovered.ok_or_else(|| {
-                        VerificationError::network_error(format!(
+                    let failure = classify_send_failure(&broadcast_error);
+                    // Whether this Challenge holds the own-broadcast record.
+                    let mut holds_record = None;
+                    if track_own && failure == SendFailure::Unknown {
+                        // The node may hold this send: remember it, for this
+                        // Challenge only, until the settlement is claimed, so
+                        // a retry that finds the node already holding it
+                        // recovers it as this server's own. Without the
+                        // record neither a retry nor this attempt could tell
+                        // this send from another submission's.
+                        holds_record = Some(
+                            self.record_own_broadcast(
+                                final_hash,
+                                challenge_id,
+                                expires,
+                                valid_before,
+                            )
+                            .await?,
+                        );
+                    }
+                    let Some(receipt) = recovered else {
+                        return Err(VerificationError::network_error(format!(
                             "Failed to broadcast: {broadcast_error}"
-                        ))
-                    })?
+                        )));
+                    };
+                    // A receipt this send cannot claim belongs to someone
+                    // else's submission, unless this server sent it for this
+                    // Challenge. A send with no answer can claim it only when
+                    // the record names this Challenge: a live record for
+                    // another Challenge means that one sent it first. A
+                    // refused send claims it only from an earlier attempt's
+                    // record for this Challenge.
+                    let elsewhere = track_own
+                        && match holds_record {
+                            Some(holds) => !holds,
+                            None => !self.is_own_broadcast(final_hash, challenge_id).await?,
+                        };
+                    (receipt, elsewhere)
                 }
             };
 
             if !receipt.status() {
+                // A reverted transaction never settles: drop its record.
+                if let (true, Some(store)) = (track_own, &self.store) {
+                    let _ = store.delete(&own_broadcast_key(final_hash)).await;
+                }
                 return Err(VerificationError::transaction_failed(format!(
                     "Transaction {} reverted",
                     receipt.transaction_hash()
@@ -611,7 +884,17 @@ where
                     settlement_senders: &settlement_senders,
                 },
             )?;
-            if bound_memo_optional(charge, digest) {
+            if !bound_memo_optional(charge, digest) {
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            } else if submitted_elsewhere {
+                // Only this server's own broadcast ties a transfer without
+                // attribution to this Challenge. Another server with its own
+                // store, such as another realm with the same payment terms and
+                // fee payer, may have sponsored and accepted the same
+                // transaction: its receipt must carry this Challenge's memo.
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)
+                    .map_err(|error| VerificationError::credential_replayed(error.message))?;
+            } else {
                 reject_unbound_attribution(
                     matched_logs.iter().filter_map(|log| match log {
                         MatchedTransferLog::Transfer => None,
@@ -621,8 +904,6 @@ where
                     realm,
                 )
                 .map_err(|error| VerificationError::credential_replayed(error.message))?;
-            } else {
-                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
             }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the
@@ -656,9 +937,14 @@ where
             if let (Some(store), Some(key)) = (&self.store, &submission_key) {
                 let _ = store.delete(key).await;
             }
-        } else if let (Some(store), Some(key)) = (&self.store, &hosted_record) {
+        } else if let Some(store) = &self.store {
             // Settled: the transaction hash claim now guards it.
-            let _ = store.delete(key).await;
+            if let Some(key) = &hosted_record {
+                let _ = store.delete(key).await;
+            }
+            let _ = store
+                .delete(&own_broadcast_key(keccak256(&final_tx_bytes)))
+                .await;
         }
         result
     }
@@ -681,4 +967,142 @@ fn parse_hosted_record(
         .and_then(|address| address.parse::<Address>().ok())
         .ok_or_else(invalid)?;
     Ok((transaction.to_vec(), fee_payer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::transports::HttpError;
+
+    fn http_error(status: u16, body: &str) -> RpcError<TransportErrorKind> {
+        RpcError::Transport(TransportErrorKind::HttpError(HttpError {
+            status,
+            body: body.to_string(),
+        }))
+    }
+
+    #[test]
+    fn test_classify_http_error_body_duplicate_whatever_status() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Already Known"}}"#;
+        assert_eq!(
+            classify_send_failure(&http_error(502, body)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(400, body)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(503, "bad gateway")),
+            SendFailure::Unknown
+        );
+        // No JSON-RPC answer: a proxy may have forwarded the send first.
+        assert_eq!(
+            classify_send_failure(&http_error(429, "rate limited")),
+            SendFailure::Unknown
+        );
+    }
+
+    fn error_answer(code: i64, message: &str, data: Option<&str>) -> RpcError<TransportErrorKind> {
+        RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+            code,
+            message: message.to_string().into(),
+            data: data.map(|data| {
+                serde_json::value::RawValue::from_string(serde_json::to_string(data).unwrap())
+                    .unwrap()
+            }),
+        })
+    }
+
+    #[test]
+    fn test_classify_error_answer_duplicate_in_message_or_data() {
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "already known", None)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("already known")
+            )),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "rejected", Some("Nonce too low"))),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32603, "upstream request failed", None)),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "insufficient funds", Some("0x"))),
+            SendFailure::Refused
+        );
+    }
+
+    /// EIP-7966's timeout says the node admitted this send, whatever text a
+    /// gateway adds to it.
+    #[test]
+    fn test_classify_sync_send_timeout_ignores_duplicate_text() {
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                SYNC_SEND_TIMEOUT_CODE,
+                "timed out waiting for transaction receipt",
+                Some("receipt lookup: unknown transaction")
+            )),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                SYNC_SEND_TIMEOUT_CODE,
+                "already known",
+                Some("already known")
+            )),
+            SendFailure::Unknown
+        );
+    }
+
+    /// Duplicate phrases match as whole words, as mppx's `\b` pattern does.
+    #[test]
+    fn test_duplicate_send_messages_match_whole_words() {
+        assert!(is_duplicate_send_message("Already Known"));
+        assert!(is_duplicate_send_message("known transaction: 0xab"));
+        assert!(is_duplicate_send_message("nonce too low: next nonce 5"));
+        assert!(is_duplicate_send_message(
+            "InvalidTransaction::ExpiringNonceReplay"
+        ));
+        assert!(!is_duplicate_send_message("unknown transaction"));
+        assert!(!is_duplicate_send_message(
+            "{\"lookup\":\"unknown transaction\"}"
+        ));
+        assert!(!is_duplicate_send_message("nonce too lower bound"));
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "unknown transaction", None)),
+            SendFailure::Refused
+        );
+    }
+
+    #[test]
+    fn retry_after_http_errors_classify_like_plain_http_errors() {
+        let retry_after = Some(std::time::Duration::from_secs(1));
+        for (status, body, expected) in [
+            (429, "rate limited", SendFailure::Unknown),
+            (400, "already known", SendFailure::Duplicate),
+            (503, "bad gateway", SendFailure::Unknown),
+        ] {
+            let error = TransportErrorKind::http_error_with_retry_after(
+                status,
+                body.to_string(),
+                retry_after,
+            );
+            assert!(matches!(
+                error,
+                RpcError::Transport(TransportErrorKind::HttpErrorWithRetryAfter { .. })
+            ));
+            assert_eq!(classify_send_failure(&error), expected);
+            assert_eq!(classify_send_failure(&http_error(status, body)), expected);
+        }
+    }
 }

@@ -693,3 +693,606 @@ async fn test_broadcast_releases_submission_reservation_when_unrecovered() {
         "reservation was kept: {reservation:?}"
     );
 }
+
+// ==================== Sponsored transfers without attribution ====================
+
+/// The memo a server-memo charge sets: the primary transfer carries it in
+/// place of the Challenge's attribution memo.
+const SERVER_MEMO: [u8; 32] = [0x5a; 32];
+
+/// A sponsored charge whose request sets a server memo, paid with a transfer
+/// that carries only that memo: the kind of pull transaction that may pay
+/// without the Challenge's attribution memo.
+struct SponsoredServerMemoCharge {
+    envelope: Vec<u8>,
+    request: ChargeRequest,
+    client: alloy::signers::local::PrivateKeySigner,
+    fee_payer: alloy::signers::local::PrivateKeySigner,
+    recipient: Address,
+    amount: U256,
+}
+
+impl SponsoredServerMemoCharge {
+    fn new() -> Self {
+        let ousd: Address = OUSD.parse().unwrap();
+        let recipient = Address::repeat_byte(0x33);
+        let amount = U256::from(1_000_000u64);
+        let client = alloy::signers::local::PrivateKeySigner::random();
+        let mut tx = make_fee_payer_tx(60);
+        tx.calls = vec![tempo_alloy::primitives::transaction::Call {
+            to: TxKind::Call(ousd),
+            value: U256::ZERO,
+            input: make_transfer_with_memo_input(recipient, amount, SERVER_MEMO),
+        }];
+        let envelope = sign_and_encode_0x78(tx, &client);
+        let request = ChargeRequest {
+            amount: amount.to_string(),
+            currency: OUSD.to_string(),
+            recipient: Some(format!("{recipient:#x}")),
+            method_details: Some(serde_json::json!({
+                "chainId": CHAIN_ID,
+                "feePayer": true,
+                "memo": alloy::hex::encode_prefixed(SERVER_MEMO),
+            })),
+            ..Default::default()
+        };
+        Self {
+            envelope,
+            request,
+            client,
+            fee_payer: alloy::signers::local::PrivateKeySigner::random(),
+            recipient,
+            amount,
+        }
+    }
+
+    /// Broadcast the charge for `challenge_id` with a sync send that fails
+    /// with `send_error`, then a receipt lookup that finds the co-signed
+    /// transaction mined when `landed`. Returns the co-signed hash too.
+    async fn broadcast_after_failed_send<S: crate::store::Store + 'static>(
+        &self,
+        store: &Arc<S>,
+        challenge_id: &str,
+        send_error: alloy_json_rpc::ErrorPayload,
+        landed: bool,
+    ) -> (B256, Result<B256, VerificationError>) {
+        use alloy::providers::mock::Asserter;
+
+        let fee_token: Address = PATH_USD.parse().unwrap();
+        let asserter = Asserter::new();
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter.clone());
+        let method = ChargeMethod::new(provider)
+            .with_fee_payer(self.fee_payer.clone())
+            .with_fee_payer_fee_token(fee_token)
+            .with_store(store.clone());
+        // ECDSA signing is deterministic: these are the bytes broadcast.
+        let cosigned = method
+            .cosign_fee_payer_transaction(&self.envelope, &self.fee_payer, fee_token)
+            .await
+            .unwrap();
+        let tx_hash = keccak256(&cosigned);
+
+        // Sender simulation, sponsored simulation, the failed send, then the
+        // receipt lookup.
+        asserter.push_success(&serde_json::json!("0x"));
+        asserter.push_success(&serde_json::json!("0x"));
+        asserter.push_failure(send_error);
+        if landed {
+            let ousd: Address = OUSD.parse().unwrap();
+            let block_hash = B256::repeat_byte(0x22);
+            let mut log = make_transfer_with_memo_log(
+                ousd,
+                self.client.address(),
+                self.recipient,
+                self.amount,
+                SERVER_MEMO,
+            );
+            log["blockHash"] = serde_json::json!(block_hash);
+            log["blockNumber"] = serde_json::json!("0x1");
+            log["transactionHash"] = serde_json::json!(tx_hash);
+            log["transactionIndex"] = serde_json::json!("0x0");
+            log["logIndex"] = serde_json::json!("0x0");
+            log["removed"] = serde_json::json!(false);
+            asserter.push_success(&serde_json::json!({
+                "type": "0x76",
+                "status": "0x1",
+                "cumulativeGasUsed": "0x5208",
+                "logs": [log],
+                "logsBloom": alloy::primitives::Bloom::ZERO,
+                "transactionHash": tx_hash,
+                "transactionIndex": "0x0",
+                "blockHash": block_hash,
+                "blockNumber": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x1",
+                "from": self.client.address(),
+                "to": ousd,
+                "contractAddress": null,
+                "feePayer": self.fee_payer.address(),
+                "feeToken": fee_token,
+            }));
+        } else {
+            asserter.push_success(&serde_json::Value::Null);
+        }
+
+        let result = method
+            .broadcast_transaction(
+                &alloy::hex::encode_prefixed(&self.envelope),
+                &self.request,
+                None,
+                CHAIN_ID,
+                challenge_id,
+                "api.example.com",
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            asserter.read_q().is_empty(),
+            "all mocked RPC calls consumed"
+        );
+        (tx_hash, result)
+    }
+}
+
+/// The node already holds the transaction from another submission.
+fn already_known() -> alloy_json_rpc::ErrorPayload {
+    alloy_json_rpc::ErrorPayload {
+        code: -32000,
+        message: "already known".into(),
+        data: None,
+    }
+}
+
+/// EIP-7966: the node pooled this send but no receipt arrived in time.
+fn sync_send_timeout() -> alloy_json_rpc::ErrorPayload {
+    alloy_json_rpc::ErrorPayload {
+        code: 4,
+        message: "timed out waiting for transaction receipt".into(),
+        data: None,
+    }
+}
+
+/// Two servers with their own stores, such as two realms with the same
+/// payment terms and fee payer, co-sign the same bytes for a transfer without
+/// attribution. When the node refuses this server's send because it already
+/// holds the transaction, the receipt is another server's settlement and
+/// must not be accepted again here.
+#[tokio::test]
+async fn test_sponsored_unbound_receipt_submitted_elsewhere_is_rejected() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    let error = result.expect_err("a settlement submitted elsewhere must not be accepted");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "got: {error}"
+    );
+    assert!(store
+        .get(&format!("mpp:charge:{tx_hash:#x}"))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// A send the node may have admitted (EIP-7966 timeout) is this server's own:
+/// its receipt still settles a transfer without attribution.
+#[tokio::test]
+async fn test_sponsored_unbound_receipt_recovers_own_pooled_send() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), true)
+        .await;
+    assert_eq!(result.expect("own send must be recovered"), tx_hash);
+}
+
+/// A retry whose send the node refuses as already known recovers the receipt
+/// only when this server sent the transaction for the same Challenge on an
+/// earlier attempt.
+#[tokio::test]
+async fn test_sponsored_unbound_retry_recovers_only_own_earlier_send() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    assert_eq!(
+        result.expect_err("nothing landed yet").code,
+        Some(crate::protocol::traits::ErrorCode::NetworkError)
+    );
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    assert!(store.get(&own_broadcast).await.unwrap().is_some());
+
+    // Another Challenge cannot claim this server's earlier send.
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-456", already_known(), true)
+        .await;
+    assert_eq!(
+        result.expect_err("another Challenge's send").code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+    assert!(store.get(&own_broadcast).await.unwrap().is_none());
+}
+
+/// A store whose first replay claim for a transaction hash fails, as a
+/// transient storage outage would.
+struct FailFirstClaimStore {
+    inner: crate::store::MemoryStore,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl crate::store::Store for FailFirstClaimStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<serde_json::Value>, crate::store::StoreError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.inner.get(key)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.put(key, value)
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.delete(key)
+    }
+
+    fn put_if_absent(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, crate::store::StoreError>> + Send + '_>,
+    > {
+        if key.starts_with("mpp:charge:0x")
+            && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async {
+                Err(crate::store::StoreError::Internal("unavailable".into()))
+            });
+        }
+        self.inner.put_if_absent(key, value)
+    }
+}
+
+/// A send this server made that landed, whose settlement claim then failed
+/// in storage, is still this server's own when a retry finds the node
+/// already holding it.
+#[tokio::test]
+async fn test_sponsored_unbound_retry_recovers_own_send_after_failed_claim() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(FailFirstClaimStore {
+        inner: crate::store::MemoryStore::new(),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), true)
+        .await;
+    result.expect_err("the settlement claim failed");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    assert!(store.get(&own_broadcast).await.unwrap().is_some());
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own send must be recovered"), tx_hash);
+    assert!(store.get(&own_broadcast).await.unwrap().is_none());
+}
+
+/// A gateway in front of the node fails the sync send with an internal
+/// error, as a 5xx answer with a JSON-RPC error body reads through alloy.
+fn gateway_error() -> alloy_json_rpc::ErrorPayload {
+    alloy_json_rpc::ErrorPayload {
+        code: -32603,
+        message: "upstream request failed".into(),
+        data: None,
+    }
+}
+
+/// The node refuses the send as invalid.
+fn refused_send() -> alloy_json_rpc::ErrorPayload {
+    alloy_json_rpc::ErrorPayload {
+        code: -32602,
+        message: "invalid transaction".into(),
+        data: None,
+    }
+}
+
+/// A gateway's internal error proves no refusal of this send (mppx reads a
+/// 5xx as ambiguous): the send stays this server's own, and its receipt
+/// settles a transfer without attribution.
+#[tokio::test]
+async fn test_sponsored_unbound_gateway_error_send_is_own() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), true)
+        .await;
+    assert_eq!(result.expect("own send must be recovered"), tx_hash);
+}
+
+/// An own-broadcast record of one Challenge is not replaced by another
+/// Challenge's ambiguous send of the same bytes, so the first Challenge's
+/// retry still recovers its send. The record carries its expiry.
+#[tokio::test]
+async fn test_sponsored_unbound_broadcast_record_is_not_overwritten() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    let record = store.get(&own_broadcast).await.unwrap().unwrap();
+    assert_eq!(record["challengeId"], "challenge-123");
+    assert!(record["expires"].as_u64().is_some(), "got: {record}");
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-456", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    assert_eq!(
+        store.get(&own_broadcast).await.unwrap().unwrap()["challengeId"],
+        "challenge-123"
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+}
+
+/// While one Challenge's record of a send with no answer is live, another
+/// Challenge whose send of the same bytes also gets no answer cannot claim
+/// the receipt it then finds: the first Challenge sent the transaction. The
+/// first Challenge's retry still recovers it.
+#[tokio::test]
+async fn test_sponsored_unbound_unanswered_send_of_other_challenge_is_not_own() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-456", sync_send_timeout(), true)
+        .await;
+    assert_eq!(
+        result.expect_err("another Challenge sent it first").code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+}
+
+/// The own-broadcast record carries its own expiry, so it is written outside
+/// a store's capped live reservations and never takes one of their slots.
+#[tokio::test]
+async fn test_sponsored_unbound_broadcast_record_skips_capped_reservations() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::with_expiring_capacity(1));
+
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    let record = store.get(&own_broadcast).await.unwrap().unwrap();
+    assert_eq!(record["challengeId"], "challenge-123");
+    assert!(store
+        .put_if_absent_with_ttl(
+            "other-reservation",
+            serde_json::json!(true),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap());
+}
+
+/// A node may refuse a duplicate send under a generic message and name the
+/// reason only in the error's `data`: that is still another submission's send.
+#[tokio::test]
+async fn test_sponsored_unbound_duplicate_in_error_data_is_not_own() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let error = alloy_json_rpc::ErrorPayload {
+        code: -32000,
+        message: "transaction rejected".into(),
+        data: Some(serde_json::value::RawValue::from_string("\"nonce too low\"".into()).unwrap()),
+    };
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", error, true)
+        .await;
+    let err = result.expect_err("another submission's send must not be accepted");
+    assert_eq!(
+        err.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "got: {err:?}"
+    );
+}
+
+/// A lapsed own-broadcast record proves nothing: it never lets its Challenge
+/// claim a send, and a store that keeps it past its expiry has it replaced.
+#[tokio::test]
+async fn test_sponsored_unbound_expired_broadcast_record_is_not_own() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, _) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    store
+        .put(
+            &own_broadcast,
+            serde_json::json!({ "challengeId": "challenge-123", "expires": 1 }),
+        )
+        .await
+        .unwrap();
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(
+        result.expect_err("a lapsed record is not own").code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-456", sync_send_timeout(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    assert_eq!(
+        store.get(&own_broadcast).await.unwrap().unwrap()["challengeId"],
+        "challenge-456"
+    );
+}
+
+/// An error answer other than EIP-7966's code 4 or an internal error refused
+/// this send, as mppx reads it: a receipt for the same bytes is another submission's, and the
+/// refusal leaves no own-broadcast record a later retry could lean on.
+#[tokio::test]
+async fn test_sponsored_unbound_refused_send_is_not_own() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", refused_send(), true)
+        .await;
+    assert_eq!(
+        result
+            .expect_err("a refused send's receipt is not this server's")
+            .code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", refused_send(), false)
+        .await;
+    result.expect_err("nothing landed");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    assert!(store.get(&own_broadcast).await.unwrap().is_none());
+}
+
+/// A store whose reads of own-broadcast records fail, as a transient storage
+/// outage would.
+struct FailBroadcastReadStore {
+    inner: crate::store::MemoryStore,
+}
+
+impl crate::store::Store for FailBroadcastReadStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<serde_json::Value>, crate::store::StoreError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        if key.starts_with("mpp:charge:own-broadcast:") {
+            return Box::pin(async {
+                Err(crate::store::StoreError::Internal("unavailable".into()))
+            });
+        }
+        self.inner.get(key)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.put(key, value)
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.delete(key)
+    }
+
+    fn put_if_absent(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.put_if_absent(key, value)
+    }
+}
+
+/// A store fault while checking whether this server sent the transaction is
+/// a retryable error, not a replay that would ask the payer to pay again.
+#[tokio::test]
+async fn test_sponsored_unbound_broadcast_read_fault_is_retryable() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(FailBroadcastReadStore {
+        inner: crate::store::MemoryStore::new(),
+    });
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    let error = result.expect_err("the broadcast record could not be read");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Internal),
+        "got: {error}"
+    );
+}

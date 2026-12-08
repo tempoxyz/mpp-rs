@@ -229,6 +229,11 @@ where
     /// [`with_store`](Self::with_store) to be single-use: their reservations
     /// never expire and are keyed by the client's Challenge ID, so a default store
     /// would grow with every proof.
+    ///
+    /// The provider must not retry `eth_sendRawTransactionSync` itself (for
+    /// example through a retry layer or an RPC gateway that resends): a resend of
+    /// a sponsored transfer this server sent is refused as already known, and is
+    /// then treated as another submission's transaction, as mppx treats it.
     pub fn new(provider: P) -> Self {
         Self {
             provider: Arc::new(provider),
