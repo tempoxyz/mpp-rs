@@ -3655,7 +3655,7 @@ impl TempoSessionProvider {
                 "channel does not match active session".into(),
             ));
         }
-        let entry = self
+        let mut entry = self
             .channels
             .lock()
             .unwrap()
@@ -3674,8 +3674,25 @@ impl TempoSessionProvider {
             ));
         }
         // Read the stored channel before signing, as top-ups and vouchers do:
-        // a channel stored for another origin than the provider's is refused.
-        self.merge_stored_channel(&key, &mut entry.clone()).await?;
+        // a channel stored for another origin than the provider's is refused,
+        // and any higher cumulative amount or deposit persisted by another
+        // clone or restarted provider is reflected in the close voucher.
+        self.merge_stored_channel(&key, &mut entry).await?;
+        let mut updated = None;
+        if let Some(cached) = self.channels.lock().unwrap().get_mut(&key) {
+            if cached.channel_id == entry.channel_id {
+                let changed = entry.cumulative_amount > cached.cumulative_amount
+                    || entry.deposit > cached.deposit;
+                cached.cumulative_amount = cached.cumulative_amount.max(entry.cumulative_amount);
+                cached.deposit = cached.deposit.max(entry.deposit);
+                if changed {
+                    updated = Some(cached.clone());
+                }
+            }
+        }
+        if let Some(updated) = updated {
+            self.notify_update(&updated);
+        }
         let cumulative_amount = requested_cumulative.unwrap_or(entry.cumulative_amount);
         if cumulative_amount > entry.cumulative_amount {
             return Err(MppError::InvalidConfig(format!(
@@ -4136,7 +4153,7 @@ impl TempoSessionProvider {
             .lock()
             .unwrap()
             .get(&expected_key)
-            .filter(|entry| entry.opened)
+            .filter(|entry| entry.opened && self.controls_entry(entry).unwrap_or(false))
             .cloned();
         let Some(entry) = entry else {
             return Ok(None);
@@ -9453,13 +9470,6 @@ mod tests {
             .commit_payment(&challenge, &socket_credential)
             .await
             .unwrap();
-        provider
-            .channels
-            .lock()
-            .unwrap()
-            .get_mut(&key)
-            .unwrap()
-            .cumulative_amount = 1_500;
 
         let close_amount = 1_200;
         let expected_close_sig =
@@ -9491,7 +9501,7 @@ mod tests {
         }
 
         let error = provider
-            .close_credential_at(&channel_id.to_string(), 1_501)
+            .close_credential_at(&channel_id.to_string(), 10_001)
             .await
             .expect_err("close amount above the voucher ceiling must fail");
         assert!(error
@@ -10528,6 +10538,583 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&channel_id));
+    }
+
+    /// Committing an issuing clone's credential through a wallet-switched clone
+    /// releases both the payment lock and durable-store lease so subsequent
+    /// payments on the switched clone proceed without blocking.
+    #[tokio::test]
+    async fn wallet_switch_commit_through_switched_clone_allows_next_payment() {
+        use crate::client::tempo::signing::{KeychainVersion, TempoSigningMode};
+        use alloy::providers::{mock::Asserter, ProviderBuilder};
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let escrow = TIP20_CHANNEL_RESERVE_ADDRESS;
+        let wallet_a = Address::repeat_byte(0xAA);
+        let wallet_b = Address::repeat_byte(0xBB);
+        let access_key = PrivateKeySigner::random();
+        let authorized = access_key.address();
+        let shared_store = Arc::new(MemoryChannelStore::default());
+
+        let asserter = Asserter::new();
+        asserter.push_success(&"0xa5bf"); // eth_chainId = 42431
+        for _ in 0..2 {
+            asserter.push_success(&"0x4a817c800"); // eth_gasPrice
+            asserter.push_success(&"0x5208"); // eth_estimateGas
+        }
+
+        let mode_a = TempoSigningMode::Keychain {
+            wallet: wallet_a,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+        let mode_b = TempoSigningMode::Keychain {
+            wallet: wallet_b,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+
+        let mut provider_a = TempoSessionProvider::new(access_key, "https://rpc.example.com")
+            .unwrap()
+            .with_allow_custom_escrow(true)
+            .with_default_deposit(10_000)
+            .with_channel_store(shared_store)
+            .with_authorized_signer(authorized)
+            .with_signing_mode(mode_a);
+        provider_a.rpc_provider =
+            ProviderBuilder::<_, _, TempoNetwork>::default().connect_mocked_client(asserter);
+
+        let challenge_a = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            escrow,
+        );
+        let mut challenge_b = challenge_a.clone();
+        challenge_b.id = "test-id-2".to_owned();
+        assert!(challenge_b.expires.is_none());
+
+        let open_a = provider_a.pay(&challenge_a).await.unwrap();
+        let channel_a = provider_a.channels().values().next().unwrap().channel_id;
+        let provider_b = provider_a.clone().with_signing_mode(mode_b);
+        assert!(provider_b.has_pending_lease(&challenge_a.id));
+
+        provider_b
+            .commit_payment(&challenge_a, &open_a)
+            .await
+            .unwrap();
+        assert!(!provider_a.has_pending_lease(&challenge_a.id));
+
+        let open_b = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider_b.pay(&challenge_b),
+        )
+        .await
+        .expect("switched clone payment must not block after committing issuing clone's credential")
+        .unwrap();
+        provider_b
+            .commit_payment(&challenge_b, &open_b)
+            .await
+            .unwrap();
+        let channel_b = provider_b.channels().values().next().unwrap().channel_id;
+        assert_ne!(channel_a, channel_b);
+    }
+
+    /// Switching A -> B -> A restores wallet A's channel from the shared store
+    /// while preserving the unreconciled top-up guard, so the round-trip clone
+    /// refuses a second top-up on that channel.
+    #[tokio::test]
+    async fn wallet_round_trip_refuses_second_top_up_while_uncertain() {
+        use crate::client::tempo::signing::{KeychainVersion, TempoSigningMode};
+        use alloy::providers::{mock::Asserter, ProviderBuilder};
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let escrow = TIP20_CHANNEL_RESERVE_ADDRESS;
+        let wallet_a = Address::repeat_byte(0xAA);
+        let wallet_b = Address::repeat_byte(0xBB);
+        let access_key = PrivateKeySigner::random();
+        let authorized = access_key.address();
+        let shared_store = Arc::new(MemoryChannelStore::default());
+
+        let asserter = Asserter::new();
+        asserter.push_success(&"0xa5bf"); // eth_chainId = 42431
+        asserter.push_success(&"0x4a817c800"); // eth_gasPrice
+        asserter.push_success(&"0x5208"); // eth_estimateGas
+
+        let mode_a = TempoSigningMode::Keychain {
+            wallet: wallet_a,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+        let mode_b = TempoSigningMode::Keychain {
+            wallet: wallet_b,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+
+        let mut provider_a = TempoSessionProvider::new(access_key, "https://rpc.example.com")
+            .unwrap()
+            .with_allow_custom_escrow(true)
+            .with_default_deposit(10_000)
+            .with_channel_store(shared_store)
+            .with_authorized_signer(authorized)
+            .with_signing_mode(mode_a.clone());
+        provider_a.rpc_provider =
+            ProviderBuilder::<_, _, TempoNetwork>::default().connect_mocked_client(asserter);
+
+        let challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            escrow,
+        );
+        let open_a = provider_a.pay(&challenge).await.unwrap();
+        provider_a
+            .commit_payment(&challenge, &open_a)
+            .await
+            .unwrap();
+        let channel_a = provider_a.channels().values().next().unwrap().channel_id;
+        provider_a
+            .uncertain_top_ups
+            .lock()
+            .unwrap()
+            .insert(channel_a);
+
+        let mut round_trip_a = provider_a
+            .clone()
+            .with_signing_mode(mode_b)
+            .with_signing_mode(mode_a);
+        mock_rpc(&mut round_trip_a, &[&channel_state_response(10_000)]);
+        assert!(round_trip_a.restore(&challenge).await.unwrap());
+
+        let err = round_trip_a
+            .prepare_top_up(
+                reqwest::header::HeaderMap::new(),
+                &challenge,
+                &channel_a.to_string(),
+                5_000,
+            )
+            .await
+            .err()
+            .expect("expected top-up refusal while funding outcome is unknown");
+        assert!(
+            err.to_string()
+                .contains("session funding outcome is unknown"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// When a wallet round-trip clone A -> B -> A restores and advances wallet
+    /// A's native channel in the shared store, the original provider A merges
+    /// the stored cumulative amount before signing its close voucher.
+    #[tokio::test]
+    async fn wallet_round_trip_close_uses_latest_stored_cumulative() {
+        use crate::client::tempo::signing::{KeychainVersion, TempoSigningMode};
+        use alloy::providers::{mock::Asserter, ProviderBuilder};
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let escrow = TIP20_CHANNEL_RESERVE_ADDRESS;
+        let wallet_a = Address::repeat_byte(0xAA);
+        let wallet_b = Address::repeat_byte(0xBB);
+        let access_key = PrivateKeySigner::random();
+        let authorized = access_key.address();
+        let shared_store = Arc::new(MemoryChannelStore::default());
+
+        let asserter = Asserter::new();
+        asserter.push_success(&"0xa5bf"); // eth_chainId = 42431
+        asserter.push_success(&"0x4a817c800"); // eth_gasPrice
+        asserter.push_success(&"0x5208"); // eth_estimateGas
+
+        let mode_a = TempoSigningMode::Keychain {
+            wallet: wallet_a,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+        let mode_b = TempoSigningMode::Keychain {
+            wallet: wallet_b,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+
+        let mut provider_a = TempoSessionProvider::new(access_key, "https://rpc.example.com")
+            .unwrap()
+            .with_allow_custom_escrow(true)
+            .with_default_deposit(10_000)
+            .with_channel_store(shared_store)
+            .with_authorized_signer(authorized)
+            .with_signing_mode(mode_a.clone());
+        provider_a.rpc_provider =
+            ProviderBuilder::<_, _, TempoNetwork>::default().connect_mocked_client(asserter);
+
+        let challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            escrow,
+        );
+        let open_a = provider_a.pay(&challenge).await.unwrap();
+        provider_a
+            .commit_payment(&challenge, &open_a)
+            .await
+            .unwrap();
+        let channel_a = provider_a.channels().values().next().unwrap().channel_id;
+        assert_eq!(
+            provider_a
+                .channels()
+                .values()
+                .next()
+                .unwrap()
+                .cumulative_amount,
+            1_000
+        );
+
+        let mut round_trip_a = provider_a
+            .clone()
+            .with_signing_mode(mode_b)
+            .with_signing_mode(mode_a);
+        mock_rpc(&mut round_trip_a, &[&channel_state_response(10_000)]);
+        assert!(round_trip_a.restore(&challenge).await.unwrap());
+
+        let mut second_challenge = challenge.clone();
+        second_challenge.id = "test-id-2".to_owned();
+        let voucher_a = round_trip_a.pay(&second_challenge).await.unwrap();
+        round_trip_a
+            .commit_payment(&second_challenge, &voucher_a)
+            .await
+            .unwrap();
+        assert_eq!(
+            round_trip_a
+                .channels()
+                .values()
+                .next()
+                .unwrap()
+                .cumulative_amount,
+            2_000
+        );
+
+        // Original provider A's detached cache still holds 1,000 before close.
+        assert_eq!(
+            provider_a
+                .channels()
+                .values()
+                .next()
+                .unwrap()
+                .cumulative_amount,
+            1_000
+        );
+
+        let close_cred = provider_a
+            .close_credential(&channel_a.to_string())
+            .await
+            .unwrap();
+        match close_cred.payload_as::<SessionCredentialPayload>().unwrap() {
+            SessionCredentialPayload::Close {
+                channel_id,
+                cumulative_amount,
+                ..
+            } => {
+                assert_eq!(channel_id, channel_a.to_string());
+                assert_eq!(cumulative_amount, "2000");
+            }
+            other => panic!("expected close payload, got {other:?}"),
+        }
+        assert_eq!(
+            provider_a
+                .channels()
+                .values()
+                .next()
+                .unwrap()
+                .cumulative_amount,
+            2_000
+        );
+
+        let exact_close = provider_a
+            .close_credential_at_for_challenge(&challenge, &channel_a.to_string(), 2_000)
+            .await
+            .unwrap();
+        match exact_close
+            .payload_as::<SessionCredentialPayload>()
+            .unwrap()
+        {
+            SessionCredentialPayload::Close {
+                cumulative_amount, ..
+            } => assert_eq!(cumulative_amount, "2000"),
+            other => panic!("expected close payload, got {other:?}"),
+        }
+    }
+
+    /// Wallet switches on an origin-bound in-memory store isolate rows by both
+    /// payer and voucher signer for the same (payee, token, escrow, chain, origin).
+    #[tokio::test]
+    async fn wallet_switch_isolates_origin_bound_memory_store_entries() {
+        use crate::client::tempo::signing::{KeychainVersion, TempoSigningMode};
+        use alloy::providers::{mock::Asserter, ProviderBuilder};
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let escrow = TIP20_CHANNEL_RESERVE_ADDRESS;
+        let wallet_a = Address::repeat_byte(0xAA);
+        let wallet_b = Address::repeat_byte(0xBB);
+        let access_key = PrivateKeySigner::random();
+        let authorized_a = access_key.address();
+        let authorized_c = Address::repeat_byte(0xCC);
+        let shared_store = Arc::new(MemoryChannelStore::default());
+
+        let asserter = Asserter::new();
+        asserter.push_success(&"0xa5bf"); // eth_chainId = 42431
+        for _ in 0..3 {
+            asserter.push_success(&"0x4a817c800"); // eth_gasPrice
+            asserter.push_success(&"0x5208"); // eth_estimateGas
+        }
+
+        let mode_a = TempoSigningMode::Keychain {
+            wallet: wallet_a,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+        let mode_b = TempoSigningMode::Keychain {
+            wallet: wallet_b,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+
+        let mut provider_a =
+            TempoSessionProvider::new(access_key.clone(), "https://rpc.example.com")
+                .unwrap()
+                .with_allow_custom_escrow(true)
+                .with_default_deposit(10_000)
+                .with_origin(&reqwest::Url::parse("https://api.example.com").unwrap())
+                .unwrap()
+                .with_channel_store(shared_store.clone())
+                .with_authorized_signer(authorized_a)
+                .with_signing_mode(mode_a.clone());
+        provider_a.rpc_provider =
+            ProviderBuilder::<_, _, TempoNetwork>::default().connect_mocked_client(asserter);
+
+        let challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            escrow,
+        );
+
+        let open_a = provider_a.pay(&challenge).await.unwrap();
+        provider_a
+            .commit_payment(&challenge, &open_a)
+            .await
+            .unwrap();
+        let channel_a = provider_a.channels().values().next().unwrap().channel_id;
+
+        let provider_b = provider_a.clone().with_signing_mode(mode_b.clone());
+        let open_b = provider_b.pay(&challenge).await.unwrap();
+        provider_b
+            .commit_payment(&challenge, &open_b)
+            .await
+            .unwrap();
+        let channel_b = provider_b.channels().values().next().unwrap().channel_id;
+
+        let provider_c = provider_a.clone().with_authorized_signer(authorized_c);
+        let open_c = provider_c.pay(&challenge).await.unwrap();
+        provider_c
+            .commit_payment(&challenge, &open_c)
+            .await
+            .unwrap();
+        let channel_c = provider_c.channels().values().next().unwrap().channel_id;
+
+        assert_ne!(channel_a, channel_b);
+        assert_ne!(channel_a, channel_c);
+        assert_ne!(channel_b, channel_c);
+
+        let store_key = provider_a.expected_channel_key(&challenge).unwrap().0;
+        assert_eq!(
+            provider_a
+                .channel_store
+                .get(&store_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .channel_id,
+            channel_a
+        );
+        assert_eq!(
+            provider_b
+                .channel_store
+                .get(&store_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .channel_id,
+            channel_b
+        );
+        assert_eq!(
+            provider_c
+                .channel_store
+                .get(&store_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .channel_id,
+            channel_c
+        );
+    }
+
+    /// Wallet switches on a shared SQLite channel store isolate rows by payer
+    /// and voucher signer for the same (payee, token, escrow, chain, origin)
+    /// and survive reopening the database from disk.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn wallet_switch_isolates_sqlite_store_entries_per_wallet() {
+        use crate::client::tempo::signing::{KeychainVersion, TempoSigningMode};
+        use alloy::providers::{mock::Asserter, ProviderBuilder};
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let directory = std::env::temp_dir().join(format!(
+            "mpp-rs-wallet-switch-sqlite-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db_path = directory.join("channels.db");
+        let shared_store = Arc::new(
+            store::SqliteChannelStore::open(store::SqliteChannelStoreOptions {
+                namespace: "https://api.example.com".into(),
+                path: Some(db_path.clone()),
+                request_url: None,
+            })
+            .unwrap(),
+        );
+
+        let escrow = TIP20_CHANNEL_RESERVE_ADDRESS;
+        let wallet_a = Address::repeat_byte(0xAA);
+        let wallet_b = Address::repeat_byte(0xBB);
+        let access_key = PrivateKeySigner::random();
+        let authorized_a = access_key.address();
+        let authorized_c = Address::repeat_byte(0xCC);
+
+        let asserter = Asserter::new();
+        asserter.push_success(&"0xa5bf"); // eth_chainId = 42431
+        for _ in 0..3 {
+            asserter.push_success(&"0x4a817c800"); // eth_gasPrice
+            asserter.push_success(&"0x5208"); // eth_estimateGas
+        }
+
+        let mode_a = TempoSigningMode::Keychain {
+            wallet: wallet_a,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+        let mode_b = TempoSigningMode::Keychain {
+            wallet: wallet_b,
+            key_authorization: None,
+            version: KeychainVersion::V2,
+        };
+
+        let mut provider_a =
+            TempoSessionProvider::new(access_key.clone(), "https://rpc.example.com")
+                .unwrap()
+                .with_allow_custom_escrow(true)
+                .with_default_deposit(10_000)
+                .with_channel_store(shared_store.clone())
+                .with_authorized_signer(authorized_a)
+                .with_signing_mode(mode_a.clone());
+        provider_a.rpc_provider =
+            ProviderBuilder::<_, _, TempoNetwork>::default().connect_mocked_client(asserter);
+
+        let challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            escrow,
+        );
+
+        let open_a = provider_a.pay(&challenge).await.unwrap();
+        provider_a
+            .commit_payment(&challenge, &open_a)
+            .await
+            .unwrap();
+        let channel_a = provider_a.channels().values().next().unwrap().channel_id;
+
+        let provider_b = provider_a.clone().with_signing_mode(mode_b.clone());
+        let open_b = provider_b.pay(&challenge).await.unwrap();
+        provider_b
+            .commit_payment(&challenge, &open_b)
+            .await
+            .unwrap();
+        let channel_b = provider_b.channels().values().next().unwrap().channel_id;
+
+        let provider_c = provider_a.clone().with_authorized_signer(authorized_c);
+        let open_c = provider_c.pay(&challenge).await.unwrap();
+        provider_c
+            .commit_payment(&challenge, &open_c)
+            .await
+            .unwrap();
+        let channel_c = provider_c.channels().values().next().unwrap().channel_id;
+
+        assert_ne!(channel_a, channel_b);
+        assert_ne!(channel_a, channel_c);
+        assert_ne!(channel_b, channel_c);
+
+        drop(provider_c);
+        drop(provider_b);
+        drop(provider_a);
+        drop(shared_store);
+
+        let reopened = Arc::new(
+            store::SqliteChannelStore::open(store::SqliteChannelStoreOptions {
+                namespace: "https://api.example.com".into(),
+                path: Some(db_path),
+                request_url: None,
+            })
+            .unwrap(),
+        );
+
+        let mut restarted_a =
+            TempoSessionProvider::new(access_key.clone(), "https://rpc.example.com")
+                .unwrap()
+                .with_allow_custom_escrow(true)
+                .with_channel_store(reopened.clone())
+                .with_authorized_signer(authorized_a)
+                .with_signing_mode(mode_a.clone());
+        mock_rpc(
+            &mut restarted_a,
+            &["0xa5bf", &channel_state_response(10_000)],
+        );
+        assert!(restarted_a.restore(&challenge).await.unwrap());
+        assert_eq!(
+            restarted_a.restored_channel_id(&challenge).as_deref(),
+            Some(channel_a.to_string().as_str())
+        );
+
+        let mut restarted_b =
+            TempoSessionProvider::new(access_key.clone(), "https://rpc.example.com")
+                .unwrap()
+                .with_allow_custom_escrow(true)
+                .with_channel_store(reopened.clone())
+                .with_authorized_signer(authorized_a)
+                .with_signing_mode(mode_b);
+        mock_rpc(
+            &mut restarted_b,
+            &["0xa5bf", &channel_state_response(10_000)],
+        );
+        assert!(restarted_b.restore(&challenge).await.unwrap());
+        assert_eq!(
+            restarted_b.restored_channel_id(&challenge).as_deref(),
+            Some(channel_b.to_string().as_str())
+        );
+
+        let mut restarted_c = TempoSessionProvider::new(access_key, "https://rpc.example.com")
+            .unwrap()
+            .with_allow_custom_escrow(true)
+            .with_channel_store(reopened.clone())
+            .with_authorized_signer(authorized_c)
+            .with_signing_mode(mode_a);
+        mock_rpc(
+            &mut restarted_c,
+            &["0xa5bf", &channel_state_response(10_000)],
+        );
+        assert!(restarted_c.restore(&challenge).await.unwrap());
+        assert_eq!(
+            restarted_c.restored_channel_id(&challenge).as_deref(),
+            Some(channel_c.to_string().as_str())
+        );
+
+        drop(restarted_c);
+        drop(restarted_b);
+        drop(restarted_a);
+        drop(reopened);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// A Challenge offered again may be paid again after its previous
