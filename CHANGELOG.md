@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.23.1 (2026-12-07)
+
+### Patch Changes
+
+- Fixed `HttpTransport::set_credential` sending a Payment credential in `Authorization` when called without a challenge for a challenge that selects `Payment-Authorization`: it now reads the field from the challenge the credential echoes, as mppx does. Attaching a credential, there and on the client's paid retries, also drops a stale Payment credential from the field the challenge does not select while keeping that field's other values. (by @brendanjryan, [#799](https://github.com/tempoxyz/mpp-rs/pull/799))
+- Fixed `parse_authorization` to reject a Credential whose `source` is `null`, as mppx does, and `format_www_authenticate` to reject a `description` holding a control character instead of escaping it as `\uXXXX`, as it does for every other parameter. (by @brendanjryan, [#806](https://github.com/tempoxyz/mpp-rs/pull/806))
+- Added Stripe Connect settlement to the Stripe charge method: `stripe(...).connect(...)` or `connect_resolver(...)` applies an account context, application fee, business of record, destination transfer and transfer group to each PaymentIntent, validated against its amount before Stripe is called, as mppx does. (by @brendanjryan, [#805](https://github.com/tempoxyz/mpp-rs/pull/805))
+
 ## 0.23.0 (2026-12-04)
 
 ### Minor Changes

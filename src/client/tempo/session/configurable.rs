@@ -25,7 +25,9 @@ use crate::protocol::methods::tempo::configurable_account::{
     configurable_account_digest, ConfigurableAccountConfig, ConfigurableAccountSignature,
     CONFIGURABLE_ACCOUNT_ADDRESS, MAX_CONFIGURABLE_ACCOUNT_SIGNATURES,
 };
-use crate::protocol::methods::tempo::precompile_voucher::precompile_voucher_signing_hash_with_escrow;
+use crate::protocol::methods::tempo::precompile_voucher::{
+    precompile_voucher_signing_hash_with_escrow, to_low_s,
+};
 
 /// Prefix of the error [`signer_config_changed_error`] returns.
 const SIGNER_CONFIG_CHANGED: &str = "SignerConfigChanged";
@@ -133,11 +135,13 @@ impl ConfigurableVoucherSigner {
         let digest = configurable_account_digest(inner_digest, self.account, self.config.version);
         let mut approvals = Vec::with_capacity(self.approvers.len());
         for owner in &self.approvers {
-            approvals.push(owner.sign_hash(&digest).await.map_err(|e| {
+            let approval = owner.sign_hash(&digest).await.map_err(|e| {
                 MppError::InvalidSignature(Some(format!(
                     "failed to sign configurable account approval: {e}"
                 )))
-            })?);
+            })?;
+            // Tempo accepts only low-s approvals; some signers return either form.
+            approvals.push(to_low_s(approval));
         }
         let signature =
             ConfigurableAccountSignature::try_new(self.account, self.config.clone(), approvals)

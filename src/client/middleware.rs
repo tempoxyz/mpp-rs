@@ -190,6 +190,7 @@ where
             policy: &self.accept_payment_policy,
             events: &self.events,
             max_payment_retries: self.max_payment_retries,
+            waiting: None,
             require_https: self.require_https.unwrap_or_else(crate::https::required),
         };
         flow.run(
