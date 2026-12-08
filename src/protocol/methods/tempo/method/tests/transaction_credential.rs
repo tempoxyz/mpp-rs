@@ -1013,3 +1013,117 @@ async fn test_sponsored_unbound_retry_recovers_own_send_after_failed_claim() {
     assert_eq!(result.expect("own send must be recovered"), tx_hash);
     assert!(store.get(&own_broadcast).await.unwrap().is_none());
 }
+
+/// A gateway in front of the node answers the sync send with an error that
+/// neither proves the node admitted the send nor that it refused it.
+fn gateway_error() -> alloy_json_rpc::ErrorPayload {
+    alloy_json_rpc::ErrorPayload {
+        code: -32603,
+        message: "upstream request failed".into(),
+        data: None,
+    }
+}
+
+/// Only a send the node refuses as already known is another submission's:
+/// any other error answer leaves this server's send possibly admitted, so its
+/// receipt settles now, and a retry after it went unrecovered still finds it
+/// as this server's own.
+#[tokio::test]
+async fn test_sponsored_unbound_send_with_unknown_error_is_own() {
+    use crate::store::Store;
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), true)
+        .await;
+    assert_eq!(result.expect("own send must be recovered"), tx_hash);
+
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", gateway_error(), false)
+        .await;
+    result.expect_err("nothing landed yet");
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    assert!(store.get(&own_broadcast).await.unwrap().is_some());
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
+}
+
+/// A store whose reads of own-broadcast records fail, as a transient storage
+/// outage would.
+struct FailBroadcastReadStore {
+    inner: crate::store::MemoryStore,
+}
+
+impl crate::store::Store for FailBroadcastReadStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<serde_json::Value>, crate::store::StoreError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        if key.starts_with("mpp:charge:own-broadcast:") {
+            return Box::pin(async {
+                Err(crate::store::StoreError::Internal("unavailable".into()))
+            });
+        }
+        self.inner.get(key)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.put(key, value)
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.delete(key)
+    }
+
+    fn put_if_absent(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.put_if_absent(key, value)
+    }
+}
+
+/// A store fault while checking whether this server sent the transaction is
+/// a retryable error, not a replay that would ask the payer to pay again.
+#[tokio::test]
+async fn test_sponsored_unbound_broadcast_read_fault_is_retryable() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(FailBroadcastReadStore {
+        inner: crate::store::MemoryStore::new(),
+    });
+    let (_, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+        .await;
+    let error = result.expect_err("the broadcast record could not be read");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Internal),
+        "got: {error}"
+    );
+}
