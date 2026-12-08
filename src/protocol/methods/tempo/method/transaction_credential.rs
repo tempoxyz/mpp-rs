@@ -177,6 +177,23 @@ fn is_duplicate_send_message(message: &str) -> bool {
     })
 }
 
+/// Whether raw JSON text, such as an error answer's `data` or an HTTP error
+/// body, names a duplicate: in its raw text or in any string it decodes to.
+/// Escapes in the raw text, such as `\nalready known`, would otherwise hide a
+/// message from the whole-word match.
+fn is_duplicate_send_json(raw: &str) -> bool {
+    fn any_string(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => is_duplicate_send_message(text),
+            serde_json::Value::Array(items) => items.iter().any(any_string),
+            serde_json::Value::Object(fields) => fields.values().any(any_string),
+            _ => false,
+        }
+    }
+    is_duplicate_send_message(raw)
+        || serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|value| any_string(&value))
+}
+
 fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
     match error {
         // The node admitted this send and no receipt arrived in time: whatever
@@ -192,7 +209,7 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
                 || payload
                     .data
                     .as_ref()
-                    .is_some_and(|data| is_duplicate_send_message(data.get())) =>
+                    .is_some_and(|data| is_duplicate_send_json(data.get())) =>
         {
             SendFailure::Duplicate
         }
@@ -203,7 +220,7 @@ fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
         RpcError::Transport(kind)
             if kind
                 .as_http_error()
-                .is_some_and(|http| is_duplicate_send_message(&http.body)) =>
+                .is_some_and(|http| is_duplicate_send_json(&http.body)) =>
         {
             SendFailure::Duplicate
         }
@@ -1039,6 +1056,46 @@ mod tests {
         assert_eq!(
             classify_send_failure(&error_answer(-32000, "insufficient funds", Some("0x"))),
             SendFailure::Refused
+        );
+    }
+
+    /// A duplicate after an escape in the raw JSON, such as a newline, still
+    /// names a duplicate once the JSON is decoded.
+    #[test]
+    fn test_classify_duplicate_after_json_escape() {
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("node error:\nalready known")
+            )),
+            SendFailure::Duplicate
+        );
+        let payload = RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+            code: -32603,
+            message: "upstream request failed".to_string().into(),
+            data: Some(
+                serde_json::value::RawValue::from_string(
+                    r#"{"errors":["node error:\tnonce too low"]}"#.to_string(),
+                )
+                .unwrap(),
+            ),
+        });
+        assert_eq!(classify_send_failure(&payload), SendFailure::Duplicate);
+        assert_eq!(
+            classify_send_failure(&http_error(
+                502,
+                r#"{"error":{"message":"node error:\nalready known"}}"#
+            )),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("node error:\nunknown transaction")
+            )),
+            SendFailure::Unknown
         );
     }
 
