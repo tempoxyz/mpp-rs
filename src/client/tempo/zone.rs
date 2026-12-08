@@ -146,6 +146,10 @@ pub(crate) struct ZoneCaps {
 struct PendingWithdrawal {
     /// The Challenge the withdrawal pays, bound to it by its memo.
     challenge: PaymentChallenge,
+    /// Scope identifying the Zone, paying account and signing key.
+    signer_scope: String,
+    /// Merchant recipient address on Tempo that the withdrawal pays.
+    recipient: Address,
     /// The HTTP origin that issued the Challenge, when known.
     origin: Option<String>,
     /// What another Challenge must ask for to be paid by this withdrawal:
@@ -209,6 +213,27 @@ impl PendingWithdrawal {
             }
             _ => None,
         }
+    }
+
+    /// Any sender tags already known for this withdrawal, formatted as hex.
+    fn known_sender_tags(&self) -> Vec<String> {
+        if let Some(tag) = self
+            .redeemed_late
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return vec![tag];
+        }
+        if let Some(Ok(sent)) = self.request.get() {
+            if let Some(tags) = &sent.sender_tags {
+                return tags.iter().map(|tag| format!("{tag:#x}")).collect();
+            }
+        }
+        if let Some(tags) = self.cached_sender_tags() {
+            return tags.iter().map(|tag| format!("{tag:#x}")).collect();
+        }
+        Vec::new()
     }
 }
 
@@ -392,7 +417,7 @@ impl TempoZone {
         let Some(chain_id) = request.chain_id().or(self.parent_chain_id) else {
             return false;
         };
-        self.pays(challenge, &request, chain_id, signer, signing_mode)
+        self.pays(challenge, &request, chain_id, None, signer, signing_mode)
             .unwrap_or(true)
     }
 
@@ -405,6 +430,7 @@ impl TempoZone {
         challenge: &PaymentChallenge,
         request: &ChargeRequest,
         chain_id: u64,
+        origin: Option<&str>,
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
     ) -> Result<bool, MppError> {
@@ -426,6 +452,15 @@ impl TempoZone {
         {
             return Ok(false);
         }
+        // A withdrawal can't be undone, so an unresolved one for this
+        // challenge, origin, or recipient is resumed or fails closed before
+        // any mode/zone/expiry check can fall through to a second payment.
+        if self
+            .find_pending(challenge, origin, signer, signing_mode)?
+            .is_some()
+        {
+            return Ok(true);
+        }
         let details = request.tempo_method_details()?;
         let supports_push = request
             .method_details
@@ -442,16 +477,6 @@ impl TempoZone {
             || details.splits.is_some()
         {
             return Ok(false);
-        }
-        // A withdrawal can't be undone, so one still outstanding for these
-        // terms is resumed, even under a new challenge, and a new one starts
-        // only when it can settle before the challenge expires; an expired
-        // challenge would invite another payment.
-        if self
-            .find_pending(challenge, signer, signing_mode)?
-            .is_some()
-        {
-            return Ok(true);
         }
         // Paid only to resume a withdrawal, whose spending checks were
         // skipped: never start one, or pay on Tempo instead.
@@ -552,7 +577,7 @@ impl TempoZone {
         if self.zone_id.is_none() {
             return false;
         }
-        match self.find_pending(challenge, signer, signing_mode) {
+        match self.find_pending(challenge, None, signer, signing_mode) {
             Ok(None) => false,
             Ok(Some((_, entry))) => {
                 entry.request.initialized() || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
@@ -578,6 +603,7 @@ impl TempoZone {
     fn find_pending(
         &self,
         challenge: &PaymentChallenge,
+        origin: Option<&str>,
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
     ) -> Result<Option<(String, Arc<PendingWithdrawal>)>, MppError> {
@@ -585,7 +611,7 @@ impl TempoZone {
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.find_pending_in(&mut pending, challenge, signer, signing_mode)
+        self.find_pending_in(&mut pending, challenge, origin, signer, signing_mode)
     }
 
     /// [`find_pending`](Self::find_pending) over the locked map, so a
@@ -594,6 +620,7 @@ impl TempoZone {
         &self,
         pending: &mut HashMap<String, Arc<PendingWithdrawal>>,
         challenge: &PaymentChallenge,
+        origin: Option<&str>,
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
     ) -> Result<Option<(String, Arc<PendingWithdrawal>)>, MppError> {
@@ -601,43 +628,88 @@ impl TempoZone {
         if let Some(own) = pending.get(&key) {
             return Ok(Some((key, own.clone())));
         }
-        let Some(terms) = self.terms_key(challenge, signer, signing_mode) else {
-            return Ok(None);
-        };
-        // No server accepts their Credentials any more, so they can't pay
-        // this challenge.
+        let zone_id = self.zone_id.unwrap_or_default();
+        // Only a withdrawal whose settlement was already reconciled (and
+        // produced a late Credential) may be evicted once its redemption
+        // window ends. Unresolved withdrawals stay until reconciled so retries
+        // never pay the merchant a second time.
         pending.retain(|_, entry| {
-            entry.terms.as_deref() != Some(terms.as_str()) || is_redeemable(&entry.challenge)
-        });
-        for (key, entry) in pending.iter() {
-            if entry.terms.as_deref() != Some(terms.as_str()) {
-                continue;
+            if is_redeemable(&entry.challenge) {
+                return true;
             }
-            // Its Credential was sent after its challenge expired, and its
-            // server may still accept or refuse it. Sending it again for this
-            // challenge could redeem it twice, and a new payment could pay
-            // twice if it was refused, so fail closed until its redemption
-            // window ends. The error names the challenge the withdrawal paid,
-            // whose retry gets its Credential.
-            let redeemed_late = entry
+            entry
                 .redeemed_late
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(sender_tag) = redeemed_late {
-                return Err(settlement_pending(
-                    &entry.challenge,
-                    vec![sender_tag],
-                    self.zone_id.unwrap_or_default(),
-                ));
+                .is_none()
+        });
+        let mut entries: Vec<(&String, &Arc<PendingWithdrawal>)> = pending.iter().collect();
+        entries.sort_by(|(_, a), (_, b)| a.challenge.id.cmp(&b.challenge.id));
+        if let Some(terms) = self.terms_key(challenge, signer, signing_mode) {
+            for (entry_key, entry) in &entries {
+                if entry.terms.as_deref() != Some(terms.as_str()) {
+                    continue;
+                }
+                // Its Credential was sent after its challenge expired, and its
+                // server may still accept or refuse it. Sending it again for
+                // this challenge could redeem it twice, and a new payment could
+                // pay twice if it was refused, so fail closed until its
+                // redemption window ends.
+                let redeemed_late = entry
+                    .redeemed_late
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if let Some(sender_tag) = redeemed_late {
+                    return Err(settlement_pending(
+                        &entry.challenge,
+                        vec![sender_tag],
+                        zone_id,
+                    ));
+                }
+                // A payment still waiting on it is another payment in flight,
+                // not one this challenge retries: sharing its Credential would
+                // leave one of the two unpaid.
+                if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                if !is_redeemable(&entry.challenge) {
+                    return Err(settlement_pending(
+                        &entry.challenge,
+                        entry.known_sender_tags(),
+                        zone_id,
+                    ));
+                }
+                return Ok(Some(((*entry_key).clone(), (*entry).clone())));
             }
-            // A payment still waiting on it is another payment in flight, not
-            // one this challenge retries: sharing its Credential would leave
-            // one of the two unpaid.
+        }
+        // A retry with changed challenge terms (amount, opaque metadata, method
+        // details, digest, realm, etc.) targeting the same origin or merchant
+        // must not start a second payment while a prior withdrawal from this
+        // signer is still unresolved.
+        let scope = self.signer_scope(signer, signing_mode);
+        let challenge_recipient = challenge
+            .request
+            .decode::<ChargeRequest>()
+            .ok()
+            .and_then(|request| request.recipient_address().ok());
+        for (_, entry) in &entries {
+            if entry.signer_scope != scope {
+                continue;
+            }
             if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 continue;
             }
-            return Ok(Some((key.clone(), entry.clone())));
+            let same_origin = origin.is_some() && entry.origin.as_deref() == origin;
+            let same_recipient =
+                challenge_recipient.is_some() && challenge_recipient == Some(entry.recipient);
+            if same_origin || same_recipient {
+                return Err(settlement_pending(
+                    &entry.challenge,
+                    entry.known_sender_tags(),
+                    zone_id,
+                ));
+            }
         }
         Ok(None)
     }
@@ -705,10 +777,11 @@ impl TempoZone {
         self.check_parent_chain_id()?;
         // Read what the withdrawal needs before storing it, so a challenge it
         // can't pay leaves nothing behind.
-        challenge
+        let challenge_recipient = challenge
             .request
             .decode::<ChargeRequest>()?
             .recipient_address()?;
+        let scope = self.signer_scope(signer, signing_mode);
 
         // A withdrawal can't be undone, so a retry after a failed wait, or
         // under a new challenge for the same terms, resumes it instead of
@@ -722,7 +795,7 @@ impl TempoZone {
                 .pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match self.find_pending_in(&mut pending, challenge, signer, signing_mode)? {
+            match self.find_pending_in(&mut pending, challenge, origin, signer, signing_mode)? {
                 Some((key, entry)) => {
                     // A payment that may only resume joins a withdrawal that
                     // was sent: the one checked earlier may have been replaced
@@ -747,6 +820,8 @@ impl TempoZone {
                             inserted = true;
                             Arc::new(PendingWithdrawal {
                                 challenge: challenge.clone(),
+                                signer_scope: scope.clone(),
+                                recipient: challenge_recipient,
                                 origin: origin.map(str::to_owned),
                                 terms: self.terms_key(challenge, signer, signing_mode),
                                 request: OnceCell::new(),
@@ -791,7 +866,7 @@ impl TempoZone {
             // Credential, but the withdrawal may still have paid it: fail
             // closed rather than withdraw again.
             if !is_redeemable(paid) {
-                return Err(pending_error(Vec::new()));
+                return Err(pending_error(withdrawal.known_sender_tags()));
             }
             let request: ChargeRequest = paid.request.decode()?;
             request.recipient_address()
