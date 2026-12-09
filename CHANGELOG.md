@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.2 (2026-12-09)
+
+### Patch Changes
+
+- Checked on-chain TIP-1107 configurable-account commitments during zero-amount Tempo proof verification so primitive root-key proofs are rejected once an account has a non-zero commitment, and added verification support for `0x05` configurable-account proof signatures. (by @brendanjryan, [#821](https://github.com/tempoxyz/mpp-rs/pull/821))
+
 ## 0.24.1 (2026-12-08)
 
 ### Patch Changes
