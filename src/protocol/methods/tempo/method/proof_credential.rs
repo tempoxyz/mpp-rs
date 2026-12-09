@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes};
 use alloy::providers::Provider;
 use tempo_alloy::contracts::precompiles::{IAccountKeychain, ACCOUNT_KEYCHAIN_ADDRESS};
 use tempo_alloy::TempoNetwork;
@@ -11,6 +11,9 @@ use crate::protocol::core::PaymentCredential;
 use crate::protocol::traits::VerificationError;
 use crate::store::Store;
 
+use super::super::configurable_account::{
+    get_config_commitment, ConfigurableAccountSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES,
+};
 use super::super::proof;
 use super::ChargeMethod;
 
@@ -39,7 +42,47 @@ where
             ));
         }
 
-        if !proof::verify_proof(
+        let hex_len = signature
+            .strip_prefix("0x")
+            .or_else(|| signature.strip_prefix("0X"))
+            .unwrap_or(signature)
+            .len();
+        if hex_len > MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES * 2 {
+            return Err(VerificationError::new(
+                "Proof signature does not match source.",
+            ));
+        }
+        let sig_bytes: Bytes = signature
+            .parse()
+            .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
+
+        if let Some(decoded) = ConfigurableAccountSignature::from_bytes(sig_bytes.as_ref()) {
+            let configurable = decoded
+                .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
+            let proof_hash = proof::signing_hash(
+                parsed_source.address,
+                expected_chain_id,
+                &credential.challenge.id,
+                &credential.challenge.realm,
+            );
+            if configurable.account() != parsed_source.address
+                || !configurable.verify_approvals(proof_hash)
+            {
+                return Err(VerificationError::new(
+                    "Proof signature does not match source.",
+                ));
+            }
+            let commitment =
+                get_config_commitment(self.provider.as_ref(), parsed_source.address).await?;
+            if !configurable.validate_account_commitment(commitment) {
+                return Err(VerificationError::new(
+                    "Proof signature does not match source.",
+                ));
+            }
+            return Ok(parsed_source.address);
+        }
+
+        if proof::verify_proof(
             parsed_source.address,
             expected_chain_id,
             &credential.challenge.id,
@@ -47,30 +90,45 @@ where
             signature,
             parsed_source.address,
         ) {
-            let recovered = proof::recover_proof_signer(
-                parsed_source.address,
-                expected_chain_id,
-                &credential.challenge.id,
-                &credential.challenge.realm,
-                signature,
-            )
-            .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
-
-            let keychain = IAccountKeychain::new(ACCOUNT_KEYCHAIN_ADDRESS, &*self.provider);
-            let key_info = keychain
-                .getKey(parsed_source.address, recovered)
-                .call()
-                .await
-                .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if key_info.expiry == 0 || key_info.isRevoked || key_info.expiry <= now_secs {
+            let commitment =
+                get_config_commitment(self.provider.as_ref(), parsed_source.address).await?;
+            if !commitment.is_zero() {
                 return Err(VerificationError::new(
                     "Proof signature does not match source.",
                 ));
             }
+            return Ok(parsed_source.address);
+        }
+
+        let recovered = proof::recover_proof_signer(
+            parsed_source.address,
+            expected_chain_id,
+            &credential.challenge.id,
+            &credential.challenge.realm,
+            signature,
+        )
+        .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
+
+        if recovered == parsed_source.address {
+            return Err(VerificationError::new(
+                "Proof signature does not match source.",
+            ));
+        }
+
+        let keychain = IAccountKeychain::new(ACCOUNT_KEYCHAIN_ADDRESS, &*self.provider);
+        let key_info = keychain
+            .getKey(parsed_source.address, recovered)
+            .call()
+            .await
+            .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if key_info.expiry == 0 || key_info.isRevoked || key_info.expiry <= now_secs {
+            return Err(VerificationError::new(
+                "Proof signature does not match source.",
+            ));
         }
 
         Ok(parsed_source.address)

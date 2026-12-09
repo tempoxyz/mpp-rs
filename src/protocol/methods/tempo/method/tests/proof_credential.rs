@@ -1,4 +1,16 @@
 use super::*;
+use crate::error::PaymentError;
+
+fn mock_zero_commitment_provider(
+    count: usize,
+) -> impl alloy::providers::Provider<tempo_alloy::TempoNetwork> + Clone {
+    let asserter = alloy::providers::mock::Asserter::new();
+    for _ in 0..count {
+        asserter.push_success(&B256::ZERO);
+    }
+    alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+        .connect_mocked_client(asserter)
+}
 
 #[tokio::test]
 async fn test_zero_amount_proof_accepted() {
@@ -85,13 +97,8 @@ async fn test_proof_credential_replay_rejected() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
     let store = Arc::new(MemoryStore::new());
-    let method = ChargeMethod::new(provider).with_store(store.clone());
-    // Pre-cache the chain id so verify() needs no RPC; Direct-mode proof
-    // verification is purely cryptographic.
+    let method = ChargeMethod::new(mock_zero_commitment_provider(2)).with_store(store.clone());
     method.cached_chain_id.set(42431).unwrap();
 
     // First submission succeeds and records the challenge id.
@@ -134,10 +141,8 @@ async fn test_proof_challenge_is_single_use_across_accounts() {
         ));
     }
 
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider).with_store(Arc::new(MemoryStore::new()));
+    let method = ChargeMethod::new(mock_zero_commitment_provider(3))
+        .with_store(Arc::new(MemoryStore::new()));
     method.cached_chain_id.set(42431).unwrap();
 
     method.verify(&credentials[0], &request).await.unwrap();
@@ -173,11 +178,8 @@ async fn test_proof_validation_does_not_reserve_replay_state() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
     let store = Arc::new(MemoryStore::new());
-    let method = ChargeMethod::new(provider).with_store(store.clone());
+    let method = ChargeMethod::new(mock_zero_commitment_provider(2)).with_store(store.clone());
     method.cached_chain_id.set(42431).unwrap();
 
     let validation = ChargeMethodTrait::validate(&method, &credential, &request)
@@ -233,11 +235,8 @@ async fn test_proof_credential_replay_rejected_across_spellings() {
         crate::protocol::core::PaymentPayload::proof(upper_sig),
     );
 
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
     let store = Arc::new(MemoryStore::new());
-    let method = ChargeMethod::new(provider).with_store(store);
+    let method = ChargeMethod::new(mock_zero_commitment_provider(2)).with_store(store);
     method.cached_chain_id.set(42431).unwrap();
 
     method.verify(&credential, &request).await.unwrap();
@@ -318,14 +317,11 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
     let store = Arc::new(SlowStore {
         inner: MemoryStore::new(),
         delay: Duration::from_millis(50),
     });
-    let method = ChargeMethod::new(provider).with_store(store);
+    let method = ChargeMethod::new(mock_zero_commitment_provider(2)).with_store(store);
     method.cached_chain_id.set(42431).unwrap();
 
     let m1 = method.clone();
@@ -425,14 +421,11 @@ async fn proof_expiring_during_reservation_is_rejected() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
     let store = Arc::new(SlowStore {
         inner: MemoryStore::new(),
         expires,
     });
-    let method = ChargeMethod::new(provider).with_store(store);
+    let method = ChargeMethod::new(mock_zero_commitment_provider(1)).with_store(store);
     method.cached_chain_id.set(42431).unwrap();
 
     let err = method.verify(&credential, &request).await.unwrap_err();
@@ -663,10 +656,8 @@ async fn test_store_claims_proofs() {
         proof::proof_source(signer.address(), 42431),
         crate::protocol::core::PaymentPayload::proof(signature),
     );
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider).with_store(Arc::new(MemoryStore::new()));
+    let method = ChargeMethod::new(mock_zero_commitment_provider(2))
+        .with_store(Arc::new(MemoryStore::new()));
     method.cached_chain_id.set(42431).unwrap();
 
     method.verify(&credential, &request).await.unwrap();
@@ -696,10 +687,7 @@ async fn test_new_keeps_no_proof_store_by_default() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
-    let provider =
-        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(mock_zero_commitment_provider(4));
     method.cached_chain_id.set(42431).unwrap();
     assert!(method.proof_store.is_none());
     method.verify(&credential, &request).await.unwrap();
@@ -759,4 +747,278 @@ async fn test_new_rejects_replayed_authenticated_proof_by_default() {
     bare.authenticated_expiry = true;
     bare.reserve_proof_credential(&credential).await.unwrap();
     bare.reserve_proof_credential(&credential).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_proof_root_key_accepted_on_empty_commitment_output() {
+    let signer = alloy::signers::local::PrivateKeySigner::random();
+    let request = test_charge_request_with_amount("0");
+    let challenge = test_proof_challenge(&request);
+    let signature = proof::sign_proof(
+        &signer,
+        signer.address(),
+        42431,
+        &challenge.id,
+        &challenge.realm,
+    )
+    .await
+    .unwrap();
+    let credential = PaymentCredential::with_source(
+        challenge.to_echo(),
+        proof::proof_source(signer.address(), 42431),
+        crate::protocol::core::PaymentPayload::proof(signature),
+    );
+
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&alloy::primitives::Bytes::new());
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+
+    let receipt = method.verify(&credential, &request).await.unwrap();
+    assert_eq!(receipt.reference, challenge.id);
+}
+
+#[tokio::test]
+async fn test_proof_root_key_rejected_when_account_has_config_commitment() {
+    let signer = alloy::signers::local::PrivateKeySigner::random();
+    let request = test_charge_request_with_amount("0");
+    let challenge = test_proof_challenge(&request);
+    let signature = proof::sign_proof(
+        &signer,
+        signer.address(),
+        42431,
+        &challenge.id,
+        &challenge.realm,
+    )
+    .await
+    .unwrap();
+    let credential = PaymentCredential::with_source(
+        challenge.to_echo(),
+        proof::proof_source(signer.address(), 42431),
+        crate::protocol::core::PaymentPayload::proof(signature),
+    );
+
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&B256::repeat_byte(0x42));
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+
+    let err = method.verify(&credential, &request).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Proof signature does not match source"),
+        "got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_proof_root_key_fails_closed_on_commitment_rpc_error() {
+    let signer = alloy::signers::local::PrivateKeySigner::random();
+    let request = test_charge_request_with_amount("0");
+    let challenge = test_proof_challenge(&request);
+    let signature = proof::sign_proof(
+        &signer,
+        signer.address(),
+        42431,
+        &challenge.id,
+        &challenge.realm,
+    )
+    .await
+    .unwrap();
+    let credential = PaymentCredential::with_source(
+        challenge.to_echo(),
+        proof::proof_source(signer.address(), 42431),
+        crate::protocol::core::PaymentPayload::proof(signature),
+    );
+
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+
+    let err = method.verify(&credential, &request).await.unwrap_err();
+    assert!(err.retryable, "expected retryable RPC error, got: {err}");
+    assert_eq!(err.to_problem_details(None).status, 500, "{err}");
+}
+
+#[tokio::test]
+async fn test_proof_keychain_envelope_wrapping_root_key_rejected() {
+    use alloy::signers::SignerSync;
+    use tempo_alloy::primitives::transaction::{
+        KeychainSignature, PrimitiveSignature, TempoSignature,
+    };
+
+    let root = alloy::signers::local::PrivateKeySigner::random();
+    let request = test_charge_request_with_amount("0");
+    let challenge = test_proof_challenge(&request);
+    let hash = proof::signing_hash(root.address(), 42431, &challenge.id, &challenge.realm);
+    let inner = root
+        .sign_hash_sync(&KeychainSignature::signing_hash(hash, root.address()))
+        .unwrap();
+    let envelope = TempoSignature::Keychain(KeychainSignature::new(
+        root.address(),
+        PrimitiveSignature::Secp256k1(inner),
+    ));
+    let credential = PaymentCredential::with_source(
+        challenge.to_echo(),
+        proof::proof_source(root.address(), 42431),
+        crate::protocol::core::PaymentPayload::proof(alloy::hex::encode_prefixed(
+            envelope.to_bytes(),
+        )),
+    );
+
+    // No RPC responses queued: must reject before any AccountKeychain lookup.
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(alloy::providers::mock::Asserter::new());
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+
+    let err = method.verify(&credential, &request).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Proof signature does not match source"),
+        "got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_proof_configurable_account_signature_verified_against_commitment() {
+    use crate::protocol::methods::tempo::configurable_account::tests::{config, owners, sign};
+
+    let keys = owners(2);
+    let mut cfg = config(&keys, 2);
+    cfg.version = 1;
+    let account = alloy::signers::local::PrivateKeySigner::random().address();
+    let commitment = cfg.commitment().unwrap();
+
+    let request = test_charge_request_with_amount("0");
+    let challenge = test_proof_challenge(&request);
+    let hash = proof::signing_hash(account, 42431, &challenge.id, &challenge.realm);
+    let sig = sign(&[&keys[0], &keys[1]], account, &cfg, hash);
+    let credential = PaymentCredential::with_source(
+        challenge.to_echo(),
+        proof::proof_source(account, 42431),
+        crate::protocol::core::PaymentPayload::proof(alloy::hex::encode_prefixed(sig.to_bytes())),
+    );
+
+    // Accepted when on-chain commitment matches the presented configuration.
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&commitment);
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+    let receipt = method.verify(&credential, &request).await.unwrap();
+    assert_eq!(receipt.reference, challenge.id);
+
+    // Rejected when on-chain commitment differs (stale or rotated config).
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&B256::repeat_byte(0x99));
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+    let err = method.verify(&credential, &request).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Proof signature does not match source"),
+        "got: {err}"
+    );
+
+    // Rejected when on-chain commitment is zero for a non-zero version.
+    let method = ChargeMethod::new(mock_zero_commitment_provider(1));
+    method.cached_chain_id.set(42431).unwrap();
+    let err = method.verify(&credential, &request).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Proof signature does not match source"),
+        "got: {err}"
+    );
+
+    // Fails closed with a retryable error when the commitment RPC fails.
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+    let err = method.verify(&credential, &request).await.unwrap_err();
+    assert!(err.retryable, "expected retryable RPC error, got: {err}");
+    assert_eq!(err.to_problem_details(None).status, 500, "{err}");
+}
+
+#[tokio::test]
+async fn test_proof_configurable_account_v0_counterfactual_and_local_rejections() {
+    use crate::protocol::methods::tempo::configurable_account::tests::{config, owners, sign};
+
+    let keys = owners(2);
+    let cfg = config(&keys, 2);
+    let account = cfg.account_address().unwrap();
+    let other_account = alloy::signers::local::PrivateKeySigner::random().address();
+
+    let request = test_charge_request_with_amount("0");
+    let challenge = test_proof_challenge(&request);
+    let hash = proof::signing_hash(account, 42431, &challenge.id, &challenge.realm);
+    let sig = sign(&[&keys[0], &keys[1]], account, &cfg, hash);
+    let credential = PaymentCredential::with_source(
+        challenge.to_echo(),
+        proof::proof_source(account, 42431),
+        crate::protocol::core::PaymentPayload::proof(alloy::hex::encode_prefixed(sig.to_bytes())),
+    );
+
+    // Accepted for version-0 counterfactual account when stored commitment is zero.
+    let method = ChargeMethod::new(mock_zero_commitment_provider(1));
+    method.cached_chain_id.set(42431).unwrap();
+    let receipt = method.verify(&credential, &request).await.unwrap();
+    assert_eq!(receipt.reference, challenge.id);
+
+    // Rejected locally before RPC if credential source names another account.
+    let mut wrong_source = credential.clone();
+    wrong_source.source = Some(proof::proof_source(other_account, 42431));
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(alloy::providers::mock::Asserter::new());
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+    let err = method.verify(&wrong_source, &request).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Proof signature does not match source"),
+        "got: {err}"
+    );
+
+    // Rejected locally before RPC if approvals sign the wrong digest.
+    let bad_sig = sign(
+        &[&keys[0], &keys[1]],
+        account,
+        &cfg,
+        B256::repeat_byte(0xaa),
+    );
+    let bad_credential = PaymentCredential::with_source(
+        challenge.to_echo(),
+        proof::proof_source(account, 42431),
+        crate::protocol::core::PaymentPayload::proof(alloy::hex::encode_prefixed(
+            bad_sig.to_bytes(),
+        )),
+    );
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(alloy::providers::mock::Asserter::new());
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+    let err = method.verify(&bad_credential, &request).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Proof signature does not match source"),
+        "got: {err}"
+    );
 }
