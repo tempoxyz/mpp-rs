@@ -161,10 +161,6 @@ pub(super) fn rpc_signature(signature: &Signature) -> serde_json::Value {
 /// JSON-RPC error code nodes return for a reverted call.
 const JSONRPC_EXECUTION_REVERTED: i64 = 3;
 
-/// JSON-RPC error code (EIP-1474 "transaction rejected") Tempo returns for a
-/// sender's short fee-token balance, and for gas exhaustion.
-const JSONRPC_TRANSACTION_REJECTED: i64 = -32003;
-
 /// Whether a failed `eth_call` failed only for its gas limit, as mppx's
 /// `isOutOfGasError`. Tempo v1.18.1 reports gas exhaustion as
 /// `{"code":-32003,"message":"out of gas: gas exhausted during precompiled
@@ -458,8 +454,8 @@ where
     /// Simulate an unsponsored transaction as its sender pays for it (mppx
     /// `simulationTransaction(tx, { feePayer: false })`): every field of the
     /// transaction, fee fields included, so the node also checks the sender's
-    /// fee-token balance. A failure of the transaction fails the credential
-    /// with the node's error in its message.
+    /// fee-token balance. A used transaction fails as replayed; any other
+    /// failure is internal, with the node's error in its message only.
     pub(super) async fn simulate_unsponsored_transaction(
         &self,
         tx_bytes: &[u8],
@@ -485,24 +481,14 @@ where
                 "Transaction hash has already been used.",
             ));
         }
-        // The sender pays, so a revert, a short fee-token balance or too low a
-        // gas limit fails the transaction; any other node error (a rate limit,
-        // an internal error) or a transport failure is a failed check. The
-        // node's text is the source only, never sent to the client, as mppx
-        // keeps it out of its problem.
-        let error = match e.as_error_resp() {
-            Some(err)
-                if err.code == JSONRPC_EXECUTION_REVERTED
-                    || err.code == JSONRPC_TRANSACTION_REJECTED
-                    || is_gas_limit_error(&e) =>
-            {
-                VerificationError::transaction_failed(
-                    "Transaction would fail in pre-broadcast simulation.",
-                )
-            }
-            _ => VerificationError::network_error(format!("Pre-broadcast simulation failed: {e}")),
-        };
-        Err(error.with_source(e))
+        // Any other failure, a revert or an unpayable fee included, is an
+        // internal error, as mppx's `InternalPaymentError`: the client gets the
+        // fixed internal problem, and the node's text stays in the message for
+        // the server to log and classify.
+        Err(
+            VerificationError::internal(format!("Pre-broadcast simulation failed: {e}"))
+                .with_source(e),
+        )
     }
 
     /// Whether the transaction with `hash` was already used: its hash claimed

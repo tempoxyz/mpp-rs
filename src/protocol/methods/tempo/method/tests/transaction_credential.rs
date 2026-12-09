@@ -163,9 +163,9 @@ fn transaction_credential(
     credential
 }
 
-/// An unsponsored credential's simulation fails the transaction when the
-/// sender cannot pay its fee; any other node error is a retryable failed check.
-/// The node's own text stays out of the problem the client gets, as in mppx.
+/// An unsponsored credential whose simulation fails for any reason but a
+/// replay gets mppx's `InternalPaymentError` problem; the node's own text
+/// stays in the server-side message only.
 #[tokio::test]
 async fn test_unsponsored_simulation_classifies_node_errors() {
     use crate::error::PaymentError;
@@ -182,26 +182,14 @@ async fn test_unsponsored_simulation_classifies_node_errors() {
     let request = challenge_bound_request(currency, recipient, amount);
     let credential = transaction_credential(&request, &tx_bytes, None);
 
-    for (answer, code, retryable) in [
-        (
-            super::simulate::insufficient_fee_balance(),
-            ErrorCode::TransactionFailed,
-            false,
-        ),
-        (
-            alloy_json_rpc::ErrorPayload {
-                code: 3,
-                message: "execution reverted: upstream rpc-7.internal".into(),
-                data: Some(serde_json::value::to_raw_value("0xdeadbeef").unwrap()),
-            },
-            ErrorCode::TransactionFailed,
-            false,
-        ),
-        (
-            alloy_json_rpc::ErrorPayload::internal_error_message("rate limited".into()),
-            ErrorCode::NetworkError,
-            true,
-        ),
+    for answer in [
+        super::simulate::insufficient_fee_balance(),
+        alloy_json_rpc::ErrorPayload {
+            code: 3,
+            message: "execution reverted: upstream rpc-7.internal".into(),
+            data: Some(serde_json::value::to_raw_value("0xdeadbeef").unwrap()),
+        },
+        alloy_json_rpc::ErrorPayload::internal_error_message("rate limited".into()),
     ] {
         let node_text = [answer.message.to_string(), "deadbeef".to_owned()];
         let asserter = Asserter::new();
@@ -215,12 +203,12 @@ async fn test_unsponsored_simulation_classifies_node_errors() {
         let error = ChargeMethodTrait::validate(&method, &credential, &request)
             .await
             .expect_err("a failed simulation is not a pass");
-        assert_eq!(error.code, Some(code), "{error}");
-        assert_eq!(error.retryable, retryable, "{error}");
-        let detail = error.to_problem_details(None).detail;
-        for text in &node_text {
-            assert!(!detail.contains(text.as_str()), "{detail}");
-        }
+        assert_eq!(error.code, Some(ErrorCode::Internal), "{error}");
+        assert!(error.message.contains(node_text[0].as_str()), "{error}");
+        let problem = error.to_problem_details(None);
+        assert_eq!(problem.status, 500, "{error}");
+        assert!(problem.problem_type.ends_with("/internal-payment-error"));
+        assert_eq!(problem.detail, "An internal payment error occurred.");
     }
 }
 

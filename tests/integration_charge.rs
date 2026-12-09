@@ -1283,20 +1283,12 @@ async fn test_unsponsored_simulation_rejects_unfunded_sender() {
         .validate(&credential, &request)
         .await
         .expect_err("validation must reject a sender who cannot pay");
-    assert_eq!(
-        error.code,
-        Some(mpp::ErrorCode::TransactionFailed),
-        "{error}"
-    );
+    assert_eq!(error.code, Some(mpp::ErrorCode::Internal), "{error}");
     let error = method
         .broadcast(&credential, &request)
         .await
         .expect_err("broadcast must reject a sender who cannot pay");
-    assert_eq!(
-        error.code,
-        Some(mpp::ErrorCode::TransactionFailed),
-        "{error}"
-    );
+    assert_eq!(error.code, Some(mpp::ErrorCode::Internal), "{error}");
 
     let methods = methods.lock().unwrap().clone();
     assert_eq!(
