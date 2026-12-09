@@ -163,6 +163,132 @@ fn transaction_credential(
     credential
 }
 
+/// An unsponsored credential whose simulation fails for any reason but a
+/// replay gets mppx's `InternalPaymentError` problem; the node's own text
+/// stays in the server-side message only.
+#[tokio::test]
+async fn test_unsponsored_simulation_classifies_node_errors() {
+    use crate::error::PaymentError;
+    use crate::protocol::traits::ErrorCode;
+    use alloy::providers::mock::Asserter;
+
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let amount = U256::from(100u64);
+    let tx_bytes = encode_signed_tx(
+        vec![challenge_bound_transfer_call(currency, recipient, amount)],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    );
+    let request = challenge_bound_request(currency, recipient, amount);
+    let credential = transaction_credential(&request, &tx_bytes, None);
+
+    for answer in [
+        super::simulate::insufficient_fee_balance(),
+        alloy_json_rpc::ErrorPayload {
+            code: 3,
+            message: "execution reverted: upstream rpc-7.internal".into(),
+            data: Some(serde_json::value::to_raw_value("0xdeadbeef").unwrap()),
+        },
+        alloy_json_rpc::ErrorPayload::internal_error_message("rate limited".into()),
+    ] {
+        let node_text = [answer.message.to_string(), "deadbeef".to_owned()];
+        let asserter = Asserter::new();
+        asserter.push_failure(answer);
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter);
+        let method = ChargeMethod::new(provider);
+        method.cached_chain_id.set(CHAIN_ID).unwrap();
+
+        let error = ChargeMethodTrait::validate(&method, &credential, &request)
+            .await
+            .expect_err("a failed simulation is not a pass");
+        assert_eq!(error.code, Some(ErrorCode::Internal), "{error}");
+        assert!(error.message.contains(node_text[0].as_str()), "{error}");
+        let problem = error.to_problem_details(None);
+        assert_eq!(problem.status, 500, "{error}");
+        assert!(problem.problem_type.ends_with("/internal-payment-error"));
+        assert_eq!(problem.detail, "An internal payment error occurred.");
+    }
+}
+
+/// A resent unsponsored credential whose transaction is already used, claimed
+/// in the store or mined on chain, fails its simulation as the replay it is,
+/// as mppx does, in validation and before broadcast.
+#[tokio::test]
+async fn test_unsponsored_simulation_answers_a_used_transaction_as_replayed() {
+    use crate::protocol::traits::ErrorCode;
+    use alloy::providers::mock::Asserter;
+
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let amount = U256::from(100u64);
+    let tx_bytes = encode_signed_tx(
+        vec![challenge_bound_transfer_call(currency, recipient, amount)],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    );
+    let request = challenge_bound_request(currency, recipient, amount);
+    let credential = transaction_credential(&request, &tx_bytes, None);
+    let hash = keccak256(&tx_bytes);
+
+    for (claimed, mined, broadcast) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let asserter = Asserter::new();
+        asserter.push_failure(super::simulate::revert("transfer amount exceeds balance"));
+        if !claimed {
+            asserter.push_success(&if mined {
+                serde_json::json!({ "transactionHash": format!("{hash:#x}") })
+            } else {
+                serde_json::Value::Null
+            });
+        }
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter);
+        let store = Arc::new(crate::store::MemoryStore::new());
+        if claimed {
+            store
+                .put(
+                    &format!("mpp:charge:{hash:#x}"),
+                    serde_json::Value::Bool(true),
+                )
+                .await
+                .unwrap();
+        }
+        let method = ChargeMethod::new(provider).with_store(store);
+        method.cached_chain_id.set(CHAIN_ID).unwrap();
+
+        let error = if broadcast {
+            method
+                .broadcast_transaction(
+                    &alloy::hex::encode_prefixed(&tx_bytes),
+                    &request,
+                    None,
+                    CHAIN_ID,
+                    &credential.challenge.id,
+                    &credential.challenge.realm,
+                    None,
+                    None,
+                )
+                .await
+        } else {
+            ChargeMethodTrait::validate(&method, &credential, &request)
+                .await
+                .map(|_| B256::ZERO)
+        }
+        .expect_err("a used transaction is not a pass");
+        assert_eq!(
+            error.code,
+            Some(ErrorCode::CredentialReplayed),
+            "claimed: {claimed}, mined: {mined}, broadcast: {broadcast}: {error}"
+        );
+        assert!(error.to_string().contains("already been used"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn test_validate_binds_transaction_credential_source_to_sender() {
     use alloy::eips::Decodable2718;
@@ -187,9 +313,14 @@ async fn test_validate_binds_transaction_credential_source_to_sender() {
         ..Default::default()
     };
 
+    // The two accepted credentials are simulated; rejected sources fail first.
+    let asserter = Asserter::new();
+    for _ in 0..2 {
+        asserter.push_success(&Bytes::new());
+    }
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_mocked_client(Asserter::new());
+            .connect_mocked_client(asserter);
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(CHAIN_ID).unwrap();
 
@@ -320,9 +451,10 @@ async fn test_broadcast_rejects_challenge_expired_before_send() {
     );
     let request = challenge_bound_request(currency, recipient, amount);
 
-    // No mock responses are queued: a broadcast would fail with a different
-    // error than the expiry asserted below.
+    // Only the simulation is answered: a broadcast would fail with a
+    // different error than the expiry asserted below.
     let asserter = Asserter::new();
+    asserter.push_success(&Bytes::new());
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter.clone());
@@ -421,6 +553,7 @@ async fn test_broadcast_returns_receipt_when_expiry_crosses_send() {
         .clone(),
     );
     let asserter = Asserter::new();
+    asserter.push_success(&Bytes::new());
     asserter.push_success(&serde_json::json!({
         "type": "0x76",
         "status": "0x1",
@@ -491,6 +624,7 @@ async fn test_failed_broadcast_releases_submission_claim() {
     // that follows each failed broadcast finds nothing.
     let asserter = Asserter::new();
     for _ in 0..2 {
+        asserter.push_success(&Bytes::new());
         asserter.push_failure_msg("node unavailable");
         asserter.push_success(&serde_json::Value::Null);
     }
@@ -584,6 +718,7 @@ async fn broadcast_with_failed_sync_reply_and_store(
     log["removed"] = serde_json::json!(false);
 
     let asserter = Asserter::new();
+    asserter.push_success(&Bytes::new());
     asserter.push_failure_msg("Broadcast reply unavailable");
     match lookup {
         RecoveryLookup::Missing => asserter.push_success(&serde_json::Value::Null),

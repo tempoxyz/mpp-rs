@@ -1213,6 +1213,97 @@ async fn test_fee_payer_simulation_rejects_reverting_transaction() {
     let _ = handle.await;
 }
 
+/// Without fee sponsorship, validation and broadcast simulate the transaction
+/// as its sender pays for it, so one the sender cannot pay is rejected and
+/// never broadcast.
+#[tokio::test]
+async fn test_unsponsored_simulation_rejects_unfunded_sender() {
+    use mpp::tempo::attribution;
+    use mpp::ChargeMethod as _;
+
+    let rpc = rpc_url();
+    let chain_id = get_chain_id(&rpc).await;
+    let (server_rpc, methods) = start_recording_rpc(&rpc).await;
+    let merchant = PrivateKeySigner::random();
+    // The payer holds no pathUSD, for the transfer or its fee.
+    let payer = PrivateKeySigner::random();
+
+    let mpp = Mpp::create(
+        tempo(TempoConfig {
+            recipient: &format!("{}", merchant.address()),
+        })
+        .rpc_url(&rpc)
+        .chain_id(chain_id)
+        .secret_key(TEST_SECRET),
+    )
+    .unwrap();
+    let challenge = mpp.charge("0.01").unwrap().remove(0);
+    let request: mpp::ChargeRequest = challenge.request.decode().unwrap();
+    let amount: U256 = request.amount.parse().unwrap();
+
+    let chain =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_http(rpc.parse().unwrap());
+    let gas_price = chain.get_gas_price().await.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let memo = attribution::encode(&challenge.id, &challenge.realm, None);
+    let tx = TempoTransaction {
+        chain_id,
+        nonce: 0,
+        nonce_key: U256::MAX,
+        gas_limit: 1_000_000,
+        max_fee_per_gas: gas_price,
+        max_priority_fee_per_gas: gas_price,
+        fee_token: Some(PATH_USD),
+        valid_before: NonZeroU64::new(now + 25),
+        calls: vec![Call {
+            to: TxKind::Call(PATH_USD),
+            value: U256::ZERO,
+            input: ITIP20::transferWithMemoCall::new((merchant.address(), amount, memo.into()))
+                .abi_encode()
+                .into(),
+        }],
+        ..Default::default()
+    };
+    let signature = payer.sign_hash_sync(&tx.signature_hash()).unwrap();
+    let credential = mpp::PaymentCredential::new(
+        challenge.to_echo(),
+        mpp::PaymentPayload::transaction(alloy::hex::encode_prefixed(
+            tx.into_signed(signature.into()).encoded_2718(),
+        )),
+    );
+
+    let method = mpp::tempo::TempoChargeMethod::new(
+        ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_http(server_rpc.parse().unwrap()),
+    );
+    let error = method
+        .validate(&credential, &request)
+        .await
+        .expect_err("validation must reject a sender who cannot pay");
+    assert_eq!(error.code, Some(mpp::ErrorCode::Internal), "{error}");
+    let error = method
+        .broadcast(&credential, &request)
+        .await
+        .expect_err("broadcast must reject a sender who cannot pay");
+    assert_eq!(error.code, Some(mpp::ErrorCode::Internal), "{error}");
+
+    let methods = methods.lock().unwrap().clone();
+    assert_eq!(
+        methods.iter().filter(|m| *m == "eth_call").count(),
+        2,
+        "validation and broadcast were not both simulated: {methods:?}"
+    );
+    assert!(
+        !methods
+            .iter()
+            .any(|m| m.starts_with("eth_sendRawTransaction")),
+        "a transaction the sender cannot pay was broadcast: {methods:?}"
+    );
+}
+
 /// Fee payer requested but server has no signer configured → rejected at build time.
 #[tokio::test]
 async fn test_fee_payer_requested_but_no_signer_is_rejected() {

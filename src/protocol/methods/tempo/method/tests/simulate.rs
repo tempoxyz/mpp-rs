@@ -101,7 +101,7 @@ fn sim_method_with(
     (ChargeMethod::new(provider), asserter)
 }
 
-fn revert(message: &str) -> alloy_json_rpc::ErrorPayload {
+pub(super) fn revert(message: &str) -> alloy_json_rpc::ErrorPayload {
     alloy_json_rpc::ErrorPayload {
         code: 3,
         message: message.to_owned().into(),
@@ -117,7 +117,7 @@ fn out_of_gas() -> alloy_json_rpc::ErrorPayload {
     }
 }
 
-fn insufficient_fee_balance() -> alloy_json_rpc::ErrorPayload {
+pub(super) fn insufficient_fee_balance() -> alloy_json_rpc::ErrorPayload {
     alloy_json_rpc::ErrorPayload {
         code: -32003,
         message: "insufficient fee token balance: required 6554, but only have 0".into(),

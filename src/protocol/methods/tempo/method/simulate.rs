@@ -1,4 +1,7 @@
-//! Pre-broadcast simulation of fee-sponsored transactions.
+//! Pre-broadcast simulation of transaction credentials.
+//!
+//! An unsponsored transaction is simulated with one `eth_call` as its sender
+//! pays for it, fee fields included.
 //!
 //! As mppx's `FeePayer.preflightSponsorship`, a sponsored transaction is
 //! simulated with two `eth_call`s: first the sender's transaction without fee
@@ -24,7 +27,7 @@
 
 use alloy::consensus::transaction::SignerRecoverable;
 use alloy::eips::Decodable2718;
-use alloy::primitives::{Address, Bytes, Signature};
+use alloy::primitives::{keccak256, Address, Bytes, Signature, B256};
 use alloy::providers::Provider;
 use alloy::transports::{RpcError, TransportErrorKind};
 use tempo_alloy::primitives::transaction::{PrimitiveSignature, TempoSignature};
@@ -446,6 +449,61 @@ where
         };
         self.simulate_call(Self::sender_simulation_request(signed, sender)?, false, tag)
             .await
+    }
+
+    /// Simulate an unsponsored transaction as its sender pays for it (mppx
+    /// `simulationTransaction(tx, { feePayer: false })`): every field of the
+    /// transaction, fee fields included, so the node also checks the sender's
+    /// fee-token balance. A used transaction fails as replayed; any other
+    /// failure is internal, with the node's error in its message only.
+    pub(super) async fn simulate_unsponsored_transaction(
+        &self,
+        tx_bytes: &[u8],
+    ) -> Result<(), VerificationError> {
+        let signed = AASigned::decode_2718(&mut &tx_bytes[..])
+            .map_err(|e| VerificationError::new(format!("Failed to decode transaction: {e}")))?;
+        let sender = signed
+            .recover_signer()
+            .map_err(|e| VerificationError::new(format!("Failed to recover sender: {e}")))?;
+        let mut request = Self::simulation_request_base(&signed, sender)?;
+        fold_tail_call(&mut request)?;
+        let result: Result<Bytes, _> = self
+            .provider
+            .raw_request("eth_call".into(), (request_value(&request)?, "latest"))
+            .await;
+        let Err(e) = result else {
+            return Ok(());
+        };
+        // A settled transaction that is sent again fails simulation too: answer
+        // it as the replay it is, as mppx does, from the store or the chain.
+        if self.transaction_used(keccak256(tx_bytes)).await {
+            return Err(VerificationError::credential_replayed(
+                "Transaction hash has already been used.",
+            ));
+        }
+        // Any other failure, a revert or an unpayable fee included, is an
+        // internal error, as mppx's `InternalPaymentError`: the client gets the
+        // fixed internal problem, and the node's text stays in the message for
+        // the server to log and classify.
+        Err(
+            VerificationError::internal(format!("Pre-broadcast simulation failed: {e}"))
+                .with_source(e),
+        )
+    }
+
+    /// Whether the transaction with `hash` was already used: its hash claimed
+    /// in the store, or its receipt on chain. A failed lookup counts as unused.
+    async fn transaction_used(&self, hash: B256) -> bool {
+        if let Some(store) = &self.store {
+            if let Ok(Some(_)) = store.get(&format!("mpp:charge:{hash:#x}")).await {
+                return true;
+            }
+        }
+        let receipt: Result<Option<serde_json::Value>, _> = self
+            .provider
+            .raw_request("eth_getTransactionReceipt".into(), (hash,))
+            .await;
+        matches!(receipt, Ok(Some(_)))
     }
 
     /// Simulate the co-signed transaction the sponsor will pay for, right

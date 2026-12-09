@@ -562,6 +562,15 @@ where
                 sender,
                 expected_chain_id,
             )?;
+            // A sponsored transaction is simulated when it is co-signed.
+            if !request.fee_payer() {
+                let tx_bytes = serialized_transaction
+                    .parse::<alloy::primitives::Bytes>()
+                    .map_err(|e| {
+                        VerificationError::new(format!("Invalid transaction bytes: {e}"))
+                    })?;
+                self.simulate_unsponsored_transaction(&tx_bytes).await?;
+            }
             transaction_sender = Some(sender);
             payer = Some(sender);
             serde_json::json!({
