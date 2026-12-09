@@ -250,7 +250,12 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
     let err = method.verify(&credential, &request).await.unwrap_err();
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");
 
-    let method = ChargeMethod::new(provider).with_store(Arc::new(NonAtomicStore));
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&B256::ZERO);
+    let mocked_provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(mocked_provider).with_store(Arc::new(NonAtomicStore));
     method.cached_chain_id.set(42431).unwrap();
     let err = method.verify(&credential, &request).await.unwrap_err();
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");
