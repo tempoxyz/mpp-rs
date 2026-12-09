@@ -75,7 +75,7 @@ where
 
     /// [`apply_pinned_opaque`](Self::apply_pinned_opaque) for a Tempo charge
     /// challenge, with a nonce when `nonce` is set: while
-    /// `zone_credential_grace` is on, its `opaque` also carries the HMAC-bound
+    /// `credential_grace` is on, its `opaque` also carries the HMAC-bound
     /// expiry grace marker (`_mppx_expiry_grace`), as mppx's
     /// `CredentialExpiry.issuanceMeta`. Only a challenge issued with the
     /// marker gets the grace.
@@ -85,11 +85,7 @@ where
         challenge: PaymentChallenge,
         nonce: bool,
     ) -> Result<PaymentChallenge> {
-        self.pin_opaque(
-            challenge,
-            nonce,
-            !self.config.zone_credential_grace.is_zero(),
-        )
+        self.pin_opaque(challenge, nonce, !self.config.credential_grace.is_zero())
     }
 
     /// Stamp the route's `opaque`, adding the nonce only when `nonce` is
@@ -117,7 +113,7 @@ where
             &challenge.realm,
             challenge.method.as_str(),
             challenge.intent.as_str(),
-            challenge.request.raw(),
+            challenge.request.canonical_raw().as_ref(),
             challenge.expires.as_deref(),
             challenge.digest.as_deref(),
             challenge.opaque.as_ref().map(|o| o.raw()),
@@ -131,7 +127,10 @@ where
     /// `methodDetails` the Tempo verifier cannot read (such as a `chainId`
     /// that is not a number or an empty `splits`), whose `supportedModes` is
     /// not a list of `pull` and `push`, that pairs a server `memo` with
-    /// push-only modes, or that is fee-sponsored with an `expires` under
+    /// push-only modes, sets one that is not 32 bytes of hex or sets one
+    /// without `feePayer: true` or with a body `digest` (see
+    /// [`refuse_unpayable_server_memo`](crate::protocol::methods::tempo::refuse_unpayable_server_memo)),
+    /// or that is fee-sponsored with an `expires` under
     /// [`FEE_PAYER_MIN_REMAINING_VALIDITY_SECS`](crate::protocol::methods::tempo::FEE_PAYER_MIN_REMAINING_VALIDITY_SECS)
     /// away or on a handler that cannot sponsor. A server memo's `push` mode
     /// is dropped without Zones, as the built-in issuance drops it.
@@ -177,6 +176,7 @@ where
             .cloned();
         tempo::exclude_push_for_server_memo(&mut request)?;
         tempo::refuse_sponsored_hash_only(&request)?;
+        tempo::refuse_unpayable_server_memo(&request, challenge.digest.as_deref())?;
         let after = request
             .method_details
             .as_ref()
@@ -297,7 +297,7 @@ where
         #[cfg(feature = "tempo")]
         self.check_tempo_request(&mut challenge)?;
         #[cfg(feature = "tempo")]
-        let expiry_grace = !self.config.zone_credential_grace.is_zero();
+        let expiry_grace = !self.config.credential_grace.is_zero();
         #[cfg(not(feature = "tempo"))]
         let expiry_grace = false;
         let opaque = crate::protocol::core::expiry_grace::with_expiry_grace(
@@ -315,7 +315,7 @@ where
             &challenge.realm,
             challenge.method.as_str(),
             challenge.intent.as_str(),
-            challenge.request.raw(),
+            challenge.request.canonical_raw().as_ref(),
             challenge.expires.as_deref(),
             challenge.digest.as_deref(),
             challenge.opaque.as_ref().map(|o| o.raw()),
@@ -676,7 +676,7 @@ where
             &challenge.realm,
             challenge.method.as_str(),
             challenge.intent.as_str(),
-            challenge.request.raw(),
+            challenge.request.canonical_raw().as_ref(),
             challenge.expires.as_deref(),
             Some(&digest),
             challenge.opaque.as_ref().map(|o| o.raw()),

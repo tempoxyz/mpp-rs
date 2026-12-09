@@ -100,6 +100,27 @@ fn assert_bound_memos<'a>(
     }
 }
 
+/// Reject any MPP attribution memo among `memos` that is not bound to this
+/// Challenge, without requiring one: mppx's `isChallengeBound` when the
+/// attribution memo is not required (a pull transaction the server co-signs).
+pub(super) fn reject_unbound_attribution<'a>(
+    memos: impl IntoIterator<Item = &'a [u8; 32]>,
+    challenge_id: &str,
+    realm: &str,
+) -> Result<(), VerificationError> {
+    let mut binding = None;
+    for memo in memos {
+        if attribution::is_mpp_memo(memo)
+            && !binding
+                .get_or_insert_with(|| ChallengeBinding::new(challenge_id, realm))
+                .is_bound(memo)
+        {
+            return Err(challenge_bound_memo_error());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn is_challenge_bound_memo(memo: &[u8; 32], challenge_id: &str, realm: &str) -> bool {
     attribution::verify_server(memo, realm)
         && attribution::verify_challenge_binding(memo, challenge_id)

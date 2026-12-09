@@ -1319,8 +1319,10 @@ async fn excluded_prepaid_session_falls_back_to_allowed_charge() {
     }
 }
 
-/// A hash credential's transfer is already on chain: a 402 answering it is
-/// final, and the client never pays a fresh challenge for the same request.
+/// A hash credential's transfer is already on chain: a 402 answering it with
+/// a new Challenge is not paid, as in mppx, and the error carries the
+/// transaction hash to reconcile; a 402 without one is returned as is
+/// (`unchallenged_402_after_payment_is_returned`).
 #[tokio::test]
 async fn refused_hash_credential_is_not_paid_again() {
     for via in BOTH {
@@ -1338,14 +1340,45 @@ async fn refused_hash_credential_is_not_paid_again() {
         let url = spawn_server(app).await;
         let provider = TestProvider::default();
 
+        let events = ClientEvents::default();
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let _subscription = events.on_payment_failed({
+            let failed = failed.clone();
+            move |ctx| {
+                failed.lock().unwrap().push(ctx);
+                async {}
+            }
+        });
         let request = reqwest::Client::new().get(format!("{url}/paid"));
-        let response = via
-            .send(request, &provider, ClientEvents::default())
-            .await
-            .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+        let error = via.send(request, &provider, events).await.unwrap_err();
 
-        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+        match error {
+            HttpError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash }) => {
+                assert_eq!(transaction_hash, "0xproof", "{via:?}");
+            }
+            other => panic!("{via:?}: {other}"),
+        }
         assert_eq!(provider.paid(), ["charge-0"], "{via:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{via:?}");
+        calls.store(0, Ordering::SeqCst);
+        let failed = failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1, "{via:?}");
+        assert_eq!(
+            failed[0].challenge.as_ref().map(|c| c.id.as_str()),
+            Some("charge-0"),
+            "{via:?}"
+        );
+        match &failed[0].reason {
+            Some(PaymentFailureReason::OutcomeUnknown {
+                status,
+                transaction_hash,
+                ..
+            }) => {
+                assert_eq!(*status, Some(402), "{via:?}");
+                assert_eq!(transaction_hash.as_deref(), Some("0xproof"), "{via:?}");
+            }
+            other => panic!("{via:?}: {other:?}"),
+        }
     }
 }
 
@@ -2020,11 +2053,16 @@ mod new_challenge_rounds {
                 hash: true,
                 ..CreditProvider::new()
             };
-            let response = get(via, &url, &provider)
-                .await
-                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+            // As in mppx, the push payment's hash comes back to reconcile.
+            let error = get(via, &url, &provider).await.unwrap_err();
 
-            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(
+                matches!(
+                    error,
+                    HttpError::Payment(MppError::PaymentOutcomeUnknown { .. })
+                ),
+                "{via:?}: {error}"
+            );
             assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
             assert_eq!(credentials(&seen).len(), 1, "{via:?}");
             assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
@@ -2633,4 +2671,83 @@ mod new_challenge_rounds {
             assert_eq!(provider.settled(), (0, 1), "{via:?}");
         }
     }
+}
+
+/// Sends every request to `target`, so the flow sees a non-loopback URL
+/// while a local server answers.
+struct Rewrites {
+    client: reqwest::Client,
+    target: String,
+    sent_credential: bool,
+}
+
+impl Exchange for Rewrites {
+    type Error = HttpError;
+
+    async fn send(
+        &mut self,
+        mut request: reqwest::Request,
+    ) -> Result<reqwest::Response, HttpError> {
+        self.sent_credential |= request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION);
+        let path = request.url().path().to_string();
+        *request.url_mut() = reqwest::Url::parse(&format!("{}{path}", self.target)).unwrap();
+        self.client
+            .execute(request)
+            .await
+            .map_err(HttpError::request)
+    }
+}
+
+/// In HTTPS-only mode a 402 from a plain HTTP URL outside loopback is
+/// refused before anything is signed; loopback is still paid.
+#[tokio::test]
+async fn https_only_refuses_plain_http_outside_loopback() {
+    let app = Router::new().route(
+        "/paid",
+        get(|| async { payment_required("challenge-1", "charge") }),
+    );
+    let url = spawn_server(app).await;
+    let provider = TestProvider::default();
+    let flow = super::PaymentFlow {
+        provider: &provider,
+        policy: &AcceptPaymentPolicy::Always,
+        events: &ClientEvents::default(),
+        max_payment_retries: 1,
+        require_https: true,
+        waiting: None,
+    };
+    let mut exchange = Rewrites {
+        client: reqwest::Client::new(),
+        target: url.clone(),
+        sent_credential: false,
+    };
+    let request = reqwest::Client::new()
+        .get("http://api.example.com/paid")
+        .build()
+        .unwrap();
+    let error = match flow.run(&mut exchange, request, None).await {
+        Err(super::FlowError::Payment(error)) => error,
+        other => panic!(
+            "expected a payment error, got {:?}",
+            other.map(|r| r.status())
+        ),
+    };
+    assert!(error.to_string().contains("HTTPS is required"), "{error}");
+    assert!(
+        error.to_string().contains("http://api.example.com"),
+        "{error}"
+    );
+    assert!(provider.paid().is_empty());
+    assert!(!exchange.sent_credential);
+
+    let request = reqwest::Client::new()
+        .get(format!("{url}/paid"))
+        .build()
+        .unwrap();
+    let mut client = reqwest::Client::new();
+    let response = flow.run(&mut client, request, None).await;
+    assert!(response.is_ok());
+    assert_eq!(provider.paid().len(), 1);
 }

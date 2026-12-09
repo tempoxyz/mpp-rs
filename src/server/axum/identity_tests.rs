@@ -174,7 +174,34 @@ async fn request_verifier_rejects_before_any_402() {
     let response = result.unwrap_err().into_response();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"Unknown API key.");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["type"],
+        "https://paymentauth.org/problems/access-denied"
+    );
+    assert_eq!(body["detail"], "Unknown API key.");
+}
+
+#[tokio::test]
+async fn request_rejection_of_a_push_credential_does_not_claim_no_settlement() {
+    for header in ["Authorization", "Payment-Authorization"] {
+        let identity = RouteIdentity::new().verifier(api_key());
+        let (result, verified) = extract(
+            Some(identity),
+            header,
+            &[
+                ("x-api-key", "bad".into()),
+                (header, credential(header, None)),
+            ],
+        )
+        .await;
+        let response = result.unwrap_err().into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(verified, 0);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["detail"], "Unknown API key.");
+    }
 }
 
 #[tokio::test]
@@ -206,7 +233,8 @@ async fn verifiers_see_the_uri_before_router_nesting() {
         .await
         .unwrap()
         .to_bytes();
-    assert_eq!(&body[..], b"/api/paid");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["detail"], "/api/paid.");
 }
 
 #[tokio::test]

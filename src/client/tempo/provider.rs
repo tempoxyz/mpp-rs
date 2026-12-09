@@ -34,11 +34,18 @@ pub(super) fn prepare_charge_request(
         }
     }
 
-    charge = charge.with_memo(crate::tempo::attribution::encode(
-        &challenge.id,
-        &challenge.realm,
-        client_id,
-    ));
+    // A memo the server sets stays on the primary transfer as is; otherwise
+    // the attribution memo names this client.
+    let request = challenge
+        .request
+        .decode::<crate::protocol::intents::ChargeRequest>()?;
+    if super::charge::primary_server_memo(&request).is_none() {
+        charge = charge.with_memo(crate::tempo::attribution::encode(
+            &challenge.id,
+            &challenge.realm,
+            client_id,
+        ));
+    }
 
     Ok(charge)
 }
@@ -696,10 +703,21 @@ impl TempoProvider {
         }
         if let Some(zone) = &self.zone {
             let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
+            zone.reconcile_expired_blocking(
+                challenge,
+                &request,
+                chain_id,
+                origin.as_deref(),
+                &self.signer,
+                &self.signing_mode,
+                &rpc_provider,
+            )
+            .await?;
             if zone.pays(
                 challenge,
                 &request,
                 chain_id,
+                origin.as_deref(),
                 &self.signer,
                 &self.signing_mode,
             )? {
@@ -719,6 +737,9 @@ impl TempoProvider {
                     .await;
             }
         }
+        // Paid only to resume a Zone withdrawal, whose spending checks were
+        // skipped: never fall through to a new payment on Tempo.
+        super::zone::ensure_not_resume_only(challenge)?;
         let charge = prepare_charge_request(challenge, Some(chain_id), self.client_id.as_deref())?;
         let machine_token = machine_token_payment(&charge);
         let paid = async {
@@ -826,9 +847,9 @@ impl PaymentProvider for TempoProvider {
     }
 
     /// Skip offers that violate the currency or amount policy, or that only a
-    /// hash credential could pay when servers refuse one (a `methodDetails.memo`
-    /// with only `push` in `supportedModes`) and the configured Zone can't,
-    /// so an acceptable offer can be chosen.
+    /// push payment could pay when servers refuse one (a `methodDetails.memo`
+    /// with only `push` in `supportedModes`), so an acceptable offer can be
+    /// chosen. The configured Zone keeps an offer it pays.
     fn select_challenge<'a>(
         &self,
         challenges: &[&'a PaymentChallenge],
@@ -841,8 +862,7 @@ impl PaymentProvider for TempoProvider {
             return challenges.first().copied();
         }
         challenges.iter().copied().find(|challenge| {
-            // A Zone withdrawal pays with a `zone` Credential, which a memo
-            // doesn't rule out.
+            // The Zone never pays an offer with a server memo.
             (super::charge::can_pay_offer(challenge)
                 || self
                     .zone
@@ -870,6 +890,12 @@ impl PaymentProvider for TempoProvider {
             .filter(|origin| origin.is_tuple())
             .map(|origin| origin.ascii_serialization());
         self.pay_from(challenge, origin).await
+    }
+
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        self.zone
+            .as_ref()
+            .is_some_and(|zone| zone.resumes(challenge, &self.signer, &self.signing_mode))
     }
 
     fn accept_payment_header(&self) -> Option<String> {
@@ -1593,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_charge_uses_bound_attribution_with_client_id() {
+    fn test_prepare_charge_uses_server_memo_else_attribution_with_client_id() {
         let request = crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({
             "amount": "1000000",
             "currency": "0x20c0000000000000000000000000000000000000",
@@ -1601,6 +1627,21 @@ mod tests {
             "methodDetails": {
                 "memo": "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
             }
+        }))
+        .unwrap();
+        let challenge =
+            PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+        let charge = prepare_charge_request(&challenge, None, Some("my-client")).unwrap();
+        // A memo the server sets is paid as is (charge spec, "Expected Memo").
+        let memo =
+            alloy::hex::decode("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+                .unwrap();
+        assert_eq!(charge.memo().map(|memo| memo.to_vec()), Some(memo));
+
+        let request = crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({
+            "amount": "1000000",
+            "currency": "0x20c0000000000000000000000000000000000000",
+            "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         }))
         .unwrap();
         let challenge =

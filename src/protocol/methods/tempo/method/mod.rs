@@ -67,12 +67,12 @@ use transaction_credential::ensure_transaction_credential_source;
 use zone_credential::ensure_zone_credential_has_no_source;
 
 /// A relay verifies Credentials itself, without the local check that a late
-/// `zone` Credential settled before its challenge expired, so it can't honor
-/// `zone_credential_grace` safely, as mppx refuses `zoneCredentialGraceMs`
+/// `hash` or `zone` Credential settled before its challenge expired, so it
+/// can't honor `credential_grace` safely, as mppx refuses `credentialGraceMs`
 /// with `relay`.
 fn relay_grace_error() -> crate::error::MppError {
     crate::error::MppError::InvalidConfig(
-        "zone_credential_grace is not supported with relay(...)".into(),
+        "credential_grace is not supported with relay(...)".into(),
     )
 }
 
@@ -203,7 +203,7 @@ pub struct ChargeMethod<P> {
     relay: Option<Relay>,
     fee_payer_fee_token: Option<Address>,
     remote_fee_payer: Option<hosted_fee_payer::HostedFeePayer>,
-    zone_credential_grace: std::time::Duration,
+    credential_grace: std::time::Duration,
 }
 
 impl<P> ChargeMethod<P>
@@ -229,6 +229,11 @@ where
     /// [`with_store`](Self::with_store) to be single-use: their reservations
     /// never expire and are keyed by the client's Challenge ID, so a default store
     /// would grow with every proof.
+    ///
+    /// The provider must not retry `eth_sendRawTransactionSync` itself (for
+    /// example through a retry layer or an RPC gateway that resends): a resend of
+    /// a sponsored transfer this server sent is refused as already known, and is
+    /// then treated as another submission's transaction, as mppx treats it.
     pub fn new(provider: P) -> Self {
         Self {
             provider: Arc::new(provider),
@@ -244,17 +249,24 @@ where
             relay: None,
             fee_payer_fee_token: None,
             remote_fee_payer: None,
-            zone_credential_grace: std::time::Duration::ZERO,
+            credential_grace: std::time::Duration::ZERO,
         }
     }
 
-    /// Accept a `zone` Credential this long after its challenge expires, as
-    /// mppx's `zoneCredentialGraceMs`. Defaults to zero.
+    /// Accept a `hash` or `zone` Credential this long after its challenge
+    /// expires, as mppx's `credentialGraceMs`. Defaults to zero.
     ///
-    /// A Zone withdrawal can settle on Tempo shortly before its challenge
-    /// expires and reach the server only after. Within the grace, a `zone`
-    /// Credential for an expired challenge is accepted when the block of its
-    /// settlement is older than the expiry. Other Credential types get no grace.
+    /// A push transaction or Zone withdrawal can settle on Tempo shortly
+    /// before its challenge expires and reach the server only after. Within
+    /// the grace, such a Credential for an expired challenge is accepted when
+    /// the block of its transaction is older than the expiry, so the payer
+    /// redeems it on retry instead of paying again. Other Credential types get
+    /// no grace.
+    ///
+    /// Only a challenge issued while the grace is on gets it: issuance marks
+    /// it in its HMAC-bound `opaque` (`_mppx_expiry_grace`). A `hash`
+    /// Credential gets none for a challenge marked by an earlier release,
+    /// which records a redeemed transaction hash only until the expiry.
     ///
     /// # Errors
     ///
@@ -262,9 +274,8 @@ where
     /// [`MAX_ZONE_CREDENTIAL_GRACE`](super::zone::MAX_ZONE_CREDENTIAL_GRACE), the
     /// longest a client waits before it may pay for the same terms again, or
     /// when a relay is configured: a relay verifies Credentials without the
-    /// check that a late `zone` Credential settled before its challenge
-    /// expired.
-    pub fn with_zone_credential_grace(
+    /// check that a late Credential settled before its challenge expired.
+    pub fn with_credential_grace(
         mut self,
         grace: std::time::Duration,
     ) -> crate::error::Result<Self> {
@@ -273,13 +284,28 @@ where
         }
         if grace > super::zone::MAX_ZONE_CREDENTIAL_GRACE {
             return Err(crate::error::MppError::InvalidConfig(format!(
-                "zone_credential_grace must be at most {}ms, got {}ms",
+                "credential_grace must be at most {}ms, got {}ms",
                 super::zone::MAX_ZONE_CREDENTIAL_GRACE.as_millis(),
                 grace.as_millis()
             )));
         }
-        self.zone_credential_grace = grace;
+        self.credential_grace = grace;
         Ok(self)
+    }
+
+    /// Deprecated alias of [`with_credential_grace`](Self::with_credential_grace),
+    /// which now covers `hash` Credentials too, as mppx's deprecated
+    /// `zoneCredentialGraceMs`.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_credential_grace`](Self::with_credential_grace).
+    #[deprecated(note = "use `with_credential_grace`, which also covers `hash` Credentials")]
+    pub fn with_zone_credential_grace(
+        self,
+        grace: std::time::Duration,
+    ) -> crate::error::Result<Self> {
+        self.with_credential_grace(grace)
     }
 
     /// Delegate credential validation and finalization to a Tempo API relay.
@@ -290,9 +316,9 @@ where
     /// # Errors
     ///
     /// Returns an error for an invalid relay configuration, or when a
-    /// `zone_credential_grace` is set.
+    /// `credential_grace` is set.
     pub fn with_relay(mut self, config: RelayConfig) -> crate::error::Result<Self> {
-        if !self.zone_credential_grace.is_zero() {
+        if !self.credential_grace.is_zero() {
             return Err(relay_grace_error());
         }
         self.relay = Some(Relay::new(config)?);
@@ -529,6 +555,7 @@ where
                 expected_chain_id,
                 &credential.challenge.id,
                 &credential.challenge.realm,
+                credential.challenge.digest.as_deref(),
             )?;
             ensure_transaction_credential_source(
                 credential.source.as_deref(),
@@ -589,8 +616,15 @@ where
         true
     }
 
+    fn credential_grace(&self) -> std::time::Duration {
+        self.credential_grace
+    }
+
+    /// The same grace as [`credential_grace`](Self::credential_grace), so
+    /// wrappers that still forward the deprecated accessor keep it.
+    #[allow(deprecated)]
     fn zone_credential_grace(&self) -> std::time::Duration {
-        self.zone_credential_grace
+        self.credential_grace
     }
 
     fn verifies_zone_credentials(&self) -> bool {
@@ -759,6 +793,7 @@ where
                         &credential.challenge.id,
                         &credential.challenge.realm,
                         credential.challenge.expires.as_deref(),
+                        credential.challenge.digest.as_deref(),
                     )
                     .await?;
                 let receipt = Receipt::success(METHOD_NAME, format!("{:#x}", tx_hash));

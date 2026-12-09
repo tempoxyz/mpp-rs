@@ -3,7 +3,13 @@
 use super::mpp::detect_realm;
 
 pub use crate::protocol::methods::stripe::method::ChargeMethod as StripeChargeMethod;
-pub use crate::protocol::methods::stripe::{StripeCredentialPayload, StripeMethodDetails};
+pub use crate::protocol::methods::stripe::{
+    ConnectSettlement, StripeCredentialPayload, StripeMethodDetails, TransferData,
+};
+
+use crate::protocol::core::PaymentCredential;
+use crate::protocol::intents::ChargeRequest;
+use crate::protocol::methods::stripe::method::Connect;
 
 /// Configuration for the Stripe payment method.
 ///
@@ -50,6 +56,7 @@ pub struct StripeBuilder {
     pub(crate) previous_secret_keys: Vec<String>,
     pub(crate) stripe_api_base: Option<String>,
     pub(crate) requires_auth: bool,
+    pub(crate) connect: Option<Connect>,
 }
 
 impl StripeBuilder {
@@ -109,6 +116,31 @@ impl StripeBuilder {
         self.requires_auth = enabled;
         self
     }
+
+    /// Apply this Stripe Connect settlement to every PaymentIntent, as
+    /// mppx's `connect` option does (default: none).
+    ///
+    /// The settlement never appears in the Challenge. Verification rejects
+    /// it before calling Stripe when an account is empty or the application
+    /// fee or transfer amount exceeds the PaymentIntent amount.
+    pub fn connect(mut self, settlement: ConnectSettlement) -> Self {
+        self.connect = Some(Connect::Settlement(settlement));
+        self
+    }
+
+    /// Resolve the Stripe Connect settlement for each Credential from the
+    /// Credential and the route's request, as mppx's `connect` resolver
+    /// does. The resolver returns a future, so it can look the account up
+    /// without blocking; `None` creates the PaymentIntent without Connect
+    /// parameters.
+    pub fn connect_resolver<F, Fut>(mut self, resolve: F) -> Self
+    where
+        F: Fn(&PaymentCredential, &ChargeRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<ConnectSettlement>> + Send + 'static,
+    {
+        self.connect = Some(Connect::resolver(resolve));
+        self
+    }
 }
 
 /// Create a Stripe payment method configuration.
@@ -149,5 +181,6 @@ pub fn stripe(config: StripeConfig<'_>) -> StripeBuilder {
         previous_secret_keys: Vec::new(),
         stripe_api_base: None,
         requires_auth: false,
+        connect: None,
     }
 }

@@ -4,8 +4,9 @@
 //! - The single parser, the list parser and `PaymentProtocol::detect` agree
 //!   on the first challenge of a header.
 //! - Parsing normalizes once: an accepted header formats unless a value
-//!   holds a line break or a bound value holds text outside printable ASCII,
-//!   and the formatted header parses back to the same challenge, but for
+//!   holds a line break, a bound value holds text outside printable ASCII
+//!   or `description` holds a control character other than HTAB, and the
+//!   formatted header parses back to the same challenge, but for
 //!   `description` characters written as `\uXXXX`.
 
 #![no_main]
@@ -54,8 +55,9 @@ fuzz_target!(|header: &str| {
         }
         // A quoted string may hold raw line breaks, and raw text outside
         // printable ASCII; the formatter refuses both outside `description`
-        // and line breaks in it. It also refuses a Challenge flagged as
-        // carrying the legacy `\uXXXX` escape.
+        // and control characters other than HTAB in it. It also refuses a
+        // Challenge flagged as carrying the legacy `\uXXXX` escape.
+        // `has_quoted_text_values` covers both rules.
         Err(_) => assert!(
             challenge.legacy_unicode_escape
                 || has_line_break(&challenge)

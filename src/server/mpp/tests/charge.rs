@@ -863,7 +863,7 @@ fn test_relay_refuses_explicit_zone_challenges() {
 #[cfg(feature = "tempo")]
 #[test]
 fn test_server_memo_charges_never_offer_push() {
-    let mpp = create_test_mpp();
+    let mpp = create_sponsored_test_mpp(None);
     let memo = format!("0x{}", "ab".repeat(32));
     let modes = |amount: &str, details: serde_json::Value| {
         let request = ChargeRequest {
@@ -886,22 +886,34 @@ fn test_server_memo_charges_never_offer_push() {
 
     let pull = Some(serde_json::json!(["pull"]));
     assert_eq!(
-        modes("1000", serde_json::json!({ "memo": memo })).unwrap(),
+        modes(
+            "1000",
+            serde_json::json!({ "feePayer": true, "memo": memo })
+        )
+        .unwrap(),
         pull
     );
     assert_eq!(
         modes(
             "1000",
-            serde_json::json!({ "memo": memo, "supportedModes": ["push", "pull"] })
+            serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push", "pull"] })
         )
         .unwrap(),
         pull
     );
     let error = modes(
         "1000",
-        serde_json::json!({ "memo": memo, "supportedModes": ["push"] }),
+        serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push"] }),
     )
     .unwrap_err();
+    assert!(
+        matches!(error, crate::error::MppError::InvalidConfig(_)),
+        "{error}"
+    );
+
+    // An unsponsored memo offer is refused: clients pay the memo in place of
+    // the attribution memo an unsponsored transaction needs.
+    let error = modes("1000", serde_json::json!({ "memo": memo })).unwrap_err();
     assert!(
         matches!(error, crate::error::MppError::InvalidConfig(_)),
         "{error}"
@@ -921,18 +933,22 @@ fn test_server_memo_charges_never_offer_push() {
     assert_eq!(
         modes(
             "1000",
-            serde_json::json!({ "memo": memo, "supportedModes": ["push", "pull"], "zones": [3] })
+            serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push", "pull"], "zones": [3] })
         )
         .unwrap(),
         Some(serde_json::json!(["push", "pull"]))
     );
     assert_eq!(
-        modes("1000", serde_json::json!({ "memo": memo, "zones": true })).unwrap(),
+        modes(
+            "1000",
+            serde_json::json!({ "feePayer": true, "memo": memo, "zones": true })
+        )
+        .unwrap(),
         None
     );
     let error = modes(
         "1000",
-        serde_json::json!({ "memo": memo, "supportedModes": ["push"], "zones": [3] }),
+        serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push"], "zones": [3] }),
     )
     .unwrap_err();
     assert!(
@@ -940,7 +956,7 @@ fn test_server_memo_charges_never_offer_push() {
         "{error}"
     );
     assert_eq!(
-        modes("0", serde_json::json!({ "memo": memo })).unwrap(),
+        modes("0", serde_json::json!({ "feePayer": true, "memo": memo })).unwrap(),
         None
     );
 }
@@ -1249,13 +1265,13 @@ fn grace_mpp(grace: std::time::Duration) -> Mpp<TempoSuccessMethod> {
         offers_builder()
             .chain_id(CHAIN_ID)
             .zones(Zones::ids([3]).unwrap())
-            .zone_credential_grace(grace),
+            .credential_grace(grace),
     )
 }
 
 #[cfg(feature = "tempo")]
 #[tokio::test]
-async fn test_zone_credential_grace_applies_only_to_zone_credentials() {
+async fn test_credential_grace_applies_only_to_hash_and_zone_credentials() {
     let grace = std::time::Duration::from_secs(60);
     let mpp = grace_mpp(grace);
     let (credential, expected) = expired_offer(&mpp, time::Duration::seconds(1), zone_payload());
@@ -1263,10 +1279,33 @@ async fn test_zone_credential_grace_applies_only_to_zone_credentials() {
         .await
         .unwrap();
 
-    // A hash credential for an expired challenge gets no grace.
+    // As in mppx, a hash credential for an expired challenge gets the grace
+    // too: the method then requires its transaction to predate the expiry.
     let (credential, expected) = expired_offer(
         &mpp,
         time::Duration::seconds(1),
+        PaymentPayload::hash(format!("0x{}", "cd".repeat(32))),
+    );
+    mpp.verify_credential_with_expected_request(&credential, &expected)
+        .await
+        .unwrap();
+
+    // A transaction credential, broadcast only now, gets none.
+    let (credential, expected) = expired_offer(
+        &mpp,
+        time::Duration::seconds(1),
+        PaymentPayload::transaction("0x76"),
+    );
+    let error = mpp
+        .verify_credential_with_expected_request(&credential, &expected)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
+
+    // Nor does a hash credential past the grace.
+    let (credential, expected) = expired_offer(
+        &mpp,
+        time::Duration::seconds(61),
         PaymentPayload::hash(format!("0x{}", "cd".repeat(32))),
     );
     let error = mpp
@@ -1284,6 +1323,27 @@ async fn test_zone_credential_grace_applies_only_to_zone_credentials() {
     assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
     let mpp = grace_mpp(std::time::Duration::ZERO);
     let (credential, expected) = expired_offer(&mpp, time::Duration::seconds(1), zone_payload());
+    let error = mpp
+        .verify_credential_with_expected_request(&credential, &expected)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
+}
+
+/// A grace too large to add to the expiry (a custom method's is unbounded)
+/// still refuses an ineligible Credential as expired instead of panicking.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_unbounded_credential_grace_does_not_overflow() {
+    let mut mpp = grace_mpp(std::time::Duration::from_secs(60));
+    std::sync::Arc::get_mut(&mut mpp.config)
+        .unwrap()
+        .credential_grace = std::time::Duration::MAX;
+    let (credential, expected) = expired_offer(
+        &mpp,
+        time::Duration::seconds(1),
+        PaymentPayload::transaction("0x76"),
+    );
     let error = mpp
         .verify_credential_with_expected_request(&credential, &expected)
         .await
@@ -1327,7 +1387,19 @@ async fn test_zone_credential_grace_needs_a_challenge_issued_with_it() {
 
 #[cfg(feature = "tempo")]
 #[test]
-fn test_zone_credential_grace_is_refused_with_a_relay() {
+fn test_credential_grace_is_refused_with_a_relay() {
+    let error = Mpp::create(
+        offers_builder()
+            .credential_grace(std::time::Duration::from_secs(60))
+            .relay(crate::server::TempoRelayConfig::new("test-api-key")),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Invalid configuration: credential_grace is not supported with relay(...)"
+    );
+    #[allow(deprecated)]
     let error = Mpp::create(
         offers_builder()
             .zone_credential_grace(std::time::Duration::from_secs(60))
@@ -1338,24 +1410,52 @@ fn test_zone_credential_grace_is_refused_with_a_relay() {
     assert!(error.to_string().contains("relay"), "{error}");
 }
 
+/// The deprecated `zone_credential_grace` still sets the grace, and
+/// `credential_grace` wins when both are set, as in mppx.
 #[cfg(feature = "tempo")]
 #[test]
-fn test_zone_credential_grace_rejects_more_than_five_minutes() {
-    let error = Mpp::create(
-        offers_builder().zone_credential_grace(std::time::Duration::from_millis(300_001)),
+#[allow(deprecated)]
+fn test_zone_credential_grace_is_a_deprecated_alias() {
+    let grace = std::time::Duration::from_secs(60);
+    let mpp = Mpp::create(offers_builder().zone_credential_grace(grace)).unwrap();
+    assert_eq!(mpp.config.credential_grace, grace);
+    let mpp = Mpp::create(
+        offers_builder()
+            .zone_credential_grace(grace)
+            .credential_grace(std::time::Duration::ZERO),
     )
-    .err()
     .unwrap();
+    assert!(mpp.config.credential_grace.is_zero());
+    let mpp = Mpp::create(
+        offers_builder()
+            .credential_grace(std::time::Duration::from_secs(30))
+            .zone_credential_grace(grace),
+    )
+    .unwrap();
+    assert_eq!(
+        mpp.config.credential_grace,
+        std::time::Duration::from_secs(30)
+    );
+}
+
+#[cfg(feature = "tempo")]
+#[test]
+fn test_credential_grace_rejects_more_than_five_minutes() {
+    let error =
+        Mpp::create(offers_builder().credential_grace(std::time::Duration::from_millis(300_001)))
+            .err()
+            .unwrap();
     assert!(
-        error.to_string().contains("zone_credential_grace"),
+        error
+            .to_string()
+            .contains("credential_grace must be at most"),
         "{error}"
     );
-    Mpp::create(offers_builder().zone_credential_grace(std::time::Duration::from_secs(300)))
-        .unwrap();
+    Mpp::create(offers_builder().credential_grace(std::time::Duration::from_secs(300))).unwrap();
 }
 
 /// `Mpp::new` honors the method's own Zone settings, as `Mpp::create` does:
-/// its `zone_credential_grace`, and a relay's refusal of Zone Challenges.
+/// its `credential_grace`, and a relay's refusal of Zone Challenges.
 #[cfg(feature = "tempo")]
 #[test]
 fn test_mpp_new_honors_the_method_zone_settings() {
@@ -1376,19 +1476,23 @@ fn test_mpp_new_honors_the_method_zone_settings() {
     };
 
     let grace = std::time::Duration::from_secs(60);
-    let mpp = new_mpp(
-        TempoChargeMethod::new(provider.clone())
-            .with_zone_credential_grace(grace)
-            .unwrap(),
-    );
-    assert_eq!(mpp.config.zone_credential_grace, grace);
+    let method = TempoChargeMethod::new(provider.clone())
+        .with_credential_grace(grace)
+        .unwrap();
+    // The deprecated accessor reports the same grace, for wrappers that
+    // still forward it.
+    #[allow(deprecated)]
+    let forwarded = crate::protocol::traits::ChargeMethod::zone_credential_grace(&method);
+    assert_eq!(forwarded, grace);
+    let mpp = new_mpp(method);
+    assert_eq!(mpp.config.credential_grace, grace);
     let challenges = mpp
         .charge_with_options("0.10", ChargeOptions::default())
         .unwrap();
     assert!(has_expiry_grace(challenges[0].opaque.as_ref()));
 
     let mpp = new_mpp(TempoChargeMethod::new(provider.clone()));
-    assert!(mpp.config.zone_credential_grace.is_zero());
+    assert!(mpp.config.credential_grace.is_zero());
     let challenges = mpp
         .charge_with_options("0.10", ChargeOptions::default())
         .unwrap();

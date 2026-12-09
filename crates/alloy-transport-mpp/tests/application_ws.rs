@@ -755,3 +755,371 @@ async fn dropped_connect_releases_pending_payment() {
     connector.connect().await.unwrap();
     assert_eq!(provider.commits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn https_only_refuses_plain_ws_outside_loopback() {
+    let connector =
+        MppApplicationWsConnect::new("ws://api.example.com/", StubProvider, StubProvider)
+            .with_require_https(true);
+    let error = match connector.connect().await {
+        Err(error) => error,
+        Ok(_) => panic!("expected HTTPS-only mode to refuse ws://"),
+    };
+    assert!(
+        matches!(&error, alloy_transport_mpp::MppWsError::Payment(MppError::Http(message))
+            if message.contains("HTTPS is required") && message.contains("ws://api.example.com")),
+        "{error:?}"
+    );
+}
+
+#[derive(Clone)]
+struct MultiIntentProvider {
+    accept_payment: Option<String>,
+    paid_intents: Arc<StdMutex<Vec<String>>>,
+    replace_with: Option<PaymentChallenge>,
+}
+
+impl MultiIntentProvider {
+    fn new(accept_payment: Option<&str>) -> Self {
+        Self {
+            accept_payment: accept_payment.map(str::to_owned),
+            paid_intents: Arc::new(StdMutex::new(Vec::new())),
+            replace_with: None,
+        }
+    }
+
+    fn with_prepared_replacement(mut self, challenge: PaymentChallenge) -> Self {
+        self.replace_with = Some(challenge);
+        self
+    }
+}
+
+impl PaymentProvider for MultiIntentProvider {
+    fn supports(&self, method: &str, intent: &str) -> bool {
+        method == "tempo" && matches!(intent, "charge" | "session")
+    }
+
+    async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+        self.paid_intents
+            .lock()
+            .unwrap()
+            .push(challenge.intent.as_str().to_owned());
+        Ok(PaymentCredential::new(
+            challenge.to_echo(),
+            PaymentPayload::hash("0xopen"),
+        ))
+    }
+
+    async fn prepare_application_websocket_challenge(
+        &self,
+        challenge: &PaymentChallenge,
+        _: PaymentContext,
+    ) -> Result<PaymentChallenge, MppError> {
+        Ok(self
+            .replace_with
+            .clone()
+            .unwrap_or_else(|| challenge.clone()))
+    }
+
+    fn accept_payment_header(&self) -> Option<String> {
+        self.accept_payment.clone()
+    }
+}
+
+impl VoucherProvider for MultiIntentProvider {
+    async fn next_voucher(&self, _: &VoucherRequest) -> Result<PaymentCredential, MppError> {
+        Err(MppError::bad_request("unexpected voucher request"))
+    }
+}
+
+fn charge_challenge(id: &str) -> PaymentChallenge {
+    let request = Base64UrlJson::from_value(&json!({
+        "amount": "1000",
+        "currency": "0x20c0000000000000000000000000000000000000",
+        "recipient": "0x1111111111111111111111111111111111111111",
+    }))
+    .unwrap();
+    PaymentChallenge::new(id, "127.0.0.1", "tempo", "charge", request)
+}
+
+#[tokio::test]
+async fn caller_accept_payment_exclusions_prevent_paying_excluded_charge() {
+    let observed_accept = Arc::new(StdMutex::new(None::<String>));
+    let observed_for_route = Arc::clone(&observed_accept);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let observed = Arc::clone(&observed_for_route);
+                async move {
+                    *observed.lock().unwrap() = headers
+                        .get("accept-payment")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let header = mpp::format_www_authenticate(&charge_challenge("charge-only"))
+                        .expect("format challenge");
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        [(WWW_AUTHENTICATE, HeaderValue::from_str(&header).unwrap())],
+                    )
+                }
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let provider = MultiIntentProvider::new(Some("tempo/session, tempo/charge;q=0.5"));
+    let connector = MppApplicationWsConnect::new(
+        format!("ws://{address}/"),
+        provider.clone(),
+        provider.clone(),
+    )
+    .with_header(
+        "accept-payment".parse().unwrap(),
+        HeaderValue::from_static("tempo/session, tempo/charge;q=0"),
+    );
+
+    let error = match connector.connect().await {
+        Err(error) => error,
+        Ok(_) => panic!("excluded tempo/charge must not be paid"),
+    };
+    assert!(
+        matches!(error, alloy_transport_mpp::MppWsError::UnsupportedChallenge),
+        "{error:?}"
+    );
+    assert_eq!(
+        observed_accept.lock().unwrap().as_deref(),
+        Some("tempo/session, tempo/charge;q=0")
+    );
+    assert!(provider.paid_intents.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn caller_accept_payment_skips_excluded_offer_and_selects_allowed_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            get(
+                |upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                    match upgrade {
+                        Ok(ws) => ws.on_upgrade(|mut socket| async move {
+                            let Some(Ok(Message::Text(_))) = socket.next().await else {
+                                return;
+                            };
+                            let receipt = json!({
+                                "mpp": "payment-receipt",
+                                "data": receipt(),
+                            });
+                            let _ = socket.send(Message::Text(receipt.to_string().into())).await;
+                        }),
+                        Err(_) => {
+                            let charge =
+                                mpp::format_www_authenticate(&charge_challenge("charge-1"))
+                                    .expect("format charge");
+                            let session =
+                                mpp::format_www_authenticate(&challenge_with_id("session-1"))
+                                    .expect("format session");
+                            let mut headers = HeaderMap::new();
+                            headers
+                                .append(WWW_AUTHENTICATE, HeaderValue::from_str(&charge).unwrap());
+                            headers
+                                .append(WWW_AUTHENTICATE, HeaderValue::from_str(&session).unwrap());
+                            (StatusCode::PAYMENT_REQUIRED, headers).into_response()
+                        }
+                    }
+                },
+            ),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let provider = MultiIntentProvider::new(Some("tempo/charge, tempo/session;q=0.5"));
+    let connector = MppApplicationWsConnect::new(
+        format!("ws://{address}/"),
+        provider.clone(),
+        provider.clone(),
+    )
+    .with_header(
+        "accept-payment".parse().unwrap(),
+        HeaderValue::from_static("tempo/session, tempo/charge;q=0"),
+    );
+
+    let ws = connector.connect().await.unwrap();
+    ws.disconnect().await.unwrap();
+    assert_eq!(
+        provider.paid_intents.lock().unwrap().as_slice(),
+        ["session"]
+    );
+}
+
+#[tokio::test]
+async fn provider_accept_payment_exclusions_prevent_paying_excluded_charge() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            get(|| async move {
+                let header = mpp::format_www_authenticate(&charge_challenge("charge-only"))
+                    .expect("format challenge");
+                (
+                    StatusCode::PAYMENT_REQUIRED,
+                    [(WWW_AUTHENTICATE, HeaderValue::from_str(&header).unwrap())],
+                )
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let provider = MultiIntentProvider::new(Some("tempo/session, tempo/charge;q=0"));
+    let connector = MppApplicationWsConnect::new(
+        format!("ws://{address}/"),
+        provider.clone(),
+        provider.clone(),
+    );
+
+    let error = match connector.connect().await {
+        Err(error) => error,
+        Ok(_) => panic!("provider-excluded tempo/charge must not be paid"),
+    };
+    assert!(
+        matches!(error, alloy_transport_mpp::MppWsError::UnsupportedChallenge),
+        "{error:?}"
+    );
+    assert!(provider.paid_intents.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn prepared_challenge_cannot_bypass_accept_payment_exclusions() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            get(|| async move {
+                let header = mpp::format_www_authenticate(&challenge_with_id("session-1"))
+                    .expect("format challenge");
+                (
+                    StatusCode::PAYMENT_REQUIRED,
+                    [(WWW_AUTHENTICATE, HeaderValue::from_str(&header).unwrap())],
+                )
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let provider = MultiIntentProvider::new(Some("tempo/session, tempo/charge;q=0"))
+        .with_prepared_replacement(charge_challenge("replaced-charge"));
+    let connector = MppApplicationWsConnect::new(
+        format!("ws://{address}/"),
+        provider.clone(),
+        provider.clone(),
+    );
+
+    let error = match connector.connect().await {
+        Err(error) => error,
+        Ok(_) => panic!("prepared excluded challenge must not be paid"),
+    };
+    assert!(
+        matches!(error, alloy_transport_mpp::MppWsError::UnsupportedChallenge),
+        "{error:?}"
+    );
+    assert!(provider.paid_intents.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_caller_accept_payment_fails_closed() {
+    let provider = MultiIntentProvider::new(Some("tempo/session"));
+    let connector =
+        MppApplicationWsConnect::new("ws://127.0.0.1:1/", provider.clone(), provider.clone())
+            .with_header(
+                "accept-payment".parse().unwrap(),
+                HeaderValue::from_static("not-a-valid-header"),
+            );
+
+    let error = match connector.connect().await {
+        Err(error) => error,
+        Ok(_) => panic!("malformed Accept-Payment must fail closed"),
+    };
+    assert!(
+        matches!(
+            error,
+            alloy_transport_mpp::MppWsError::Payment(MppError::InvalidConfig(_))
+        ),
+        "{error:?}"
+    );
+    assert!(provider.paid_intents.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unparsable_provider_accept_payment_header_still_connects() {
+    let observed_accept = Arc::new(StdMutex::new(None::<String>));
+    let observed_for_route = Arc::clone(&observed_accept);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            get(
+                move |headers: HeaderMap,
+                      upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| {
+                    let observed = Arc::clone(&observed_for_route);
+                    async move {
+                        match upgrade {
+                            Ok(ws) => ws.on_upgrade(|mut socket| async move {
+                                let Some(Ok(Message::Text(_))) = socket.next().await else {
+                                    return;
+                                };
+                                let receipt = json!({
+                                    "mpp": "payment-receipt",
+                                    "data": receipt(),
+                                });
+                                let _ = socket
+                                    .send(Message::Text(receipt.to_string().into()))
+                                    .await;
+                            }),
+                            Err(_) => {
+                                *observed.lock().unwrap() = headers
+                                    .get("accept-payment")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let session =
+                                    mpp::format_www_authenticate(&challenge_with_id("session-1"))
+                                        .expect("format session");
+                                (
+                                    StatusCode::PAYMENT_REQUIRED,
+                                    [(WWW_AUTHENTICATE, HeaderValue::from_str(&session).unwrap())],
+                                )
+                                    .into_response()
+                            }
+                        }
+                    }
+                },
+            ),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for custom_header in ["", "Tempo/Charge"] {
+        let provider = MultiIntentProvider::new(Some(custom_header));
+        let connector = MppApplicationWsConnect::new(
+            format!("ws://{address}/"),
+            provider.clone(),
+            provider.clone(),
+        );
+        let ws = connector.connect().await.unwrap();
+        ws.disconnect().await.unwrap();
+        assert_eq!(
+            observed_accept.lock().unwrap().as_deref(),
+            Some(custom_header)
+        );
+        assert_eq!(
+            provider.paid_intents.lock().unwrap().as_slice(),
+            ["session"]
+        );
+    }
+}

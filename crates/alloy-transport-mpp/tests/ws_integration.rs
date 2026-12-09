@@ -1863,3 +1863,14 @@ async fn disconnect_before_payment_still_reconnects() {
     assert_eq!(provider.pays.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn https_only_refuses_plain_ws_outside_loopback() {
+    let connect = MppWsConnect::new("ws://api.example.com/", StubProvider).with_require_https(true);
+    let error = match connect.connect().await {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("expected HTTPS-only mode to refuse ws://"),
+    };
+    assert!(error.contains("HTTPS is required"), "{error}");
+    assert!(error.contains("ws://api.example.com"), "{error}");
+}

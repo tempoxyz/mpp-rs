@@ -345,44 +345,7 @@ alloy::sol! {
     }
 }
 
-alloy::sol! {
-    interface IConfigurableAccountCommitment {
-        /// TIP-1107: the account's configuration commitment, zero until it
-        /// registers or upgrades. Once nonzero it never returns to zero.
-        function getConfigCommitment(address account) external view returns (bytes32 commitment);
-    }
-}
-
-/// The TIP-1107 configuration commitment of `account`: zero when it has
-/// none, including on a chain without the configurable account precompile
-/// (an empty call result).
-pub(super) async fn get_config_commitment<P: Provider<TempoNetwork>>(
-    provider: &P,
-    account: Address,
-) -> Result<B256, VerificationError> {
-    use crate::protocol::methods::tempo::configurable_account::CONFIGURABLE_ACCOUNT_ADDRESS;
-
-    let call = IConfigurableAccountCommitment::getConfigCommitmentCall { account };
-    let mut request = tempo_alloy::rpc::TempoTransactionRequest::default();
-    request.inner = request.inner.to(CONFIGURABLE_ACCOUNT_ADDRESS).input(
-        alloy::rpc::types::TransactionInput::new(Bytes::from(call.abi_encode())),
-    );
-    let output = provider.call(request).await.map_err(|e| {
-        VerificationError::network_error(format!(
-            "failed to read configurable account commitment: {e}"
-        ))
-    })?;
-    if output.is_empty() {
-        return Ok(B256::ZERO);
-    }
-    IConfigurableAccountCommitment::getConfigCommitmentCall::abi_decode_returns(&output).map_err(
-        |e| {
-            VerificationError::network_error(format!(
-                "failed to decode configurable account commitment: {e}"
-            ))
-        },
-    )
-}
+pub(super) use crate::protocol::methods::tempo::configurable_account::get_config_commitment;
 
 /// The TIP-1166 opening commitment of an open channel whose open receipt this
 /// server did not see (a reused channel, or state recorded before the field

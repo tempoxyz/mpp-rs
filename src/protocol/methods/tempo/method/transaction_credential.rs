@@ -6,6 +6,7 @@ use alloy::eips::Decodable2718;
 use alloy::network::ReceiptResponse;
 use alloy::primitives::{keccak256, Address, Bytes, TxKind, B256};
 use alloy::providers::Provider;
+use alloy::transports::{RpcError, TransportErrorKind};
 use tempo_alloy::primitives::transaction::Call;
 use tempo_alloy::TempoNetwork;
 
@@ -19,9 +20,11 @@ use super::fee_payer::FeePayerPolicy;
 use super::matching::{match_transfers, TransferSource};
 use super::memo::{
     assert_challenge_bound_memo, assert_challenge_bound_memos, challenge_bound_memo_error,
-    is_challenge_bound_memo,
+    is_challenge_bound_memo, reject_unbound_attribution,
 };
-use super::receipt_logs::{match_receipt_transfer_logs_with_settlement, ReceiptSenderPolicy};
+use super::receipt_logs::{
+    match_receipt_transfer_logs_with_settlement, MatchedTransferLog, ReceiptSenderPolicy,
+};
 use super::{ensure_challenge_not_expired, ChargeMethod};
 
 /// Check a transaction credential `source` against the recovered transaction
@@ -117,6 +120,341 @@ pub(super) struct TransactionValidationOptions<'a> {
     pub(super) require_exact_calls: bool,
     pub(super) machine_token_enabled: bool,
     pub(super) challenge_binding: Option<(&'a str, &'a str)>,
+    /// With `challenge_binding`, the matched transfers need not carry its
+    /// attribution memo, but may carry no other Challenge's: see
+    /// [`bound_memo_optional`].
+    pub(super) bound_memo_optional: bool,
+}
+
+/// The error code `eth_sendRawTransactionSync` answers with when the node
+/// admitted the transaction but no receipt arrived in time (EIP-7966).
+const SYNC_SEND_TIMEOUT_CODE: i64 = 4;
+
+/// The JSON-RPC internal error code. A gateway that fails with a 5xx often
+/// answers with it, and alloy reads a JSON-RPC error body of a 5xx as an
+/// error answer, dropping the status mppx reads as ambiguous, so this code
+/// proves no refusal of this send.
+const INTERNAL_ERROR_CODE: i64 = -32603;
+
+/// How a failed `eth_sendRawTransactionSync` left this server's send, as
+/// mppx classifies it (`isAmbiguousBroadcastError` and
+/// `isDuplicateBroadcastError` in `tempo/server/Charge.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendFailure {
+    /// The node may hold this send: the reply was lost or unreadable, a
+    /// gateway failed with an internal error (-32603) or an HTTP error that is
+    /// no JSON-RPC answer, or the node pooled the transaction but no receipt
+    /// arrived in time (EIP-7966 code 4).
+    Unknown,
+    /// The node refused this send because it already holds or has mined the
+    /// transaction or its nonce: whoever sent it, this send was not it.
+    Duplicate,
+    /// Any other JSON-RPC error answer: the send was refused and proves
+    /// nothing about who sent the transaction.
+    Refused,
+}
+
+/// Messages with which a node refuses a send because it already holds or has
+/// mined a transaction with this hash or nonce, matched case-insensitively as
+/// whole words, as mppx's `\b` pattern does: "unknown transaction" names no
+/// duplicate.
+const DUPLICATE_SEND_MESSAGES: [&str; 5] = [
+    "already known",
+    "known transaction",
+    "expiringnoncereplay",
+    "nonce too low",
+    "nonce already used",
+];
+
+fn is_duplicate_send_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    DUPLICATE_SEND_MESSAGES.iter().any(|duplicate| {
+        message.match_indices(duplicate).any(|(start, _)| {
+            !message[..start].ends_with(is_word)
+                && !message[start + duplicate.len()..].starts_with(is_word)
+        })
+    })
+}
+
+/// Largest raw JSON text whose strings are decoded for a duplicate match.
+/// Longer text is matched only raw, as before decoding was added.
+const MAX_DECODED_JSON_BYTES: usize = 64 * 1024;
+
+/// Deepest array or object nesting the decoded match walks into.
+const MAX_DECODED_JSON_DEPTH: usize = 16;
+
+/// Most strings, keys included, the decoded match reads.
+const MAX_DECODED_JSON_STRINGS: usize = 256;
+
+/// Object keys under which an error carries its message. Decoded strings
+/// count only when every key on their path is one of these, so a gateway's
+/// own text, such as retry advice that quotes a node's message, names no
+/// duplicate.
+const DUPLICATE_SEND_MESSAGE_KEYS: [&str; 7] = [
+    "data", "detail", "details", "error", "errors", "message", "reason",
+];
+
+/// Whether raw JSON text, such as an error answer's `data` or an HTTP error
+/// body, names a duplicate: in its raw text, or in a string it decodes to
+/// under a message key (see [`DUPLICATE_SEND_MESSAGE_KEYS`]). Escapes in the
+/// raw text, such as `\nalready known`, would otherwise hide a message from
+/// the whole-word match.
+///
+/// The decoded match streams the JSON without building a tree, reads keys
+/// as plain text, and stays within [`MAX_DECODED_JSON_BYTES`],
+/// [`MAX_DECODED_JSON_DEPTH`] and [`MAX_DECODED_JSON_STRINGS`]: past any
+/// of them it names no duplicate, so the send's error code decides.
+fn is_duplicate_send_json(raw: &str) -> bool {
+    if is_duplicate_send_message(raw) {
+        return true;
+    }
+    if raw.len() > MAX_DECODED_JSON_BYTES {
+        return false;
+    }
+    let scan = JsonScan::default();
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    // A match ends the walk with an error, so read the flag whatever the
+    // result.
+    let _ = serde::de::DeserializeSeed::deserialize(
+        JsonScanSeed {
+            depth: 0,
+            in_message: true,
+            scan: &scan,
+        },
+        &mut deserializer,
+    );
+    scan.found.get()
+}
+
+/// State shared across one decoded match.
+#[derive(Default)]
+struct JsonScan {
+    found: std::cell::Cell<bool>,
+    strings: std::cell::Cell<usize>,
+}
+
+impl JsonScan {
+    /// Counts one string read, failing past [`MAX_DECODED_JSON_STRINGS`].
+    fn count_string<E: serde::de::Error>(&self) -> Result<(), E> {
+        let strings = self.strings.get() + 1;
+        self.strings.set(strings);
+        if strings > MAX_DECODED_JSON_STRINGS {
+            return Err(E::custom("too many strings"));
+        }
+        Ok(())
+    }
+}
+
+/// Walks one JSON value at `depth`; `in_message` says whether every key on
+/// its path is a message key.
+#[derive(Clone, Copy)]
+struct JsonScanSeed<'a> {
+    depth: usize,
+    in_message: bool,
+    scan: &'a JsonScan,
+}
+
+impl JsonScanSeed<'_> {
+    /// The seed for a value nested in this one, failing past
+    /// [`MAX_DECODED_JSON_DEPTH`].
+    fn nested<E: serde::de::Error>(self, in_message: bool) -> Result<Self, E> {
+        if self.depth >= MAX_DECODED_JSON_DEPTH {
+            return Err(E::custom("nested too deeply"));
+        }
+        Ok(Self {
+            depth: self.depth + 1,
+            in_message,
+            scan: self.scan,
+        })
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonScanSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for JsonScanSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        self.scan.count_string()?;
+        if self.in_message && is_duplicate_send_message(text) {
+            self.scan.found.set(true);
+            return Err(E::custom("duplicate found"));
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        let item = self.nested(self.in_message)?;
+        while items.next_element_seed(item)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<(), A::Error> {
+        let field = self.nested(self.in_message)?;
+        while let Some(is_message_key) = fields.next_key_seed(JsonKeySeed(self.scan))? {
+            fields.next_value_seed(JsonScanSeed {
+                in_message: self.in_message && is_message_key,
+                ..field
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads an object key as plain text, whatever it says, and returns whether
+/// it is a message key.
+struct JsonKeySeed<'a>(&'a JsonScan);
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonKeySeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for JsonKeySeed<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<bool, E> {
+        self.0.count_string()?;
+        Ok(DUPLICATE_SEND_MESSAGE_KEYS
+            .iter()
+            .any(|message_key| key.eq_ignore_ascii_case(message_key)))
+    }
+}
+
+fn classify_send_failure(error: &RpcError<TransportErrorKind>) -> SendFailure {
+    match error {
+        // The node admitted this send and no receipt arrived in time: whatever
+        // its text or `data` adds, such as a receipt lookup's diagnostics, the
+        // send may land.
+        RpcError::ErrorResp(payload) if payload.code == SYNC_SEND_TIMEOUT_CODE => {
+            SendFailure::Unknown
+        }
+        // A gateway may carry the node's refusal in `data` under a generic
+        // message, as mppx matches the message anywhere in the error.
+        RpcError::ErrorResp(payload)
+            if is_duplicate_send_message(&payload.message)
+                || payload
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| is_duplicate_send_json(data.get())) =>
+        {
+            SendFailure::Duplicate
+        }
+        RpcError::ErrorResp(payload) => classify_error_code(payload.code),
+        // A gateway may carry the node's refusal in an HTTP error body,
+        // whatever its status. A `Retry-After` header doesn't change what the
+        // error says.
+        RpcError::Transport(kind)
+            if kind
+                .as_http_error()
+                .is_some_and(|http| is_duplicate_send_json(&http.body)) =>
+        {
+            SendFailure::Duplicate
+        }
+        // alloy reads a JSON-RPC error body as an error answer whatever the
+        // HTTP status, so any other HTTP error is no answer from the node,
+        // such as a proxy's rate-limit page after it forwarded the send: like
+        // a lost reply, it leaves the send's outcome unknown.
+        RpcError::Transport(_) | RpcError::NullResp | RpcError::DeserError { .. } => {
+            SendFailure::Unknown
+        }
+        _ => SendFailure::Refused,
+    }
+}
+
+/// How a JSON-RPC error answer's `code` reads, once its text is known not to
+/// name a duplicate: EIP-7966's timeout (4) or an internal error (-32603)
+/// leave the send's outcome unknown; any other code refused it.
+fn classify_error_code(code: i64) -> SendFailure {
+    if code == SYNC_SEND_TIMEOUT_CODE || code == INTERNAL_ERROR_CODE {
+        SendFailure::Unknown
+    } else {
+        SendFailure::Refused
+    }
+}
+
+/// The store key of a transaction this server sent without learning the
+/// outcome, recording the Challenge it was sent for (mppx's broadcast record).
+fn own_broadcast_key(tx_hash: B256) -> String {
+    format!("mpp:charge:own-broadcast:{tx_hash:#x}")
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Whether an own-broadcast record has not yet expired at `now` (ms).
+fn broadcast_record_live(record: &serde_json::Value, now: u64) -> bool {
+    record
+        .get("expires")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|expires| expires > now)
+}
+
+/// Whether an own-broadcast record is live at `now` (ms) and records
+/// `challenge_id`, as mppx's `isOwnBroadcast` checks.
+fn broadcast_record_holds(record: &serde_json::Value, challenge_id: &str, now: u64) -> bool {
+    broadcast_record_live(record, now)
+        && record
+            .get("challengeId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|recorded| crate::protocol::core::constant_time_eq(recorded, challenge_id))
+}
+
+/// Whether a pull transaction for `charge` may pay without the Challenge's
+/// attribution memo, as the mppx server decides it (`isChallengeBound` in
+/// mppx's `tempo/server/Charge.ts`): only a transaction the server co-signs
+/// as fee payer, for a Challenge without a body digest. Every other pull
+/// transaction must carry it.
+///
+/// mpp-rs applies this only to requests that set `methodDetails.memo`, whose
+/// primary transfer carries that memo in place of attribution; other
+/// requests keep requiring the attribution memo.
+pub(super) fn bound_memo_optional(charge: &ChargeRequest, digest: Option<&str>) -> bool {
+    charge.fee_payer()
+        && digest.is_none()
+        && super::super::transfers::sets_server_memo(charge.method_details.as_ref())
 }
 
 impl<P> ChargeMethod<P>
@@ -160,6 +498,7 @@ where
             require_exact_calls,
             machine_token_enabled,
             challenge_binding,
+            bound_memo_optional,
         } = options;
 
         if currency.is_zero() {
@@ -211,9 +550,13 @@ where
 
         if let Some(route) = machine_token_route {
             if let Some((challenge_id, realm)) = challenge_binding {
-                let memo = route.transfer.memo.ok_or_else(challenge_bound_memo_error)?;
-                if !is_challenge_bound_memo(&memo, challenge_id, realm) {
-                    return Err(challenge_bound_memo_error());
+                if bound_memo_optional {
+                    reject_unbound_attribution(route.transfer.memo.as_ref(), challenge_id, realm)?;
+                } else {
+                    let memo = route.transfer.memo.ok_or_else(challenge_bound_memo_error)?;
+                    if !is_challenge_bound_memo(&memo, challenge_id, realm) {
+                        return Err(challenge_bound_memo_error());
+                    }
                 }
             }
             return Ok(Some(route.settlement_sender));
@@ -243,11 +586,12 @@ where
         )?;
 
         if let Some((challenge_id, realm)) = challenge_binding {
-            assert_challenge_bound_memos(
-                matched.iter().filter_map(|transfer| transfer.memo.as_ref()),
-                challenge_id,
-                realm,
-            )?;
+            let memos = matched.iter().filter_map(|transfer| transfer.memo.as_ref());
+            if bound_memo_optional {
+                reject_unbound_attribution(memos, challenge_id, realm)?;
+            } else {
+                assert_challenge_bound_memos(memos, challenge_id, realm)?;
+            }
         }
 
         Ok(None)
@@ -260,6 +604,7 @@ where
         expected_chain_id: u64,
         challenge_id: &str,
         realm: &str,
+        digest: Option<&str>,
     ) -> Result<Address, VerificationError> {
         use alloy::eips::Encodable2718;
 
@@ -290,6 +635,7 @@ where
                     require_exact_calls: true,
                     machine_token_enabled: charge.machine_token_enabled(),
                     challenge_binding: Some((challenge_id, realm)),
+                    bound_memo_optional: bound_memo_optional(charge, digest),
                 },
             )?;
             return Ok(sender);
@@ -329,6 +675,94 @@ where
         (receipt.transaction_hash() == tx_hash).then_some(receipt)
     }
 
+    /// Whether this server sent `tx_hash` for `challenge_id` on an earlier
+    /// attempt (mppx's `isOwnBroadcast`). A store fault is a retryable error,
+    /// never a sign that the send came from elsewhere.
+    async fn is_own_broadcast(
+        &self,
+        tx_hash: B256,
+        challenge_id: &str,
+    ) -> Result<bool, VerificationError> {
+        let Some(store) = &self.store else {
+            return Ok(false);
+        };
+        let record = store
+            .get(&own_broadcast_key(tx_hash))
+            .await
+            .map_err(|e| VerificationError::internal(format!("Failed to read broadcast: {e}")))?;
+        Ok(record
+            .as_ref()
+            .is_some_and(|record| broadcast_record_holds(record, challenge_id, unix_now_ms())))
+    }
+
+    /// Record that this server sent `tx_hash` for `challenge_id` (mppx's
+    /// broadcast record). It is deleted when the settlement is claimed and
+    /// otherwise expires a minute after the later of the Challenge's expiry
+    /// (an hour from now without one) and the transaction's `validBefore`,
+    /// as mppx's does. A live record for another Challenge is kept: that
+    /// Challenge sent the transaction first, so this one cannot claim it.
+    /// Returns whether the record now names this Challenge.
+    ///
+    /// The record's `expires` bounds it, not a store TTL, as mppx writes it:
+    /// a TTL write would take a slot of the store's live reservations, which
+    /// it shares with proof replay protection
+    /// ([`MemoryStore::with_expiring_capacity`](crate::store::MemoryStore::with_expiring_capacity)).
+    async fn record_own_broadcast(
+        &self,
+        tx_hash: B256,
+        challenge_id: &str,
+        expires: Option<&str>,
+        valid_before: Option<u64>,
+    ) -> Result<bool, VerificationError> {
+        let Some(store) = &self.store else {
+            return Ok(false);
+        };
+        let failed = |e: crate::store::StoreError| {
+            VerificationError::internal(format!("Failed to record broadcast: {e}"))
+        };
+        let now = unix_now_ms();
+        let challenge_expiry = expires
+            .and_then(|expires| {
+                time::OffsetDateTime::parse(expires, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .map_or(now.saturating_add(3_600_000), |expires| {
+                u64::try_from(expires.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+            });
+        let record_expiry = challenge_expiry
+            .max(valid_before.unwrap_or(0).saturating_mul(1_000))
+            .saturating_add(60_000);
+        let key = own_broadcast_key(tx_hash);
+        let record = serde_json::json!({ "challengeId": challenge_id, "expires": record_expiry });
+        for _ in 0..2 {
+            if store
+                .put_if_absent(&key, record.clone())
+                .await
+                .map_err(failed)?
+            {
+                return Ok(true);
+            }
+            let Some(existing) = store.get(&key).await.map_err(failed)? else {
+                // The record was deleted between the two calls: write it again.
+                continue;
+            };
+            if broadcast_record_holds(&existing, challenge_id, now) {
+                return Ok(true);
+            }
+            if broadcast_record_live(&existing, now) {
+                return Ok(false);
+            }
+            // A lapsed record proves nothing: replace it. Best-effort: a
+            // record left in place proves no send of this Challenge, so its
+            // receipt is refused rather than accepted.
+            return Ok(store
+                .compare_exchange(&key, Some(existing), Some(record.clone()))
+                .await
+                .unwrap_or(false));
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn broadcast_transaction(
         &self,
@@ -339,6 +773,7 @@ where
         challenge_id: &str,
         realm: &str,
         expires: Option<&str>,
+        digest: Option<&str>,
     ) -> Result<B256, VerificationError> {
         let tx_bytes = signed_tx
             .parse::<Bytes>()
@@ -359,6 +794,7 @@ where
                 expected_chain_id,
                 challenge_id,
                 realm,
+                digest,
             )?;
             ensure_transaction_credential_source(source, sender, expected_chain_id)?;
         }
@@ -442,6 +878,7 @@ where
                 require_exact_calls: charge.fee_payer(),
                 machine_token_enabled: charge.machine_token_enabled(),
                 challenge_binding: Some((challenge_id, realm)),
+                bound_memo_optional: bound_memo_optional(charge, digest),
             },
         )?;
 
@@ -497,17 +934,16 @@ where
             // Simulation and the dedup claim took round trips since co-signing:
             // right before broadcasting, make sure the sponsored transaction
             // still has time to land before paying for it.
+            let mut valid_before = None;
             if charge.fee_payer() {
                 let signed =
                     tempo_alloy::primitives::AASigned::decode_2718(&mut &final_tx_bytes[..])
                         .map_err(|e| {
                             VerificationError::new(format!("Failed to decode transaction: {e}"))
                         })?;
-                let valid_before = signed.tx().valid_before.map_or(0, |vb| vb.get());
-                super::fee_payer::ensure_remaining_validity(
-                    valid_before,
-                    super::fee_payer::unix_now()?,
-                )?;
+                let before = signed.tx().valid_before.map_or(0, |vb| vb.get());
+                super::fee_payer::ensure_remaining_validity(before, super::fee_payer::unix_now()?)?;
+                valid_before = Some(before);
             }
 
             // Authorize before the irreversible send. Expiry is not re-checked
@@ -532,8 +968,25 @@ where
                 self.provider
                     .raw_request("eth_sendRawTransactionSync".into(), [raw_hex])
                     .await;
-            let receipt = match broadcast {
-                Ok(receipt) => receipt,
+            let final_hash = keccak256(&final_tx_bytes);
+            // Only a sponsored transfer that may omit attribution needs to
+            // know whether this server sent it (see below), so only that one
+            // keeps an own-broadcast record.
+            let track_own = bound_memo_optional(charge, digest);
+            let (receipt, submitted_elsewhere) = match broadcast {
+                Ok(receipt) => {
+                    // This server's send landed: keep that on record until
+                    // the settlement is claimed, so a retry after a failed
+                    // claim still recovers it as this server's own. This
+                    // attempt settles with the receipt in hand even if the
+                    // record cannot be written.
+                    if track_own {
+                        let _ = self
+                            .record_own_broadcast(final_hash, challenge_id, expires, valid_before)
+                            .await;
+                    }
+                    (receipt, false)
+                }
                 Err(broadcast_error) => {
                     // The node may have included the transaction before its
                     // reply failed. Recover only when the store reserved this
@@ -544,21 +997,55 @@ where
                     // the same bytes can reach recovery once the transaction
                     // lands; the replay claim still prevents double acceptance.
                     let recovered = match &submission_key {
-                        Some(_) => {
-                            self.recover_broadcast_receipt(keccak256(&final_tx_bytes))
-                                .await
-                        }
+                        Some(_) => self.recover_broadcast_receipt(final_hash).await,
                         None => None,
                     };
-                    recovered.ok_or_else(|| {
-                        VerificationError::network_error(format!(
+                    let failure = classify_send_failure(&broadcast_error);
+                    // Whether this Challenge holds the own-broadcast record.
+                    let mut holds_record = None;
+                    if track_own && failure == SendFailure::Unknown {
+                        // The node may hold this send: remember it, for this
+                        // Challenge only, until the settlement is claimed, so
+                        // a retry that finds the node already holding it
+                        // recovers it as this server's own. Without the
+                        // record neither a retry nor this attempt could tell
+                        // this send from another submission's.
+                        holds_record = Some(
+                            self.record_own_broadcast(
+                                final_hash,
+                                challenge_id,
+                                expires,
+                                valid_before,
+                            )
+                            .await?,
+                        );
+                    }
+                    let Some(receipt) = recovered else {
+                        return Err(VerificationError::network_error(format!(
                             "Failed to broadcast: {broadcast_error}"
-                        ))
-                    })?
+                        )));
+                    };
+                    // A receipt this send cannot claim belongs to someone
+                    // else's submission, unless this server sent it for this
+                    // Challenge. A send with no answer can claim it only when
+                    // the record names this Challenge: a live record for
+                    // another Challenge means that one sent it first. A
+                    // refused send claims it only from an earlier attempt's
+                    // record for this Challenge.
+                    let elsewhere = track_own
+                        && match holds_record {
+                            Some(holds) => !holds,
+                            None => !self.is_own_broadcast(final_hash, challenge_id).await?,
+                        };
+                    (receipt, elsewhere)
                 }
             };
 
             if !receipt.status() {
+                // A reverted transaction never settles: drop its record.
+                if let (true, Some(store)) = (track_own, &self.store) {
+                    let _ = store.delete(&own_broadcast_key(final_hash)).await;
+                }
                 return Err(VerificationError::transaction_failed(format!(
                     "Transaction {} reverted",
                     receipt.transaction_hash()
@@ -579,7 +1066,27 @@ where
                     settlement_senders: &settlement_senders,
                 },
             )?;
-            assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            if !bound_memo_optional(charge, digest) {
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+            } else if submitted_elsewhere {
+                // Only this server's own broadcast ties a transfer without
+                // attribution to this Challenge. Another server with its own
+                // store, such as another realm with the same payment terms and
+                // fee payer, may have sponsored and accepted the same
+                // transaction: its receipt must carry this Challenge's memo.
+                assert_challenge_bound_memo(&matched_logs, challenge_id, realm)
+                    .map_err(|error| VerificationError::credential_replayed(error.message))?;
+            } else {
+                reject_unbound_attribution(
+                    matched_logs.iter().filter_map(|log| match log {
+                        MatchedTransferLog::Transfer => None,
+                        MatchedTransferLog::Memo(memo) => Some(memo),
+                    }),
+                    challenge_id,
+                    realm,
+                )
+                .map_err(|error| VerificationError::credential_replayed(error.message))?;
+            }
 
             // Record the on-chain tx hash for hash-based replay protection. Use the
             // atomic claim so a concurrent hash credential for the same tx cannot
@@ -612,9 +1119,14 @@ where
             if let (Some(store), Some(key)) = (&self.store, &submission_key) {
                 let _ = store.delete(key).await;
             }
-        } else if let (Some(store), Some(key)) = (&self.store, &hosted_record) {
+        } else if let Some(store) = &self.store {
             // Settled: the transaction hash claim now guards it.
-            let _ = store.delete(key).await;
+            if let Some(key) = &hosted_record {
+                let _ = store.delete(key).await;
+            }
+            let _ = store
+                .delete(&own_broadcast_key(keccak256(&final_tx_bytes)))
+                .await;
         }
         result
     }
@@ -637,4 +1149,258 @@ fn parse_hosted_record(
         .and_then(|address| address.parse::<Address>().ok())
         .ok_or_else(invalid)?;
     Ok((transaction.to_vec(), fee_payer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::transports::HttpError;
+
+    fn http_error(status: u16, body: &str) -> RpcError<TransportErrorKind> {
+        RpcError::Transport(TransportErrorKind::HttpError(HttpError {
+            status,
+            body: body.to_string(),
+        }))
+    }
+
+    #[test]
+    fn test_classify_http_error_body_duplicate_whatever_status() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Already Known"}}"#;
+        assert_eq!(
+            classify_send_failure(&http_error(502, body)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(400, body)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(503, "bad gateway")),
+            SendFailure::Unknown
+        );
+        // No JSON-RPC answer: a proxy may have forwarded the send first.
+        assert_eq!(
+            classify_send_failure(&http_error(429, "rate limited")),
+            SendFailure::Unknown
+        );
+    }
+
+    fn error_answer(code: i64, message: &str, data: Option<&str>) -> RpcError<TransportErrorKind> {
+        RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+            code,
+            message: message.to_string().into(),
+            data: data.map(|data| {
+                serde_json::value::RawValue::from_string(serde_json::to_string(data).unwrap())
+                    .unwrap()
+            }),
+        })
+    }
+
+    #[test]
+    fn test_classify_error_answer_duplicate_in_message_or_data() {
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "already known", None)),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("already known")
+            )),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "rejected", Some("Nonce too low"))),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32603, "upstream request failed", None)),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "insufficient funds", Some("0x"))),
+            SendFailure::Refused
+        );
+    }
+
+    /// A duplicate after an escape in the raw JSON, such as a newline, still
+    /// names a duplicate once the JSON is decoded.
+    #[test]
+    fn test_classify_duplicate_after_json_escape() {
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("node error:\nalready known")
+            )),
+            SendFailure::Duplicate
+        );
+        let payload = RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+            code: -32603,
+            message: "upstream request failed".to_string().into(),
+            data: Some(
+                serde_json::value::RawValue::from_string(
+                    r#"{"errors":["node error:\tnonce too low"]}"#.to_string(),
+                )
+                .unwrap(),
+            ),
+        });
+        assert_eq!(classify_send_failure(&payload), SendFailure::Duplicate);
+        assert_eq!(
+            classify_send_failure(&http_error(
+                502,
+                r#"{"error":{"message":"node error:\nalready known"}}"#
+            )),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                -32603,
+                "upstream request failed",
+                Some("node error:\nunknown transaction")
+            )),
+            SendFailure::Unknown
+        );
+    }
+
+    /// A decoded string names a duplicate only under message keys: a
+    /// gateway's own text that quotes a node's message names none.
+    #[test]
+    fn test_classify_decoded_duplicate_only_under_message_keys() {
+        let payload = |data: &str| {
+            RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+                code: -32603,
+                message: "upstream request failed".to_string().into(),
+                data: Some(serde_json::value::RawValue::from_string(data.to_string()).unwrap()),
+            })
+        };
+        assert_eq!(
+            classify_send_failure(&payload(
+                r#"{"diagnostics":{"retryAdvice":"Do not retry if the node says:\nalready known"}}"#
+            )),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&payload(
+                r#"{"error":{"data":{"reason":"node error:\nalready known"}}}"#
+            )),
+            SendFailure::Duplicate
+        );
+        // A key is plain text, never JSON to read again.
+        assert_eq!(
+            classify_send_failure(&http_error(
+                502,
+                r#"{"$serde_json::private::RawValue":"{\"message\":\"node error:\\nalready known\"}"}"#
+            )),
+            SendFailure::Unknown
+        );
+    }
+
+    /// The decoded match stays within its size, depth and string budgets,
+    /// and past them leaves the error code to decide.
+    #[test]
+    fn test_classify_decoded_duplicate_within_budget() {
+        let escaped = r#"{"message":"node error:\nalready known"}"#;
+        let padded = format!("[{}0, {escaped}]", "0,".repeat(MAX_DECODED_JSON_BYTES / 2));
+        assert!(padded.len() > MAX_DECODED_JSON_BYTES);
+        assert_eq!(
+            classify_send_failure(&http_error(502, &padded)),
+            SendFailure::Unknown
+        );
+
+        let nested = |depth: usize| {
+            format!(
+                "{}{escaped}{}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        assert_eq!(
+            classify_send_failure(&http_error(502, &nested(MAX_DECODED_JSON_DEPTH))),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(502, &nested(MAX_DECODED_JSON_DEPTH + 1))),
+            SendFailure::Unknown
+        );
+
+        let strings = |count: usize| {
+            let mut items = vec![r#""""#; count - 1];
+            items.push(r#""node error:\nalready known""#);
+            format!("[{}]", items.join(","))
+        };
+        assert_eq!(
+            classify_send_failure(&http_error(502, &strings(MAX_DECODED_JSON_STRINGS))),
+            SendFailure::Duplicate
+        );
+        assert_eq!(
+            classify_send_failure(&http_error(502, &strings(MAX_DECODED_JSON_STRINGS + 1))),
+            SendFailure::Unknown
+        );
+    }
+
+    /// EIP-7966's timeout says the node admitted this send, whatever text a
+    /// gateway adds to it.
+    #[test]
+    fn test_classify_sync_send_timeout_ignores_duplicate_text() {
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                SYNC_SEND_TIMEOUT_CODE,
+                "timed out waiting for transaction receipt",
+                Some("receipt lookup: unknown transaction")
+            )),
+            SendFailure::Unknown
+        );
+        assert_eq!(
+            classify_send_failure(&error_answer(
+                SYNC_SEND_TIMEOUT_CODE,
+                "already known",
+                Some("already known")
+            )),
+            SendFailure::Unknown
+        );
+    }
+
+    /// Duplicate phrases match as whole words, as mppx's `\b` pattern does.
+    #[test]
+    fn test_duplicate_send_messages_match_whole_words() {
+        assert!(is_duplicate_send_message("Already Known"));
+        assert!(is_duplicate_send_message("known transaction: 0xab"));
+        assert!(is_duplicate_send_message("nonce too low: next nonce 5"));
+        assert!(is_duplicate_send_message(
+            "InvalidTransaction::ExpiringNonceReplay"
+        ));
+        assert!(!is_duplicate_send_message("unknown transaction"));
+        assert!(!is_duplicate_send_message(
+            "{\"lookup\":\"unknown transaction\"}"
+        ));
+        assert!(!is_duplicate_send_message("nonce too lower bound"));
+        assert_eq!(
+            classify_send_failure(&error_answer(-32000, "unknown transaction", None)),
+            SendFailure::Refused
+        );
+    }
+
+    #[test]
+    fn retry_after_http_errors_classify_like_plain_http_errors() {
+        let retry_after = Some(std::time::Duration::from_secs(1));
+        for (status, body, expected) in [
+            (429, "rate limited", SendFailure::Unknown),
+            (400, "already known", SendFailure::Duplicate),
+            (503, "bad gateway", SendFailure::Unknown),
+        ] {
+            let error = TransportErrorKind::http_error_with_retry_after(
+                status,
+                body.to_string(),
+                retry_after,
+            );
+            assert!(matches!(
+                error,
+                RpcError::Transport(TransportErrorKind::HttpErrorWithRetryAfter { .. })
+            ));
+            assert_eq!(classify_send_failure(&error), expected);
+            assert_eq!(classify_send_failure(&http_error(status, body)), expected);
+        }
+    }
 }

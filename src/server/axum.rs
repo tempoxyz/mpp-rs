@@ -197,6 +197,11 @@ impl IntoResponse for PaymentProblem {
         );
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // Tells the client when it may retry a temporary failure, as mppx does.
+        if let Some(seconds) = self.problem.retry_after {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         resp
     }
 }
@@ -313,6 +318,9 @@ pub struct MppCharge<C: ChargeConfig> {
 /// This extractor consumes the request body, binds issued challenges to the
 /// body digest, verifies submitted credentials against the same bytes, and
 /// exposes the preserved bytes to the handler.
+/// A request without a body binds no digest: it gets the route's unbound
+/// Challenge and is verified as [`MppCharge`] verifies it, unless its
+/// Credential echoes a digest, which must match the empty body.
 ///
 /// The body is buffered before any payment is made, so its size is capped by
 /// axum's `DefaultBodyLimit` (2 MiB unless configured otherwise). Larger
@@ -388,7 +396,7 @@ impl MppChargeRejection {
         error: MppError,
         offers: impl FnOnce() -> Result<Vec<PaymentChallenge>, String>,
     ) -> Self {
-        if let MppError::InvalidConfig(reason) = &error {
+        if let MppError::InvalidConfig(reason) = error.without_retry_after() {
             tracing::error!("mpp: payment route misconfigured: {reason}");
         }
         if !error.is_payment_problem() || !sends_challenges(&error.to_problem_details(None)) {
@@ -641,6 +649,16 @@ pub trait ChargeChallenger: Send + Sync + 'static {
     /// return `Payment-Authorization`.
     fn credential_header(&self) -> &str {
         header::AUTHORIZATION.as_str()
+    }
+
+    /// Whether the extractors answer a request that did not arrive over
+    /// HTTPS with `400` instead of a Challenge or a verification; see
+    /// [`crate::https`].
+    ///
+    /// Defaults to the `MPP_REQUIRE_HTTPS` environment variable. `Mpp`
+    /// returns [`Mpp::require_https`](super::Mpp::require_https).
+    fn require_https(&self) -> bool {
+        crate::https::required()
     }
 
     /// Generate every equivalent charge challenge, in preference order.
@@ -958,6 +976,10 @@ where
         super::Mpp::credential_header(self)
     }
 
+    fn require_https(&self) -> bool {
+        super::Mpp::require_https(self)
+    }
+
     fn challenges(
         &self,
         amount: &str,
@@ -1217,6 +1239,10 @@ where
     fn credential_header(&self) -> &str {
         super::Mpp::credential_header(self)
     }
+
+    fn require_https(&self) -> bool {
+        super::Mpp::require_https(self)
+    }
 }
 
 /// The identity a route runs, from its [`RouteIdentity`](crate::identity::RouteIdentity) extension.
@@ -1294,6 +1320,12 @@ async fn verify_route(
     body: Option<&[u8]>,
     identity: RouteIdentityInput,
 ) -> Result<(Receipt, Identified), MppChargeRejection> {
+    // A request without a body binds no digest, as mppx's `digest` route option does.
+    let body_bound = body.filter(|body| !body.is_empty());
+    let verified_body = match (&credential, body) {
+        (Ok(Some(credential)), Some(body)) => super::verified_body(credential, body),
+        _ => body_bound,
+    };
     let mppx_scope = options.mppx_scope.clone();
     let request_realm = options.request_realm.clone();
 
@@ -1334,7 +1366,7 @@ async fn verify_route(
         Ok(credential_str) => credential_str,
     };
     let Some(credential_str) = credential_str else {
-        let offers = route_offers(challenger.as_ref(), amount, options, body)
+        let offers = route_offers(challenger.as_ref(), amount, options, body_bound)
             .map_err(MppChargeRejection::InternalError)?;
         let rejection = MppChargeRejection::from_offers(offers);
         #[cfg(feature = "identity")]
@@ -1352,7 +1384,7 @@ async fn verify_route(
             Ok(credential) => Some(credential),
             Err(error) => {
                 let rejection = MppChargeRejection::from_error(error, || {
-                    route_offers(challenger.as_ref(), amount, options, body)
+                    route_offers(challenger.as_ref(), amount, options, body_bound)
                 });
                 return Err(identity_required(rejection, &mut call));
             }
@@ -1370,7 +1402,7 @@ async fn verify_route(
                     &credential_str,
                     amount,
                     mppx_scope,
-                    body,
+                    verified_body,
                     request_realm.as_deref(),
                     gate,
                 )
@@ -1381,7 +1413,7 @@ async fn verify_route(
                 &credential_str,
                 amount,
                 mppx_scope,
-                body,
+                verified_body,
                 request_realm.as_deref(),
             )
             .await
@@ -1393,7 +1425,7 @@ async fn verify_route(
             &credential_str,
             amount,
             mppx_scope,
-            body,
+            verified_body,
             request_realm.as_deref(),
         )
         .await
@@ -1403,7 +1435,7 @@ async fn verify_route(
         Ok(receipt) => receipt,
         Err(error) => {
             let rejection = MppChargeRejection::from_error(error, || {
-                route_offers(challenger.as_ref(), amount, options, body)
+                route_offers(challenger.as_ref(), amount, options, body_bound)
             });
             #[cfg(feature = "identity")]
             let rejection = identity_required(rejection, &mut call);
@@ -1457,8 +1489,12 @@ where
         let credential =
             super::credential_from_headers(&parts.headers, challenger.credential_header());
         let identity = route_identity(parts);
+        let insecure = insecure_request(challenger.as_ref(), parts);
 
         async move {
+            if insecure {
+                return Err(https_refusal());
+            }
             let options = ChallengeOptions {
                 description: C::description(),
                 mppx_scope,
@@ -1498,9 +1534,13 @@ where
         let credential =
             super::credential_from_headers(&parts.headers, challenger.credential_header());
         let identity = route_identity(&parts);
+        let insecure = insecure_request(challenger.as_ref(), &parts);
         let req = Request::from_parts(parts, body);
 
         async move {
+            if insecure {
+                return Err(https_refusal());
+            }
             // Buffer through axum's `Bytes` extractor so `DefaultBodyLimit` applies.
             let body = Bytes::from_request(req, state)
                 .await
@@ -1531,6 +1571,21 @@ where
             })
         }
     }
+}
+
+/// Whether HTTPS-only mode refuses this request: it is on and the request
+/// did not arrive over HTTPS.
+fn insecure_request(challenger: &dyn ChargeChallenger, parts: &http_types::request::Parts) -> bool {
+    challenger.require_https()
+        && !crate::https::allows_http_request(&parts.uri, &parts.headers, &parts.extensions)
+}
+
+/// The `400` `bad-request` HTTPS-only mode answers, with no Challenge.
+fn https_refusal() -> MppChargeRejection {
+    MppChargeRejection::Problem(PaymentProblem::new(
+        &MppError::BadRequest(Some(crate::https::HTTPS_REQUIRED_REASON.to_string())),
+        Vec::new(),
+    ))
 }
 
 fn request_realm_from_parts(parts: &http_types::request::Parts) -> Option<String> {

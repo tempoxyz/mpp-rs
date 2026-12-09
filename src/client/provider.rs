@@ -4,12 +4,20 @@
 //! different payment methods (Tempo, Stripe, etc.) to be used with the
 //! HTTP client extensions.
 
+use crate::client::flow::Waiting;
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::{self, Entry};
 use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
 use reqwest::header::HeaderMap;
 use reqwest::Url;
 use std::future::Future;
+
+pub(crate) mod sealed {
+    /// Seals [`PaymentProvider::release_unsent_payment`](super::PaymentProvider::release_unsent_payment):
+    /// only this crate can name it, so only this crate can call or implement it.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Token(pub(crate) ());
+}
 
 /// Whether a realm pin set for `pinned` applies to `url`: the same tuple
 /// origin, or for URLs with an opaque origin (such as `mcp://host/tool`) the
@@ -286,6 +294,25 @@ pub trait PaymentProvider: Clone + Send + Sync {
         let _ = (challenge, credential);
     }
 
+    /// Releases a Credential that never left, as
+    /// [`rollback_payment`](Self::rollback_payment) does, without waiting,
+    /// and returns whether it did. A paid request dropped before its
+    /// Credential leaves calls this from `Drop`, and abandons the payment
+    /// when it returns `false`.
+    ///
+    /// Only this crate's providers can implement it: `sealed::Token` cannot
+    /// be named outside the crate. Defaults to `false`.
+    #[doc(hidden)]
+    fn release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool {
+        let _ = (challenge, credential, token);
+        false
+    }
+
     /// Credential to send with a request before the server asks for payment.
     ///
     /// A session provider holding a reusable challenge for the request's URL
@@ -339,6 +366,17 @@ pub trait PaymentProvider: Clone + Send + Sync {
         None
     }
 
+    /// Whether paying `challenge` resumes a payment this provider already made, such as a Zone
+    /// withdrawal still settling for it or for an earlier Challenge with the same terms, rather
+    /// than paying anew. [`LimitedProvider`](crate::client::spend::LimitedProvider) pays such a
+    /// Challenge without checking its limits again, as mppx's `resumes` spending hook, so a
+    /// provider that answers `true` must then only resume that payment. Providers that never
+    /// resume a payment answer `false`, the default.
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        let _ = challenge;
+        false
+    }
+
     /// Handle a named server-sent event from a paid response to `url`, such as
     /// an mppx session's `payment-need-voucher`, and return the work it
     /// triggers. Providers without in-stream payments return `None`, the default.
@@ -376,6 +414,8 @@ pub struct PendingPayment<P: PaymentProvider> {
     challenge: PaymentChallenge,
     credential: PaymentCredential,
     active: bool,
+    /// While set, the Credential has not left, so dropping rolls it back.
+    unsent: Option<Waiting>,
 }
 
 impl<P: PaymentProvider> PendingPayment<P> {
@@ -386,7 +426,22 @@ impl<P: PaymentProvider> PendingPayment<P> {
             challenge,
             credential,
             active: true,
+            unsent: None,
         }
+    }
+
+    /// Rolls the payment back instead of abandoning it when dropped while
+    /// `waiting` is set: the exchange is waiting and the Credential has not
+    /// left. `None` restores the default.
+    pub(crate) fn roll_back_if_dropped_while(&mut self, waiting: Option<Waiting>) {
+        self.unsent = waiting;
+    }
+
+    /// Releases the unsent Credential from `Drop`, which cannot wait, through
+    /// the provider's synchronous release. Returns whether it did.
+    fn roll_back_now(&self) -> bool {
+        self.provider
+            .release_unsent_payment(&self.challenge, &self.credential, sealed::Token(()))
     }
 
     /// Returns the selected challenge.
@@ -443,10 +498,14 @@ impl<P: PaymentProvider> PendingPayment<P> {
 
 impl<P: PaymentProvider> Drop for PendingPayment<P> {
     fn drop(&mut self) {
-        if self.active {
-            self.provider
-                .abandon_payment(&self.challenge, &self.credential);
+        if !self.active {
+            return;
         }
+        if self.unsent.as_ref().is_some_and(Waiting::get) && self.roll_back_now() {
+            return;
+        }
+        self.provider
+            .abandon_payment(&self.challenge, &self.credential);
     }
 }
 
@@ -761,6 +820,22 @@ impl PaymentProvider for MultiProvider {
         }
     }
 
+    fn release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool {
+        let method = challenge.method.as_str();
+        let intent = challenge.intent.as_str();
+        self.providers
+            .iter()
+            .find(|provider| provider.dyn_supports(method, intent))
+            .is_some_and(|provider| {
+                provider.dyn_release_unsent_payment(challenge, credential, token)
+            })
+    }
+
     async fn prepaid_credential(
         &self,
         context: PaymentContext,
@@ -820,6 +895,16 @@ impl PaymentProvider for MultiProvider {
         self.providers
             .iter()
             .find_map(|provider| provider.dyn_funding_currency(challenge))
+    }
+
+    fn resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        // Asks the provider that pays it.
+        self.providers
+            .iter()
+            .find(|provider| {
+                provider.dyn_supports(challenge.method.as_str(), challenge.intent.as_str())
+            })
+            .is_some_and(|provider| provider.dyn_resumes_payment(challenge))
     }
 
     fn accept_payment_header(&self) -> Option<String> {
@@ -900,6 +985,12 @@ trait DynPaymentProvider: Send + Sync {
         credential: &'a PaymentCredential,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), MppError>> + Send + 'a>>;
     fn dyn_abandon_payment(&self, challenge: &PaymentChallenge, credential: &PaymentCredential);
+    fn dyn_release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool;
     fn dyn_prepaid_credential<'a>(&'a self, context: PaymentContext) -> PrepaidFuture<'a>;
     fn dyn_observe_receipt(
         &self,
@@ -921,6 +1012,7 @@ trait DynPaymentProvider: Send + Sync {
         data: &str,
     ) -> Option<PaymentEventFuture>;
     fn dyn_funding_currency(&self, challenge: &PaymentChallenge) -> Option<String>;
+    fn dyn_resumes_payment(&self, challenge: &PaymentChallenge) -> bool;
     fn dyn_accept_payment_header(&self) -> Option<String>;
     fn clone_box(&self) -> Box<dyn DynPaymentProvider>;
 }
@@ -1029,6 +1121,15 @@ impl<P: PaymentProvider + 'static> DynPaymentProvider for P {
         PaymentProvider::abandon_payment(self, challenge, credential);
     }
 
+    fn dyn_release_unsent_payment(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+        token: sealed::Token,
+    ) -> bool {
+        PaymentProvider::release_unsent_payment(self, challenge, credential, token)
+    }
+
     fn dyn_prepaid_credential<'a>(&'a self, context: PaymentContext) -> PrepaidFuture<'a> {
         Box::pin(PaymentProvider::prepaid_credential(self, context))
     }
@@ -1063,6 +1164,10 @@ impl<P: PaymentProvider + 'static> DynPaymentProvider for P {
 
     fn dyn_funding_currency(&self, challenge: &PaymentChallenge) -> Option<String> {
         PaymentProvider::funding_currency(self, challenge)
+    }
+
+    fn dyn_resumes_payment(&self, challenge: &PaymentChallenge) -> bool {
+        PaymentProvider::resumes_payment(self, challenge)
     }
 
     fn dyn_accept_payment_header(&self) -> Option<String> {
@@ -1396,5 +1501,126 @@ mod tests {
 
         let cloned = multi.clone();
         assert!(cloned.has_support("tempo", "charge"));
+    }
+
+    /// Counts rollbacks, which never finish, abandons and synchronous releases.
+    #[derive(Clone, Default)]
+    struct Lifecycle {
+        release: bool,
+        rolled_back: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        abandoned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Lifecycle {
+        fn counts(&self) -> (usize, usize, usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            (
+                self.rolled_back.load(SeqCst),
+                self.abandoned.load(SeqCst),
+                self.released.load(SeqCst),
+            )
+        }
+    }
+
+    impl PaymentProvider for Lifecycle {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            method == "tempo" && intent == "charge"
+        }
+
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            use crate::protocol::core::PaymentPayload;
+            Ok(PaymentCredential::new(
+                challenge.to_echo(),
+                PaymentPayload::hash("0x1"),
+            ))
+        }
+
+        async fn rollback_payment(
+            &self,
+            _: &PaymentChallenge,
+            _: &PaymentCredential,
+        ) -> Result<(), MppError> {
+            self.rolled_back
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        fn abandon_payment(&self, _: &PaymentChallenge, _: &PaymentCredential) {
+            self.abandoned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn release_unsent_payment(
+            &self,
+            _: &PaymentChallenge,
+            _: &PaymentCredential,
+            _: sealed::Token,
+        ) -> bool {
+            self.released
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.release
+        }
+    }
+
+    /// Drops a payment for `provider` while its exchange waits with nothing
+    /// in flight, outside any async runtime.
+    fn drop_unsent<P: PaymentProvider + 'static>(provider: P) {
+        let challenge = PaymentChallenge::new(
+            "challenge-1",
+            "api.example",
+            "tempo",
+            "charge",
+            crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({})).unwrap(),
+        );
+        let credential = PaymentCredential::new(
+            challenge.to_echo(),
+            crate::protocol::core::PaymentPayload::hash("0x1"),
+        );
+        let waiting = Waiting::default();
+        let mut pending = PendingPayment::new(provider, challenge, credential);
+        pending.roll_back_if_dropped_while(Some(waiting.clone()));
+        waiting.set(true);
+        std::thread::spawn(move || drop(pending)).join().unwrap();
+    }
+
+    #[test]
+    fn unsent_payment_dropped_releases_it_without_polling_its_rollback() {
+        let provider = Lifecycle {
+            release: true,
+            ..Default::default()
+        };
+        drop_unsent(provider.clone());
+        assert_eq!(provider.counts(), (0, 0, 1));
+
+        // Through a MultiProvider, the provider that pays it releases it.
+        drop_unsent(MultiProvider::new().with(provider.clone()));
+        assert_eq!(provider.counts(), (0, 0, 2));
+
+        // Through a LimitedProvider, the wrapped provider releases it.
+        drop_unsent(crate::client::spend::LimitedProvider::new(
+            provider.clone(),
+            crate::client::spend::SpendingLimits::new(),
+        ));
+        assert_eq!(provider.counts(), (0, 0, 3));
+    }
+
+    #[test]
+    fn unsent_payment_dropped_without_a_release_is_abandoned() {
+        let provider = Lifecycle::default();
+        drop_unsent(provider.clone());
+        assert_eq!(provider.counts(), (0, 1, 1));
+
+        // A provider with only an async rollback is abandoned, never polled.
+        drop_unsent(MockProvider {
+            method: "tempo",
+            intent: "charge",
+        });
+        drop_unsent(
+            MultiProvider::new()
+                .with(Lifecycle::default())
+                .with(provider.clone()),
+        );
+        assert_eq!(provider.counts(), (0, 1, 1));
     }
 }

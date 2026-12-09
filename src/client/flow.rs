@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use reqwest::header::{HeaderMap, HeaderValue, HOST, WWW_AUTHENTICATE};
 use reqwest::{Method, Request, Response, StatusCode};
@@ -149,9 +151,30 @@ pub async fn send_with_exchange<P: PaymentProvider, X: Exchange>(
         policy,
         events,
         max_payment_retries,
+        waiting: None,
+        require_https: crate::https::required(),
     }
     .run(exchange, request, None)
     .await
+}
+
+/// Set by an exchange while its send waits with nothing in flight, such as
+/// identity provers refreshing a proof after a `401` before a paid attempt
+/// leaves again. A paid attempt dropped while it is set is rolled back, as one
+/// whose send failed before it left.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Waiting(Arc<AtomicBool>);
+
+impl Waiting {
+    /// Marks whether the send now waits with nothing in flight.
+    pub(crate) fn set(&self, waiting: bool) {
+        self.0.store(waiting, Ordering::SeqCst);
+    }
+
+    /// Whether the send waits with nothing in flight.
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// Answers `402 Payment Required` responses by paying a challenge and
@@ -161,6 +184,12 @@ pub(crate) struct PaymentFlow<'a, P> {
     pub(crate) policy: &'a AcceptPaymentPolicy,
     pub(crate) events: &'a ClientEvents,
     pub(crate) max_payment_retries: usize,
+    /// The exchange's [`Waiting`] signal, when it can wait before a paid
+    /// attempt leaves.
+    pub(crate) waiting: Option<Waiting>,
+    /// HTTPS-only mode: never send a Credential to a plain `http:` URL
+    /// outside loopback.
+    pub(crate) require_https: bool,
 }
 
 impl<P: PaymentProvider> PaymentFlow<'_, P> {
@@ -219,8 +248,15 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 headers,
             }
         });
+        // In HTTPS-only mode nothing is paid for a plain HTTP URL; this is
+        // the refused origin, for the error.
+        let insecure = (self.require_https
+            && !crate::https::allows_url(request.url().scheme(), request.url().host_str()))
+        .then(|| request.url().origin().ascii_serialization());
         let prepaid = match (&initial_response, &payment_context) {
-            (None, Some(context)) if payment_allowed && exchange.allows_prepaid() => {
+            (None, Some(context))
+                if payment_allowed && insecure.is_none() && exchange.allows_prepaid() =>
+            {
                 self.provider.prepaid_credential(context.clone()).await
             }
             _ => None,
@@ -268,6 +304,19 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
         if resp.status() != StatusCode::PAYMENT_REQUIRED || !payment_allowed {
             return Ok(resp);
+        }
+
+        // Refused before a Challenge is selected, so nothing is signed, as
+        // mppx's requireHttps does.
+        if let Some(url) = insecure {
+            return Err(self
+                .fail(
+                    None,
+                    HttpError::Payment(MppError::Http(format!(
+                        "Refusing to send a payment credential to {url}: HTTPS is required."
+                    ))),
+                )
+                .await);
         }
 
         let (Some(retry), Some(payment_context)) = (retry, payment_context) else {
@@ -430,7 +479,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 }
                 None => None,
             };
-            let (challenge, credential, pending) = match reused {
+            let (challenge, credential, mut pending) = match reused {
                 Some(pending) => {
                     if is_cross_realm_proof_with_trust(
                         &challenge,
@@ -636,12 +685,22 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // The challenge came from the final URL of any same-origin redirect,
             // so that is where the credential goes.
             *paid.url_mut() = resp.url().clone();
-            paid.headers_mut().insert(
+            crate::client::set_payment_credential(
+                paid.headers_mut(),
                 crate::client::payment_credential_header_name(&challenge),
                 auth_header,
             );
 
-            resp = match exchange.send(paid).await {
+            // Cancelled while the exchange waits with nothing in flight, the
+            // Credential is released as unused, as after an unsent failure.
+            let unsent_on_drop = self
+                .waiting
+                .clone()
+                .filter(|_| !already_settled(&credential));
+            pending.roll_back_if_dropped_while(unsent_on_drop);
+            let sent = exchange.send(paid).await;
+            pending.roll_back_if_dropped_while(None);
+            resp = match sent {
                 Ok(resp) => resp,
                 Err(err) if exchange.unsent() && !already_settled(&credential) => {
                     // The Credential never left: release it as unused. A hash
@@ -777,6 +836,33 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             }
 
             if settled {
+                // As mppx does, a 402 offering a Challenge this client could
+                // pay in another round is not paid: the push payment already
+                // moved funds, so hand back its transaction hash to reconcile
+                // instead. A 402 without one, or after the last round, is the
+                // server's final answer.
+                if status == StatusCode::PAYMENT_REQUIRED
+                    && payment_attempt < self.max_payment_retries
+                    && self.offers_payable_challenge(&resp)
+                {
+                    let error = HttpError::Payment(MppError::PaymentOutcomeUnknown {
+                        transaction_hash: credential
+                            .payload
+                            .get("hash")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                    });
+                    let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
+                    self.events
+                        .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
+                            challenge: Some(challenge),
+                            error: error.to_string(),
+                            reason,
+                        }))
+                        .await;
+                    return Err(error.into());
+                }
                 return Ok(resp);
             }
 
@@ -790,6 +876,22 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         }
 
         Ok(resp)
+    }
+
+    /// Whether `resp` offers a Challenge the provider supports.
+    fn offers_payable_challenge(&self, resp: &Response) -> bool {
+        parse_payable_challenges(
+            resp.headers()
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .map(|v| v.as_bytes()),
+        )
+        .into_iter()
+        .flatten()
+        .any(|challenge| {
+            self.provider
+                .supports(challenge.method.as_str(), challenge.intent.as_str())
+        })
     }
 
     /// Neither provider selection nor preparation can expand transport or
@@ -841,7 +943,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 .map(Prepaid::Unpaid)
                 .map_err(FlowError::Send);
         };
-        request.headers_mut().insert(
+        crate::client::set_payment_credential(
+            request.headers_mut(),
             crate::client::payment_credential_header_name(&challenge),
             header,
         );

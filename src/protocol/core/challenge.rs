@@ -238,7 +238,7 @@ impl PaymentChallenge {
             &realm,
             method.as_str(),
             intent.as_str(),
-            request.raw(),
+            request.canonical_raw().as_ref(),
             None,
             None,
             None,
@@ -291,7 +291,7 @@ impl PaymentChallenge {
             &realm,
             method.as_str(),
             intent.as_str(),
-            request.raw(),
+            request.canonical_raw().as_ref(),
             expires,
             digest,
             opaque.as_ref().map(|o| o.raw()),
@@ -463,7 +463,7 @@ impl PaymentChallenge {
             &self.realm,
             self.method.as_str(),
             self.intent.as_str(),
-            self.request.raw(),
+            self.request.canonical_raw().as_ref(),
             self.expires.as_deref(),
             self.digest.as_deref(),
             self.opaque.as_ref().map(|o| o.raw()),
@@ -612,21 +612,39 @@ pub struct ChallengeEcho {
     pub request: Base64UrlJson,
 
     /// Challenge expiration time (ISO 8601)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    ///
+    /// Optional, but a string when present: `null` is rejected, as mppx does.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_echo_string"
+    )]
     pub expires: Option<String>,
 
     /// Human-readable description, echoed from the challenge when present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Optional, but a string when present: `null` is rejected, as mppx does.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_echo_string"
+    )]
     pub description: Option<String>,
 
     /// Request body digest for body binding (RFC 9530 Content-Digest)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    ///
+    /// Optional, but a string when present: `null` is rejected, as mppx does.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_echo_string"
+    )]
     pub digest: Option<String>,
 
     /// Server-defined correlation data (base64url-encoded JSON).
     ///
     /// The legacy object form sent by older mppx clients is accepted and
-    /// normalized to the base64url string.
+    /// normalized to the base64url string. `null` is rejected, as mppx does.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -647,6 +665,24 @@ pub struct ChallengeEcho {
     pub header: Option<String>,
 }
 
+/// Read a present optional echo field as a string, so `null` is an error
+/// rather than an absent field; `#[serde(default)]` covers a missing field.
+///
+/// It reads through `Option`, as the derived `Serialize` writes a set field
+/// with `serialize_some`, so formats that encode `Some` as its own node read
+/// back what they wrote.
+fn deserialize_echo_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom(
+            "invalid challenge echo field: expected a string, not null",
+        )),
+    }
+}
+
 fn deserialize_echo_opaque<'de, D>(deserializer: D) -> Result<Option<Base64UrlJson>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -659,7 +695,9 @@ where
     }
 
     match Option::<Opaque>::deserialize(deserializer)? {
-        None => Ok(None),
+        None => Err(serde::de::Error::custom(
+            "invalid challenge echo opaque: expected a string, not null",
+        )),
         Some(Opaque::Raw(raw)) => Ok(Some(Base64UrlJson::from_raw(raw))),
         Some(Opaque::Legacy(meta)) => Base64UrlJson::from_typed(&meta)
             .map(Some)
@@ -757,6 +795,50 @@ pub(super) mod tests {
         };
 
         assert!(challenge.verify(secret));
+    }
+
+    #[test]
+    fn test_challenge_id_binds_canonical_request() {
+        // mppx computes the ID over PaymentRequest.serialize(PaymentRequest.deserialize(raw)),
+        // the JCS form of the decoded request, not over the raw encoding.
+        use crate::protocol::core::{base64url_decode, base64url_encode};
+        let secret = "test-secret-key-at-least-32-bytes";
+        for (raw_json, canonical_json) in [
+            (r#"{"a":1.0}"#, r#"{"a":1}"#),
+            (r#"{"a":1e2}"#, r#"{"a":100}"#),
+            (r#"{"b":"2","a":"1"}"#, r#"{"a":"1","b":"2"}"#),
+            (r#"{"s":"\u007f\u0041"}"#, "{\"s\":\"\u{7f}A\"}"),
+            (r#"{ "a" : [ 1 , 2 ] }"#, r#"{"a":[1,2]}"#),
+        ] {
+            let request = Base64UrlJson::from_raw(base64url_encode(raw_json.as_bytes()));
+            let canonical = base64url_encode(canonical_json.as_bytes());
+            assert_eq!(request.canonical_raw(), canonical.as_str(), "{raw_json}");
+            assert_eq!(
+                base64url_decode(&request.canonical_raw()).unwrap(),
+                canonical_json.as_bytes()
+            );
+
+            let challenge = PaymentChallenge::with_secret_key(
+                secret,
+                "api",
+                "tempo",
+                "charge",
+                request.clone(),
+            );
+            assert_eq!(challenge.request.raw(), request.raw());
+            assert_eq!(
+                challenge.id,
+                compute_challenge_id(
+                    secret, "api", "tempo", "charge", &canonical, None, None, None
+                ),
+                "{raw_json}"
+            );
+            assert!(challenge.verify(secret), "{raw_json}");
+        }
+
+        // A request that does not decode keeps its raw form.
+        let request = Base64UrlJson::from_raw("not json");
+        assert_eq!(request.canonical_raw(), "not json");
     }
 
     #[test]

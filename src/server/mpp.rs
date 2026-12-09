@@ -244,9 +244,9 @@ struct Config {
     /// does not verify Zone credentials, so challenges must not advertise Zones.
     #[cfg(feature = "tempo")]
     relay: bool,
-    /// How long after expiry a `zone` Credential is still accepted.
+    /// How long after expiry a `hash` or `zone` Credential is still accepted.
     #[cfg(feature = "tempo")]
-    zone_credential_grace: std::time::Duration,
+    credential_grace: std::time::Duration,
     /// Why charges are refused: the default in-memory replay store in
     /// production or on a multi-instance platform. Sessions are unaffected.
     #[cfg(feature = "tempo")]
@@ -255,6 +255,8 @@ struct Config {
     credential_header: Option<String>,
     /// Whether issued challenges carry a random `_mpp_nonce` in `opaque`.
     nonce: bool,
+    /// HTTPS-only mode; `None` follows `MPP_REQUIRE_HTTPS`.
+    require_https: Option<bool>,
 }
 
 impl Config {
@@ -277,12 +279,13 @@ impl Config {
             #[cfg(feature = "tempo")]
             relay: false,
             #[cfg(feature = "tempo")]
-            zone_credential_grace: std::time::Duration::ZERO,
+            credential_grace: std::time::Duration::ZERO,
             #[cfg(feature = "tempo")]
             charge_store_refusal: None,
             opaque: None,
             credential_header: None,
             nonce: true,
+            require_https: None,
         }
     }
 }
@@ -342,9 +345,7 @@ where
         #[cfg(feature = "tempo")]
         let config = Config {
             relay: config.relay || !method.verifies_zone_credentials(),
-            zone_credential_grace: config
-                .zone_credential_grace
-                .max(method.zone_credential_grace()),
+            credential_grace: config.credential_grace.max(method.credential_grace()),
             ..config
         };
         Mpp {
@@ -470,6 +471,30 @@ where
             .credential_header
             .as_deref()
             .unwrap_or("Authorization")
+    }
+
+    /// Turn HTTPS-only mode on or off, as mppx's `requireHttps` does.
+    ///
+    /// In HTTPS-only mode the Axum extractors and Tower layers answer a
+    /// request that did not arrive over HTTPS with `400` `bad-request`
+    /// instead of issuing a Challenge or accepting a Credential. Loopback
+    /// hosts stay allowed. Behind a TLS-terminating proxy, have it set
+    /// `X-Forwarded-Proto`; a server that terminates TLS itself marks its
+    /// requests with [`crate::https::Tls`], since HTTP/1.1 request URIs carry
+    /// no scheme. Defaults to the `MPP_REQUIRE_HTTPS` environment variable; see
+    /// [`crate::https`].
+    pub fn with_require_https(mut self, enabled: bool) -> Self {
+        Arc::make_mut(&mut self.config).require_https = Some(enabled);
+        self
+    }
+
+    /// Whether HTTPS-only mode is on: the value given to
+    /// [`with_require_https`](Self::with_require_https), else whether
+    /// `MPP_REQUIRE_HTTPS` is `1` or `true`.
+    pub fn require_https(&self) -> bool {
+        self.config
+            .require_https
+            .unwrap_or_else(crate::https::required)
     }
 
     /// Get the event registry used by this payment handler.
@@ -684,12 +709,13 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
         // A relay verifies every credential itself, and one that does not
         // know Zone credentials would reject them only after the payer's
         // withdrawal settled to the recipient.
-        // Nor can it honor `zone_credential_grace`: it verifies credentials
-        // without the check that a late `zone` Credential settled before
-        // its challenge expired.
-        if !builder.zone_credential_grace.is_zero() && builder.relay.is_some() {
+        // Nor can it honor `credential_grace`: it verifies credentials
+        // without the check that a late `hash` or `zone` Credential settled
+        // before its challenge expired.
+        let credential_grace = builder.resolved_credential_grace();
+        if !credential_grace.is_zero() && builder.relay.is_some() {
             return Err(crate::error::MppError::InvalidConfig(
-                "zone_credential_grace is not supported with relay(...)".into(),
+                "credential_grace is not supported with relay(...)".into(),
             ));
         }
         if zones.is_some() && builder.relay.is_some() {
@@ -718,7 +744,7 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
 
         let provider = super::tempo_provider(&builder.rpc_url)?;
         let mut method = crate::protocol::methods::tempo::ChargeMethod::new(provider)
-            .with_zone_credential_grace(builder.zone_credential_grace)?;
+            .with_credential_grace(credential_grace)?;
         if let Some(signer) = builder.fee_payer_signer {
             method = method.with_fee_payer_arc(signer);
         }
@@ -756,7 +782,7 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
                 chain_id: builder.chain_id,
                 zones,
                 relay,
-                zone_credential_grace: builder.zone_credential_grace,
+                credential_grace,
                 charge_store_refusal,
                 credential_header: advertised_builder_credential_header(builder.requires_auth),
                 previous_secret_keys: builder.previous_secret_keys,
@@ -809,6 +835,7 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
         if let Some(api_base) = builder.stripe_api_base {
             method = method.with_api_base(api_base);
         }
+        let method = method.with_connect_config(builder.connect);
 
         Ok(Self::from_config(
             method,
