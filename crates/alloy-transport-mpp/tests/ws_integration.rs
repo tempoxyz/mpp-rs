@@ -27,7 +27,11 @@ use tokio::{
     sync::{broadcast::Receiver as BroadcastReceiver, oneshot, Notify},
     time::{sleep, timeout},
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{
+    accept_async, accept_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    WebSocketStream,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -429,9 +433,20 @@ async fn payment_is_abandoned_at_the_receipt_deadline_while_a_write_blocks() {
 }
 
 /// Pays with a credential larger than loopback TCP buffers hold.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct LargeCredentialProvider {
+    /// Bytes of the credential's hash payload, before hex encoding.
+    bytes: usize,
     abandons: Arc<AtomicUsize>,
+}
+
+impl Default for LargeCredentialProvider {
+    fn default() -> Self {
+        Self {
+            bytes: 16 * 1024 * 1024,
+            abandons: Arc::default(),
+        }
+    }
 }
 
 impl PaymentProvider for LargeCredentialProvider {
@@ -442,7 +457,7 @@ impl PaymentProvider for LargeCredentialProvider {
     async fn pay(&self, ch: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
         Ok(PaymentCredential::new(
             ch.to_echo(),
-            PaymentPayload::hash(format!("0x{}", "ab".repeat(16 * 1024 * 1024))),
+            PaymentPayload::hash(format!("0x{}", "ab".repeat(self.bytes))),
         ))
     }
 
@@ -482,6 +497,50 @@ async fn payment_is_abandoned_at_the_receipt_deadline_while_the_credential_write
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn slow_credential_write_keeps_the_full_receipt_window() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let config = WebSocketConfig::default()
+            .max_message_size(None)
+            .max_frame_size(None);
+        let mut ws = accept_async_with_config(stream, Some(config))
+            .await
+            .unwrap();
+        send_text(&mut ws, challenge_frame()).await;
+        // Read the credential late, so the client's write takes about half
+        // the timeout, then answer inside the window that starts once the
+        // write completes but after the one that started before it.
+        sleep(Duration::from_millis(1000)).await;
+        let _credential = ws.next().await.unwrap().unwrap();
+        sleep(Duration::from_millis(1300)).await;
+        send_text(&mut ws, receipt_frame()).await;
+        sleep(Duration::from_millis(500)).await;
+    });
+    let url = format!("ws://127.0.0.1:{port}");
+
+    let provider = LargeCredentialProvider {
+        bytes: 4 * 1024 * 1024,
+        ..LargeCredentialProvider::default()
+    };
+    let connect =
+        MppWsConnect::new(url, provider.clone()).with_handshake_timeout(Duration::from_secs(2));
+    let mut events = connect.mpp_handle().events;
+    let _connection = connect.connect().await.unwrap();
+
+    loop {
+        let event = timeout(TIMEOUT, events.recv()).await.unwrap().unwrap();
+        match event {
+            MppEvent::Receipt(_) => break,
+            MppEvent::Error(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(provider.abandons.load(Ordering::SeqCst), 0);
 }
 
 fn data_frame() -> Value {

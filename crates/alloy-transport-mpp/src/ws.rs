@@ -343,10 +343,11 @@ impl<P, V> MppWsConnect<P, V> {
     /// Bounds the time spent waiting for the server's `challenge` /
     /// `needVoucher` and for the local `pay()` / `next_voucher()` to complete.
     /// It also bounds a payment that the server neither acknowledges nor
-    /// serves: after a payment's credential is sent, the server has this long
-    /// to send a Data or `needVoucher` frame, or a Receipt that acknowledges
-    /// it. After a Receipt that does not acknowledge the payment, a final
-    /// window of this length starts, which later frames don't extend. On
+    /// serves: writing a payment's credential may take at most this long, and
+    /// once it is sent, the server has this long to send a Data or
+    /// `needVoucher` frame, or a Receipt that acknowledges it. After a
+    /// Receipt that does not acknowledge the payment, a final window of this
+    /// length starts, which later frames don't extend. On
     /// expiry the connection is closed with a fatal error and not
     /// reconnected.
     pub const fn with_handshake_timeout(mut self, handshake_timeout: Duration) -> Self {
@@ -595,7 +596,9 @@ async fn run_translator<P, V>(
                         // The Receipt deadline starts before the credential
                         // write and bounds it, so a peer that stops reading
                         // cannot hold the payment (and any lease its provider
-                        // keeps) open while the write blocks.
+                        // keeps) open while the write blocks. It is armed
+                        // again once the write completes, so a slow write
+                        // doesn't shorten the server's window to answer.
                         receipt_deadline
                             .as_mut()
                             .reset(Instant::now() + handshake_timeout);
@@ -619,6 +622,9 @@ async fn run_translator<P, V>(
                         credential_awaiting_receipt = true;
                         payment_awaiting_receipt = Some(payment);
                         receipt_deadline_state = ReceiptDeadline::AwaitingProgress;
+                        receipt_deadline
+                            .as_mut()
+                            .reset(Instant::now() + handshake_timeout);
                     }
                     Ok(Err(err)) => {
                         error!(?err, "MPP payment provider failed");
