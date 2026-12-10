@@ -428,6 +428,62 @@ async fn payment_is_abandoned_at_the_receipt_deadline_while_a_write_blocks() {
     assert_eq!(provider.abandons.load(Ordering::SeqCst), 1);
 }
 
+/// Pays with a credential larger than loopback TCP buffers hold.
+#[derive(Clone, Default)]
+struct LargeCredentialProvider {
+    abandons: Arc<AtomicUsize>,
+}
+
+impl PaymentProvider for LargeCredentialProvider {
+    fn supports(&self, _: &str, _: &str) -> bool {
+        true
+    }
+
+    async fn pay(&self, ch: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+        Ok(PaymentCredential::new(
+            ch.to_echo(),
+            PaymentPayload::hash(format!("0x{}", "ab".repeat(16 * 1024 * 1024))),
+        ))
+    }
+
+    fn abandon_payment(&self, _: &PaymentChallenge, _: &PaymentCredential) {
+        self.abandons.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn payment_is_abandoned_at_the_receipt_deadline_while_the_credential_write_blocks() {
+    let url = spawn_server(|mut ws| {
+        Box::pin(async move {
+            send_text(&mut ws, challenge_frame()).await;
+            // Never read the credential, so the client's write fills the TCP
+            // buffers and blocks. Without a bound on the write, the payment
+            // would stay pending until this socket closes.
+            sleep(Duration::from_secs(10)).await;
+        })
+    })
+    .await;
+
+    let provider = LargeCredentialProvider::default();
+    let connect =
+        MppWsConnect::new(url, provider.clone()).with_handshake_timeout(Duration::from_millis(500));
+    let mut events = connect.mpp_handle().events;
+    let started = Instant::now();
+    let _connection = connect.connect().await.unwrap();
+
+    let error = next_error(&mut events).await;
+    assert!(error.contains("in time"), "{error}");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+    timeout(TIMEOUT, async {
+        while provider.abandons.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn data_frame() -> Value {
     let notification = json!({
         "jsonrpc": "2.0",

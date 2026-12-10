@@ -592,22 +592,33 @@ async fn run_translator<P, V>(
                 pending_pay = None;
                 match res {
                     Ok(Ok(payment)) => {
-                        if let Err(reason) = send_credential(
-                            &mut socket,
-                            payment.credential(),
-                            &events_tx,
-                            false,
-                        ).await {
-                            termination = Some(reason);
-                            break;
+                        // The Receipt deadline starts before the credential
+                        // write and bounds it, so a peer that stops reading
+                        // cannot hold the payment (and any lease its provider
+                        // keeps) open while the write blocks.
+                        receipt_deadline
+                            .as_mut()
+                            .reset(Instant::now() + handshake_timeout);
+                        let sent = until_receipt_deadline(
+                            send_credential(&mut socket, payment.credential(), &events_tx, false),
+                            receipt_deadline.as_mut(),
+                            true,
+                        ).await;
+                        match sent {
+                            Some(Ok(())) => {}
+                            Some(Err(reason)) => {
+                                termination = Some(reason);
+                                break;
+                            }
+                            None => {
+                                termination = Some(receipt_deadline_expired(&events_tx));
+                                break;
+                            }
                         }
                         handshake_complete = true;
                         credential_awaiting_receipt = true;
                         payment_awaiting_receipt = Some(payment);
                         receipt_deadline_state = ReceiptDeadline::AwaitingProgress;
-                        receipt_deadline
-                            .as_mut()
-                            .reset(Instant::now() + handshake_timeout);
                     }
                     Ok(Err(err)) => {
                         error!(?err, "MPP payment provider failed");
