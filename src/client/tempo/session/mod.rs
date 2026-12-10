@@ -3521,8 +3521,9 @@ impl TempoSessionProvider {
     }
 
     /// Returns the deposit to plan a voucher against: the local view, raised
-    /// to the deposit the server reports when that is ahead, e.g. after a
-    /// top-up this provider did not make.
+    /// to the on-chain deposit when the server reports more, e.g. after a
+    /// top-up this provider did not make. A reported deposit the chain does not
+    /// confirm is never used or stored.
     async fn known_deposit(
         &self,
         channel_id_hex: &str,
@@ -3549,16 +3550,37 @@ impl TempoSessionProvider {
             return Ok(entry.deposit);
         }
 
-        entry.deposit = server_deposit;
+        let confirmed = self.on_chain_deposit(&entry).await?;
+        if confirmed <= entry.deposit {
+            return Ok(entry.deposit);
+        }
+        entry.deposit = confirmed;
         self.persist_channel(&entry).await?;
         // Raised in place: the entry may have advanced since it was read.
         if let Some(current) = self.channels.lock().unwrap().get_mut(&key) {
             if current.channel_id == entry.channel_id {
-                current.deposit = current.deposit.max(server_deposit);
+                current.deposit = current.deposit.max(confirmed);
             }
         }
         self.notify_update(&entry);
-        Ok(server_deposit)
+        Ok(confirmed)
+    }
+
+    /// Reads a channel's current deposit from the chain.
+    async fn on_chain_deposit(&self, entry: &ChannelEntry) -> Result<u128, MppError> {
+        Ok(if is_precompile_escrow(entry.escrow_contract) {
+            recovery::read_on_chain_channel_state(&self.rpc_provider, entry.channel_id)
+                .await?
+                .deposit
+        } else {
+            channel_ops::get_on_chain_channel(
+                &self.rpc_provider,
+                entry.escrow_contract,
+                entry.channel_id,
+            )
+            .await?
+            .deposit
+        })
     }
 
     /// Mirror MPPx need-voucher handling: top up over HTTP when required, then
@@ -3610,6 +3632,15 @@ impl TempoSessionProvider {
             return Err(MppError::InvalidConfig(
                 "pending channel open requires settlement reconciliation before streaming top-up"
                     .into(),
+            ));
+        }
+        // Check the request against local limits and the active session
+        // before anything the server reports is read or stored.
+        self.assert_within_max_deposit(required_cumulative)?;
+        let (expected_key, _) = self.expected_channel_key(challenge)?;
+        if self.channel_id_to_key.lock().unwrap().get(channel_id_hex) != Some(&expected_key) {
+            return Err(MppError::InvalidConfig(
+                "channel does not match active session".into(),
             ));
         }
         let session_request: SessionRequest = challenge
@@ -7958,12 +7989,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn need_voucher_skips_the_top_up_the_server_deposit_already_covers() {
+    async fn need_voucher_skips_the_top_up_a_confirmed_deposit_already_covers() {
         use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
 
         let payee = Address::repeat_byte(0x11);
         let currency = Address::repeat_byte(0x22);
-        let provider = make_test_provider();
+        let mut provider = make_test_provider();
+        // The chain confirms the 2000 the server reports.
+        mock_rpc(&mut provider, &[&channel_state_response(2_000)]);
         let channel_id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
         let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
 
@@ -7996,7 +8029,12 @@ mod tests {
         let mut provider = make_test_provider();
         mock_rpc(
             &mut provider,
-            &[&channel_state_response(1_000), "0x4a817c800", "0x5208"],
+            &[
+                &channel_state_response(2_000),
+                &channel_state_response(2_000),
+                "0x4a817c800",
+                "0x5208",
+            ],
         );
         let channel_id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
         let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
@@ -8024,6 +8062,87 @@ mod tests {
         assert_eq!(posted[0].1["additionalDeposit"], "500");
         assert_eq!(credential.payload["cumulativeAmount"], "2500");
         assert_eq!(provider.channels().values().next().unwrap().deposit, 2_500);
+    }
+
+    #[tokio::test]
+    async fn need_voucher_ignores_a_server_deposit_the_chain_does_not_confirm() {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let mut provider = make_test_provider();
+        // The server reports 5000; the chain holds only the 1000 already known.
+        mock_rpc(&mut provider, &[&channel_state_response(1_000)]);
+        let channel_id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
+        let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+
+        let err = provider
+            .voucher_credential_with_top_up_for_challenge(
+                &reqwest::Client::new(),
+                "http://127.0.0.1:1/",
+                reqwest::header::HeaderMap::new(),
+                &challenge,
+                &channel_id.to_string(),
+                1_500,
+                5_000,
+            )
+            .await
+            .unwrap_err();
+
+        // The 1500 voucher needs a top-up from the confirmed 1000, which the
+        // unreachable management URL refuses; the reported 5000 is never stored.
+        assert!(
+            !err.to_string().contains("exceeds channel deposit"),
+            "{err}"
+        );
+        assert_eq!(provider.channels().values().next().unwrap().deposit, 1_000);
+    }
+
+    #[tokio::test]
+    async fn need_voucher_checks_limits_and_session_before_reading_server_deposit() {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        // No RPC responses: any chain read would fail the call differently.
+        let mut provider = make_test_provider().with_max_deposit(1_200);
+        mock_rpc(&mut provider, &[]);
+        let channel_id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
+
+        let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        let err = provider
+            .voucher_credential_with_top_up_for_challenge(
+                &reqwest::Client::new(),
+                "http://127.0.0.1:1/",
+                reqwest::header::HeaderMap::new(),
+                &challenge,
+                &channel_id.to_string(),
+                1_500,
+                5_000,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max_deposit"), "{err}");
+
+        let other = make_scoped_challenge(
+            Address::repeat_byte(0x99),
+            currency,
+            TIP20_CHANNEL_RESERVE_ADDRESS,
+        );
+        let err = provider
+            .voucher_credential_with_top_up_for_challenge(
+                &reqwest::Client::new(),
+                "http://127.0.0.1:1/",
+                reqwest::header::HeaderMap::new(),
+                &other,
+                &channel_id.to_string(),
+                1_100,
+                5_000,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("active session"), "{err}");
+        assert_eq!(provider.channels().values().next().unwrap().deposit, 1_000);
     }
 
     #[tokio::test]
