@@ -665,16 +665,20 @@ impl TempoProvider {
     }
 
     /// Pay `challenge`, returned by a request to `origin` when known.
-    async fn pay_from(
+    /// The checks [`pay_from`](Self::pay_from) runs before it chooses how to
+    /// pay `challenge`, and the chain it pays on, with its RPC provider.
+    async fn payable_chain(
         &self,
         challenge: &PaymentChallenge,
-        origin: Option<String>,
-    ) -> Result<PaymentCredential, MppError> {
+    ) -> Result<
+        (
+            u64,
+            alloy::providers::RootProvider<tempo_alloy::TempoNetwork>,
+        ),
+        MppError,
+    > {
         challenge.ensure_payable()?;
         self.check_policy(challenge)?;
-        let from = self
-            .signing_mode
-            .from_address(alloy::signers::Signer::address(&self.signer));
         let challenge_chain_id = {
             use crate::protocol::methods::tempo::charge::TempoChargeExt;
             challenge
@@ -701,6 +705,18 @@ impl TempoProvider {
                 });
             }
         }
+        Ok((chain_id, rpc_provider))
+    }
+
+    async fn pay_from(
+        &self,
+        challenge: &PaymentChallenge,
+        origin: Option<String>,
+    ) -> Result<PaymentCredential, MppError> {
+        let (chain_id, rpc_provider) = self.payable_chain(challenge).await?;
+        let from = self
+            .signing_mode
+            .from_address(alloy::signers::Signer::address(&self.signer));
         if let Some(zone) = &self.zone {
             let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
             zone.reconcile_expired_blocking(
@@ -905,13 +921,10 @@ impl PaymentProvider for TempoProvider {
         let Some(zone) = &self.zone else {
             return Ok(Some(0));
         };
+        // Refused, as paying refuses it, before anything reads the Zone or
+        // its pending withdrawals; then on the chain paying would sign on.
+        let (chain_id, _) = self.payable_chain(challenge).await?;
         let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
-        let challenge_chain_id = {
-            use crate::protocol::methods::tempo::charge::TempoChargeExt;
-            request.chain_id()
-        };
-        // On the chain paying it would sign on, as `pay_from` decides.
-        let (chain_id, _) = self.resolve_chain(challenge_chain_id).await?;
         match zone.pays(
             challenge,
             &request,

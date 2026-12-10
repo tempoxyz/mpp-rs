@@ -296,8 +296,10 @@ enum WithdrawalFailure {
     /// The transaction may have been sent: reconcile its hash.
     OutcomeUnknown(String),
     /// Every payment waiting on the withdrawal was dropped before its
-    /// transaction was sent, so nothing was signed or sent. Never stored: the
-    /// next payment requests the withdrawal again.
+    /// transaction was sent, or the requesting payment's own fee limit
+    /// refused it, so nothing was signed or sent. Never stored: the next
+    /// payment, or one waiting on the same withdrawal, requests it again
+    /// under its own limits.
     Abandoned,
 }
 
@@ -1550,15 +1552,20 @@ impl TempoZone {
             }
         }
         // The spending limits counted the fee quoted when they checked the
-        // payment: never pay a higher one, as mppx.
+        // payment: never pay a higher one, as mppx. That limit is this
+        // payment's own, so its refusal is never shared with another payment
+        // waiting on the withdrawal, which requests it under its own limit.
         if caps.max_fee.is_some_and(|max_fee| fee > max_fee) {
-            return Err(retryable(MppError::InvalidChallenge {
-                id: Some(challenge.id.clone()),
-                reason: Some(
-                    "Payment limit exceeded: the Zone withdrawal fee rose above the one the spending limits approved"
-                        .into(),
-                ),
-            }));
+            return Err((
+                WithdrawalFailure::Abandoned,
+                MppError::InvalidChallenge {
+                    id: Some(challenge.id.clone()),
+                    reason: Some(
+                        "Payment limit exceeded: the Zone withdrawal fee rose above the one the spending limits approved"
+                            .into(),
+                    ),
+                },
+            ));
         }
         let calls = vec![
             Call {

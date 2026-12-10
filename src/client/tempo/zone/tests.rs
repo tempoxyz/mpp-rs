@@ -3153,6 +3153,31 @@ async fn test_payment_fee_refuses_a_zone_payment_without_a_recipient_before_quot
 }
 
 #[tokio::test]
+async fn test_payment_fee_refuses_a_currency_outside_the_allowlist_before_quoting() {
+    let quotes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = quotes.clone();
+    let inner = recording_zone_handler(Arc::new(Mutex::new(Vec::new())));
+    let (zone_url, _) = spawn_rpc(Arc::new(move |method, params| {
+        if method == "eth_call" {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        inner(method, params)
+    }))
+    .await;
+    let zone = TempoZone::new(zone_url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::ZERO);
+    let (provider, _) = provider_with_zone(zone).await;
+    let provider = provider.with_currencies(["0x20c0000000000000000000000000000000000002"]);
+
+    assert!(provider
+        .payment_fee(&challenge_with(json!({}), None))
+        .await
+        .is_err());
+    assert_eq!(quotes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn test_spending_limits_count_the_fee_for_a_payment_another_origin_blocks_without_context() {
     // A withdrawal to the recipient from one origin is still settling.
     let (provider, sent) = quoting_provider(&[5]).await;
