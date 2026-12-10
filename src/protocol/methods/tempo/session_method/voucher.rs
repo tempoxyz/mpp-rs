@@ -5,7 +5,7 @@ use alloy::providers::Provider;
 use tempo_alloy::TempoNetwork;
 
 use super::chain::OnChainChannel;
-use super::payload::validate_settlement_route;
+use super::payload::{validate_settlement_route, verify_channel_source};
 use super::precompile;
 use super::receipt::session_receipt;
 use super::{normalize_channel_id, ChannelState, SessionMethod};
@@ -112,6 +112,7 @@ where
                     "channel escrow does not match session escrow",
                 ));
             }
+            verify_channel_source(credential.source.as_deref(), &channel)?;
             Ok(cumulative_amount)
         };
         let (cumulative_amount, on_chain) =

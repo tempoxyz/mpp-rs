@@ -5,7 +5,7 @@ use alloy::primitives::{Address, Bytes, B256};
 use alloy::providers::Provider;
 use tempo_alloy::TempoNetwork;
 
-use super::payload::validate_settlement_route;
+use super::payload::{validate_settlement_route, verify_channel_source};
 use super::precompile;
 use super::receipt::session_receipt;
 use super::{normalize_channel_id, SessionMethod};
@@ -109,14 +109,25 @@ where
         }
         validate_settlement_route(&channel, details, settlement_route)?;
 
+        let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;
+        let escrow = self.resolve_escrow(details)?;
+        if channel.chain_id != self.resolve_chain_id(details) {
+            return Err(VerificationError::credential_mismatch(
+                "channel chain_id does not match session chain_id",
+            ));
+        }
+        if channel.escrow_contract != escrow {
+            return Err(VerificationError::credential_mismatch(
+                "channel escrow does not match session escrow",
+            ));
+        }
+        verify_channel_source(credential.source.as_deref(), &channel)?;
+
         if channel.finalized || channel.closing {
             return Err(VerificationError::channel_closed(
                 "channel is finalized or closing",
             ));
         }
-
-        let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;
-        let escrow = self.resolve_escrow(details)?;
 
         let additional_deposit = Self::parse_amount(additional_deposit_str, "additionalDeposit")?;
 

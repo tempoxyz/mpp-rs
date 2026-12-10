@@ -1160,3 +1160,66 @@ async fn test_failed_close_evidence_write_releases_unbroadcast_attempt() {
     assert!(stored.clone().deduct(1).is_ok());
     assert!(stored.mark_pending_close(1_000).is_ok());
 }
+
+/// A close's `source` must name the channel's payer, and the stored channel
+/// must belong to the session's chain and escrow, before the close is
+/// submitted.
+#[tokio::test]
+async fn test_close_rejects_mismatched_channel() {
+    type Mutation = fn(&mut ChannelState, &mut crate::protocol::core::PaymentCredential);
+    let cases: [(Mutation, &str); 3] = [
+        (
+            |state, credential| {
+                credential.source = Some(crate::protocol::core::PaymentCredential::evm_did(
+                    state.chain_id,
+                    &Address::repeat_byte(0x99).to_string(),
+                ))
+            },
+            "channel payer",
+        ),
+        (|state, _| state.chain_id = 1, "chain_id"),
+        (
+            |state, _| state.escrow_contract = Address::repeat_byte(0x66),
+            "escrow",
+        ),
+    ];
+    for (mutate, expected) in cases {
+        let store = Arc::new(InMemoryChannelStore::new());
+        let asserter = alloy::providers::mock::Asserter::new();
+        let (channel_id, request, mut credential) = close_setup(&store, &asserter).await;
+        let mut state = store.get_channel_sync(&channel_id).unwrap();
+        mutate(&mut state, &mut credential);
+        store.insert(&channel_id, state);
+        push_close_transaction(&asserter, true);
+        let method = mocked_session_method(store.clone(), asserter)
+            .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+
+        let err = method
+            .verify_session(&credential, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::CredentialMismatch));
+        assert!(err.message.contains(expected), "{}", err.message);
+        let stored = store.get_channel_sync(&channel_id).unwrap();
+        assert!(!stored.finalized);
+        assert!(!stored.closing);
+    }
+}
+
+#[tokio::test]
+async fn test_close_accepts_source_naming_channel_payer() {
+    let store = Arc::new(InMemoryChannelStore::new());
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (channel_id, request, mut credential) = close_setup(&store, &asserter).await;
+    let payer = store.get_channel_sync(&channel_id).unwrap().payer;
+    credential.source = Some(crate::protocol::core::PaymentCredential::evm_did(
+        42431,
+        &payer.to_string(),
+    ));
+    push_close_transaction(&asserter, true);
+    let method = mocked_session_method(store.clone(), asserter)
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+
+    method.verify_session(&credential, &request).await.unwrap();
+    assert!(store.get_channel_sync(&channel_id).unwrap().finalized);
+}

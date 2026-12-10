@@ -1029,3 +1029,84 @@ async fn test_voucher_must_add_credit_above_on_chain_settlement() {
         }
     }
 }
+
+/// A voucher's `source` names the account paying for the request, so it must
+/// be the channel's payer, on the channel's chain.
+#[tokio::test]
+async fn test_voucher_rejects_source_other_than_channel_payer() {
+    let signer = alloy::signers::local::PrivateKeySigner::random();
+    let channel_id = format!("0x{}", "ab".repeat(32));
+    let mut state = test_channel_state(&channel_id);
+    state.authorized_signer = signer.address();
+    let other = Address::repeat_byte(0x99);
+    for (source, expected) in [
+        (
+            crate::protocol::core::PaymentCredential::evm_did(state.chain_id, &other.to_string()),
+            "credential source does not match channel payer",
+        ),
+        (
+            crate::protocol::core::PaymentCredential::evm_did(1, &state.payer.to_string()),
+            "credential source does not match channel",
+        ),
+        ("not-a-did".to_string(), "invalid credential source"),
+    ] {
+        let store = Arc::new(InMemoryChannelStore::new());
+        store.insert(&channel_id, state.clone());
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_failure_msg("rpc down");
+        let method = mocked_session_method(store.clone(), asserter);
+
+        let (request, mut credential) = voucher_credential(&signer, &state, 1_000).await;
+        credential.source = Some(source);
+        let err = method
+            .verify_session(&credential, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::CredentialMismatch));
+        assert_eq!(err.message, expected);
+        let stored = store.get_channel_sync(&channel_id).unwrap();
+        assert_eq!(stored.highest_voucher_amount, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_voucher_accepts_source_naming_channel_payer() {
+    use alloy::sol_types::SolValue;
+
+    let signer = alloy::signers::local::PrivateKeySigner::random();
+    let channel_id = format!("0x{}", "ab".repeat(32));
+    let mut state = test_channel_state(&channel_id);
+    state.authorized_signer = signer.address();
+    let store = Arc::new(InMemoryChannelStore::new());
+    store.insert(&channel_id, state.clone());
+
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&Bytes::from(
+        (
+            false,
+            0u64,
+            state.payer,
+            state.payee,
+            state.token,
+            state.authorized_signer,
+            state.deposit,
+            0u128,
+        )
+            .abi_encode_params(),
+    ));
+    let method = mocked_session_method(store.clone(), asserter);
+
+    let (request, mut credential) = voucher_credential(&signer, &state, 1_000).await;
+    credential.source = Some(crate::protocol::core::PaymentCredential::evm_did(
+        state.chain_id,
+        &state.payer.to_string(),
+    ));
+    method.verify_session(&credential, &request).await.unwrap();
+    assert_eq!(
+        store
+            .get_channel_sync(&channel_id)
+            .unwrap()
+            .highest_voucher_amount,
+        1_000
+    );
+}
