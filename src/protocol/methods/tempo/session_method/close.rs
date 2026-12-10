@@ -417,19 +417,18 @@ where
                 })
                 .and_then(|s| precompile::parse_signature_for::<P>(escrow, s))?;
             if !precompile::verify_close_authorization(
+                self.provider.as_ref(),
                 &close_sig,
-                &[channel.payer, channel.authorized_signer],
-                self.configurable_vouchers().then(|| {
-                    (
-                        channel.authorized_signer,
-                        opening_commitment.unwrap_or_default(),
-                    )
-                }),
+                channel.authorized_signer,
+                channel.payer,
+                &self.voucher_options(opening_commitment),
                 channel_id_b256,
                 cumulative_amount,
                 escrow,
                 chain_id,
-            ) {
+            )
+            .await?
+            {
                 return Err(VerificationError::invalid_signature(
                     "invalid close authorization signature",
                 ));
