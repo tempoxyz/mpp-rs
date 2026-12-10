@@ -288,32 +288,48 @@ fn parse_route_pattern(pattern: &str) -> (Option<String>, String) {
 /// Check if a URL path matches a route pattern path.
 ///
 /// Supports `:param` segments as wildcards (e.g., `/v1/customers/:id` matches
-/// `/v1/customers/cus_123`). Path segments are compared percent-decoded, as
-/// upstream routers read them, so `/v1/customers/%73earch` matches
-/// `/v1/customers/search`. A path never matches when a segment has a malformed
-/// escape or decodes to a `/`, and a `:param` never matches a segment that a URL
-/// parser would rewrite into a different path once the request is forwarded:
-/// dot segments (`.`, `..`, also spelled with `%2e`) and segments containing a
-/// backslash. A `:param` matches a segment that decodes to bytes that aren't
-/// UTF-8, such as `%FF`; a literal segment never does.
+/// `/v1/customers/cus_123`). A literal segment is compared with the segment as
+/// it is forwarded upstream, with escapes of unreserved characters decoded (see
+/// [`normalize_unreserved`]), so `/v1/customers/%73earch` matches
+/// `/v1/customers/search` but `/v1/models/gpt%3Ainfo` does not match
+/// `/v1/models/gpt:info`: a raw-path upstream wouldn't route it there either.
+/// A path never matches when a segment has a malformed escape or decodes to a
+/// `/`, and a `:param` never matches a segment that a URL parser would rewrite
+/// into a different path once the request is forwarded: dot segments (`.`,
+/// `..`, also spelled with `%2e`) and segments containing a backslash, once
+/// fully decoded. A `:param` matches a segment that decodes to bytes that
+/// aren't UTF-8, such as `%FF`.
 #[cfg(test)]
 fn path_matches(pattern: &str, path: &str) -> bool {
     decode_path(path).is_some_and(|segments| segments_match(pattern, &segments))
 }
 
-/// Percent-decodes each segment of `path`, or `None` when one has a malformed
-/// escape or decodes to a `/` (see [`decode_segment`]). Decoded once per
-/// request, then matched against each route with [`segments_match`].
-fn decode_path(path: &str) -> Option<Vec<Vec<u8>>> {
+/// One request path segment, in the two forms route matching reads.
+struct PathSegment {
+    /// Fully percent-decoded, for the `:param` checks.
+    decoded: Vec<u8>,
+    /// As forwarded upstream, for literal segments.
+    forwarded: String,
+}
+
+/// Splits `path` into its segments, or `None` when one has a malformed escape
+/// or decodes to a `/` (see [`decode_segment`]). Decoded once per request, then
+/// matched against each route with [`segments_match`].
+fn decode_path(path: &str) -> Option<Vec<PathSegment>> {
     path.split('/')
         .filter(|s| !s.is_empty())
-        .map(decode_segment)
+        .map(|segment| {
+            Some(PathSegment {
+                decoded: decode_segment(segment)?,
+                forwarded: normalize_unreserved(segment),
+            })
+        })
         .collect()
 }
 
 /// Whether the decoded `path_segments` match a route pattern path, as
 /// [`path_matches`] describes.
-fn segments_match(pattern: &str, path_segments: &[Vec<u8>]) -> bool {
+fn segments_match(pattern: &str, path_segments: &[PathSegment]) -> bool {
     let pat_segments = pattern.split('/').filter(|s| !s.is_empty());
     if pat_segments.clone().count() != path_segments.len() {
         return false;
@@ -321,9 +337,9 @@ fn segments_match(pattern: &str, path_segments: &[Vec<u8>]) -> bool {
 
     pat_segments.zip(path_segments.iter()).all(|(pat, seg)| {
         if pat.starts_with(':') {
-            !is_dot_segment(seg) && !seg.contains(&b'\\')
+            !is_dot_segment(&seg.decoded) && !seg.decoded.contains(&b'\\')
         } else {
-            pat.as_bytes() == seg.as_slice()
+            pat == seg.forwarded
         }
     })
 }
@@ -440,7 +456,9 @@ impl ProxyConfig {
 
     /// Match a request to a service and route.
     ///
-    /// The `path` should be the full request path (base path will be stripped).
+    /// The `path` should be the full request path as sent, still
+    /// percent-encoded (base path will be stripped): a path decoded beforehand
+    /// may match another route, or none if it holds a `%` that isn't an escape.
     /// Returns the matched service, route, and the upstream path portion.
     ///
     /// Routes are tried in registration order and the first match wins, so a
@@ -1180,6 +1198,7 @@ mod tests {
         let paid = || Endpoint::Paid(PaidEndpoint::new("tempo", "charge", "100"));
         let svc = Service::new("news", "https://news.example.com")
             .route("GET /articles/search", Endpoint::Free)
+            .route("GET /articles/search:info", Endpoint::Free)
             .route("GET /articles/:id", paid())
             .build();
         let config = ProxyConfig {
@@ -1203,7 +1222,19 @@ mod tests {
             parsed("/news/articles/%7E%61-%5F.%30"),
             ("/articles/:id".into(), "/articles/~a-_.0".into())
         );
-        // Other escapes are forwarded as sent.
+        // Other escapes are forwarded as sent, and so don't match a literal
+        // route a raw-path upstream wouldn't route them to.
+        assert_eq!(
+            parsed("/news/articles/%73earch%3Ainfo"),
+            ("/articles/:id".into(), "/articles/search%3Ainfo".into())
+        );
+        assert_eq!(
+            parsed("/news/articles/search:info"),
+            (
+                "/articles/search:info".into(),
+                "/articles/search:info".into()
+            )
+        );
         assert_eq!(
             parsed("/news/articles/a%20b%E9%3a"),
             ("/articles/:id".into(), "/articles/a%20b%E9%3a".into())
