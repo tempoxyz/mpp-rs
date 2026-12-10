@@ -924,11 +924,21 @@ impl PaymentProvider for TempoProvider {
             // for another origin blocks here though it may not when paid:
             // quote the fee then too, which can only count more than the
             // payment costs, never less.
-            Ok(true) | Err(_) => zone.withdrawal_fee().await.map(Some),
+            Ok(true) | Err(MppError::ZoneSettlementPending { .. }) => {
+                // Paying refuses a Challenge without a valid recipient: refuse
+                // it before reading the fee from the Zone RPC.
+                {
+                    use crate::protocol::methods::tempo::charge::TempoChargeExt;
+                    request.recipient_address()?;
+                }
+                zone.withdrawal_fee().await.map(Some)
+            }
             // Paid on Tempo, which costs only the amount. Under spending
             // limits, a withdrawal started after all is held to this fee of
             // 0, so it fails closed.
             Ok(false) => Ok(Some(0)),
+            // Not one the origin decides: paying refuses it the same way.
+            Err(error) => Err(error),
         }
     }
 
