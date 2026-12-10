@@ -525,13 +525,26 @@ alloy::sol! {
 
 /// The TIP-1107 configuration commitment of `account`: zero when it has
 /// none, including on a chain without the configurable account precompile
-/// (an empty call result).
+/// (an empty call result). Read at the pending block, as Alloy calls by
+/// default: see [`get_config_commitment_at`].
 #[cfg(feature = "server")]
 pub(crate) async fn get_config_commitment<
     P: alloy::providers::Provider<tempo_alloy::TempoNetwork>,
 >(
     provider: &P,
     account: Address,
+) -> Result<B256, crate::protocol::traits::VerificationError> {
+    get_config_commitment_at(provider, account, alloy::eips::BlockId::pending()).await
+}
+
+/// [`get_config_commitment`] read at `block`.
+#[cfg(feature = "server")]
+pub(crate) async fn get_config_commitment_at<
+    P: alloy::providers::Provider<tempo_alloy::TempoNetwork>,
+>(
+    provider: &P,
+    account: Address,
+    block: alloy::eips::BlockId,
 ) -> Result<B256, crate::protocol::traits::VerificationError> {
     use alloy::sol_types::SolCall;
 
@@ -540,7 +553,7 @@ pub(crate) async fn get_config_commitment<
     request.inner = request.inner.to(CONFIGURABLE_ACCOUNT_ADDRESS).input(
         alloy::rpc::types::TransactionInput::new(Bytes::from(call.abi_encode())),
     );
-    let output = provider.call(request).await.map_err(|e| {
+    let output = provider.call(request).block(block).await.map_err(|e| {
         crate::protocol::traits::VerificationError::network_error(format!(
             "failed to read configurable account commitment: {e}"
         ))

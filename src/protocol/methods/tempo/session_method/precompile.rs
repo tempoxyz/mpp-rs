@@ -285,43 +285,112 @@ pub(super) fn verify_voucher_for(
     .unwrap_or(false)
 }
 
-/// Verify a cooperative close authorization signed by any of `signers` with a
-/// primitive signature or, when `configurable` names the channel's voucher
-/// signer and opening commitment, by that signer's configurable account
-/// (`0x05`), as its vouchers are.
-pub(super) fn verify_close_authorization(
+/// The channel authority that signed a cooperative close authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseAuthorizer {
+    /// The channel's voucher signer, under the rules the escrow applies to its
+    /// vouchers.
+    VoucherSigner,
+    /// A payer distinct from the voucher signer, with a primitive signature.
+    /// Whether its root key still controls the account needs a chain read (see
+    /// [`verify_close_authorization`]).
+    Payer,
+}
+
+/// Which channel authority signed a cooperative close authorization, if any.
+///
+/// The voucher signer's signature follows the rules its vouchers do: with
+/// `options.configurable`, a configurable account (`0x05`) signature that
+/// matches the opening commitment, and a primitive signature only while the
+/// opening commitment is zero. A payer distinct from the voucher signer may
+/// sign with a primitive signature only.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn close_authorizer(
     signature: &[u8],
-    signers: &[Address],
-    configurable: Option<(Address, B256)>,
+    voucher_signer: Address,
+    payer: Address,
+    options: &VoucherVerifyOptions,
     channel_id: B256,
     cumulative_amount: u128,
     escrow: Address,
     chain_id: u64,
-) -> bool {
-    let Ok(hash) = precompile_close_authorization_signing_hash_with_escrow(
+) -> Option<CloseAuthorizer> {
+    let hash = precompile_close_authorization_signing_hash_with_escrow(
         channel_id,
         cumulative_amount,
         escrow,
         chain_id,
-    ) else {
-        return false;
-    };
-    if let Some((signer, opening_commitment)) = configurable {
-        if let Some(valid) =
-            verify_configurable_account_signature(signature, signer, hash, opening_commitment)
-        {
-            return valid;
+    )
+    .ok()?;
+    let opening_commitment = options.opening_commitment.unwrap_or_default();
+    if options.configurable {
+        if let Some(valid) = verify_configurable_account_signature(
+            signature,
+            voucher_signer,
+            hash,
+            opening_commitment,
+        ) {
+            return valid.then_some(CloseAuthorizer::VoucherSigner);
         }
     }
-    let Ok(primitive) = PrimitiveSignature::from_bytes(signature) else {
-        return false;
-    };
+    let primitive = PrimitiveSignature::from_bytes(signature).ok()?;
     if primitive.to_bytes().as_ref() != signature {
-        return false;
+        return None;
     }
-    TempoSignature::Primitive(primitive)
+    let signer = TempoSignature::Primitive(primitive)
         .recover_signer(&hash)
-        .is_ok_and(|signer| signers.contains(&signer))
+        .ok()?;
+    if signer == voucher_signer {
+        opening_commitment
+            .is_zero()
+            .then_some(CloseAuthorizer::VoucherSigner)
+    } else if signer == payer {
+        Some(CloseAuthorizer::Payer)
+    } else {
+        None
+    }
+}
+
+/// Verify a cooperative close authorization (see [`close_authorizer`]).
+///
+/// A distinct payer's primitive signature counts only while its root key still
+/// controls the account: once the payer registers an account config (a nonzero
+/// config commitment), the root key is retired. A failed commitment read is an
+/// error, never taken to be zero.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_close_authorization<P: Provider<TempoNetwork>>(
+    provider: &P,
+    signature: &[u8],
+    voucher_signer: Address,
+    payer: Address,
+    options: &VoucherVerifyOptions,
+    channel_id: B256,
+    cumulative_amount: u128,
+    escrow: Address,
+    chain_id: u64,
+) -> Result<bool, VerificationError> {
+    match close_authorizer(
+        signature,
+        voucher_signer,
+        payer,
+        options,
+        channel_id,
+        cumulative_amount,
+        escrow,
+        chain_id,
+    ) {
+        Some(CloseAuthorizer::VoucherSigner) => Ok(true),
+        // At the latest block, as the close flow reads the channel: a
+        // registration still pending must not refuse a valid close.
+        Some(CloseAuthorizer::Payer) => {
+            Ok(
+                get_config_commitment_at(provider, payer, alloy::eips::BlockId::latest())
+                    .await?
+                    .is_zero(),
+            )
+        }
+        None => Ok(false),
+    }
 }
 
 alloy::sol! {
@@ -346,6 +415,7 @@ alloy::sol! {
 }
 
 pub(super) use crate::protocol::methods::tempo::configurable_account::get_config_commitment;
+use crate::protocol::methods::tempo::configurable_account::get_config_commitment_at;
 
 /// The TIP-1166 opening commitment of an open channel whose open receipt this
 /// server did not see (a reused channel, or state recorded before the field
@@ -802,14 +872,29 @@ mod tests {
             )
             .await
             .unwrap();
-        // The payer's access key is neither the payer nor the authorized signer.
-        let signers = [Address::repeat_byte(0x11), account];
-        let verify = |configurable| {
-            verify_close_authorization(&close, &signers, configurable, channel_id, 9, escrow, 42431)
+        // The payer is neither the configurable account nor its owners.
+        let payer = Address::repeat_byte(0x11);
+        let verify = |configurable, opening_commitment| {
+            close_authorizer(
+                &close,
+                account,
+                payer,
+                &VoucherVerifyOptions {
+                    configurable,
+                    opening_commitment: Some(opening_commitment),
+                },
+                channel_id,
+                9,
+                escrow,
+                42431,
+            )
         };
-        assert!(verify(Some((account, commitment))));
-        assert!(!verify(Some((account, B256::repeat_byte(0x01)))));
-        assert!(!verify(None));
+        assert_eq!(
+            verify(true, commitment),
+            Some(CloseAuthorizer::VoucherSigner)
+        );
+        assert_eq!(verify(true, B256::repeat_byte(0x01)), None);
+        assert_eq!(verify(false, commitment), None);
     }
 
     fn descriptor(payee: Address, token: Address) -> ChannelDescriptor {
@@ -930,19 +1015,28 @@ mod tests {
             .unwrap()
             .as_bytes()
             .to_vec();
-        let signers = [payer.address()];
-        assert!(verify_close_authorization(
-            &close_sig, &signers, None, channel_id, 9, escrow, 42431
-        ));
-        assert!(!verify_close_authorization(
-            &close_sig,
-            &[Address::ZERO],
-            None,
-            channel_id,
-            9,
-            escrow,
-            42431
-        ));
+        let options = VoucherVerifyOptions::default();
+        let authorizer = |voucher_signer, channel_payer| {
+            close_authorizer(
+                &close_sig,
+                voucher_signer,
+                channel_payer,
+                &options,
+                channel_id,
+                9,
+                escrow,
+                42431,
+            )
+        };
+        assert_eq!(
+            authorizer(payer.address(), payer.address()),
+            Some(CloseAuthorizer::VoucherSigner)
+        );
+        assert_eq!(
+            authorizer(Address::repeat_byte(0x66), payer.address()),
+            Some(CloseAuthorizer::Payer)
+        );
+        assert_eq!(authorizer(Address::ZERO, Address::ZERO), None);
         // A close authorization is not a voucher.
         assert!(!verify_voucher_for(
             escrow,
@@ -953,6 +1047,103 @@ mod tests {
             payer.address(),
             &VoucherVerifyOptions::default()
         ));
+    }
+
+    #[test]
+    fn voucher_signer_primitive_close_authorization_needs_zero_opening_commitment() {
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+        let signer = PrivateKeySigner::random();
+        let (channel_id, escrow) = (B256::repeat_byte(0x03), TIP20_CHANNEL_RESERVE_ADDRESS);
+        let close_sig = signer
+            .sign_hash_sync(
+                &precompile_close_authorization_signing_hash_with_escrow(
+                    channel_id, 9, escrow, 42431,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        for configurable in [false, true] {
+            let options = VoucherVerifyOptions {
+                configurable,
+                opening_commitment: Some(B256::repeat_byte(0x07)),
+            };
+            // The voucher signer is also the payer: its retired root key does
+            // not authorize the close as the payer either.
+            assert_eq!(
+                close_authorizer(
+                    &close_sig,
+                    signer.address(),
+                    signer.address(),
+                    &options,
+                    channel_id,
+                    9,
+                    escrow,
+                    42431,
+                ),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn payer_close_authorization_needs_an_active_root_key() {
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+        let payer = PrivateKeySigner::random();
+        let voucher_signer = Address::repeat_byte(0x66);
+        let (channel_id, escrow) = (B256::repeat_byte(0x04), TIP20_CHANNEL_RESERVE_ADDRESS);
+        let close_sig = payer
+            .sign_hash_sync(
+                &precompile_close_authorization_signing_hash_with_escrow(
+                    channel_id, 9, escrow, 42431,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let verify = |asserter: alloy::providers::mock::Asserter| {
+            let close_sig = close_sig.clone();
+            let payer = payer.address();
+            async move {
+                let provider =
+                    alloy::providers::ProviderBuilder::new_with_network::<TempoNetwork>()
+                        .connect_mocked_client(asserter);
+                verify_close_authorization(
+                    &provider,
+                    &close_sig,
+                    voucher_signer,
+                    payer,
+                    &VoucherVerifyOptions::default(),
+                    channel_id,
+                    9,
+                    escrow,
+                    42431,
+                )
+                .await
+            }
+        };
+
+        // No config commitment: the root key controls the account.
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&Bytes::from(B256::ZERO.to_vec()));
+        assert!(verify(asserter).await.unwrap());
+
+        // A chain without the configurable account precompile answers no data.
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&Bytes::new());
+        assert!(verify(asserter).await.unwrap());
+
+        // A registered config retired the root key.
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&Bytes::from(B256::repeat_byte(0x11).to_vec()));
+        assert!(!verify(asserter).await.unwrap());
+
+        // An unavailable commitment is an error, not zero.
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_failure_msg("unavailable");
+        assert!(verify(asserter).await.is_err());
     }
 
     #[test]
