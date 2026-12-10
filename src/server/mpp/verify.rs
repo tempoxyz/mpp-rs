@@ -729,6 +729,56 @@ where
                     crate::protocol::traits::ErrorCode::InvalidChallenge,
                 ));
             }
+
+            // The settlement policy a challenge offers binds the credential
+            // to the route too. A credential issued for a sponsored route is
+            // never co-signed for a route that does not sponsor, as mppx
+            // sponsors only when the route allows it, and the payment modes
+            // must match, as in mppx's `chargeBinding`.
+            {
+                use crate::protocol::methods::tempo::charge::TempoChargeExt;
+                if request.fee_payer() && !expected.fee_payer() {
+                    return Err(VerificationError::with_code(
+                        "Tempo settlement policy mismatch: credential was issued for a fee-sponsored route",
+                        crate::protocol::traits::ErrorCode::InvalidChallenge,
+                    ));
+                }
+            }
+            // Compared as sets, after the normalization issuance applies (a
+            // server memo leaves out `push`); an omitted list allows both.
+            let modes = |request: &ChargeRequest| {
+                let mut request = request.clone();
+                if crate::protocol::methods::tempo::exclude_push_for_server_memo(&mut request)
+                    .is_err()
+                {
+                    return None;
+                }
+                let mut modes: Vec<String> = match request
+                    .method_details
+                    .as_ref()
+                    .and_then(|details| details.get("supportedModes"))
+                {
+                    None | Some(serde_json::Value::Null) => vec!["pull".into(), "push".into()],
+                    Some(serde_json::Value::Array(modes)) => modes
+                        .iter()
+                        .map(|mode| match mode.as_str() {
+                            Some(mode) => mode.to_owned(),
+                            None => mode.to_string(),
+                        })
+                        .collect(),
+                    Some(other) => vec![other.to_string()],
+                };
+                modes.sort_unstable();
+                modes.dedup();
+                Some(modes)
+            };
+            let request_modes = modes(request);
+            if request_modes.is_none() || request_modes != modes(expected) {
+                return Err(VerificationError::with_code(
+                    "Tempo settlement policy mismatch: credential was issued with different payment modes",
+                    crate::protocol::traits::ErrorCode::InvalidChallenge,
+                ));
+            }
         }
 
         self.method.validate_expected_request(request, expected)

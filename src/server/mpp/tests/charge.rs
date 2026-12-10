@@ -1079,6 +1079,88 @@ async fn test_zones_bind_credentials_to_the_route() {
     }
 }
 
+/// A credential pays only a route with the settlement policy it was issued
+/// for: one issued for a sponsored route is never accepted where the route
+/// does not sponsor, and the payment modes must match.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_settlement_policy_binds_credentials_to_the_route() {
+    let mpp = success_mpp_from(
+        offers_builder().fee_payer_signer(alloy::signers::local::PrivateKeySigner::random()),
+    );
+    let credential = |fee_payer, supported_modes| {
+        let options = ChargeOptions {
+            fee_payer,
+            supported_modes,
+            ..Default::default()
+        };
+        PaymentCredential::new(
+            mpp.charge_with_options("0.10", options).unwrap()[0].to_echo(),
+            PaymentPayload::hash(format!("0x{}", "ab".repeat(32))),
+        )
+    };
+    let verify = |credential: PaymentCredential, fee_payer, supported_modes| {
+        let options = ChargeOptions {
+            fee_payer,
+            supported_modes,
+            ..Default::default()
+        };
+        let mpp = &mpp;
+        async move {
+            mpp.verify_charge_with_options(&credential, "0.10", options)
+                .await
+        }
+    };
+
+    // The same policy, or a sponsored route taking an unsponsored credential.
+    verify(credential(None, None), None, None).await.unwrap();
+    verify(credential(Some(false), None), Some(false), None)
+        .await
+        .unwrap();
+    verify(credential(Some(false), None), None, None)
+        .await
+        .unwrap();
+    // An omitted list allows both modes, in any order.
+    verify(credential(None, None), None, Some(&["push", "pull"]))
+        .await
+        .unwrap();
+    verify(
+        credential(None, Some(&["pull", "push"])),
+        None,
+        Some(&["push", "pull"]),
+    )
+    .await
+    .unwrap();
+
+    // A route that does not sponsor refuses a credential issued for one that does.
+    let err = verify(credential(None, None), Some(false), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+    assert!(
+        err.message.contains("settlement policy mismatch"),
+        "{}",
+        err.message
+    );
+
+    // Other payment modes are refused either way.
+    for (issued, expected) in [
+        (None, Some(&["pull"][..])),
+        (Some(&["pull"][..]), None),
+        (Some(&["push", "pull"][..]), Some(&["pull"][..])),
+    ] {
+        let err = verify(credential(None, issued), None, expected)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+        assert!(
+            err.message.contains("settlement policy mismatch"),
+            "{}",
+            err.message
+        );
+    }
+}
+
 #[cfg(feature = "tempo")]
 #[tokio::test]
 async fn test_unbound_verification_rejects_withdrawals_from_other_zones() {
