@@ -665,16 +665,20 @@ impl TempoProvider {
     }
 
     /// Pay `challenge`, returned by a request to `origin` when known.
-    async fn pay_from(
+    /// The checks [`pay_from`](Self::pay_from) runs before it chooses how to
+    /// pay `challenge`, and the chain it pays on, with its RPC provider.
+    async fn payable_chain(
         &self,
         challenge: &PaymentChallenge,
-        origin: Option<String>,
-    ) -> Result<PaymentCredential, MppError> {
+    ) -> Result<
+        (
+            u64,
+            alloy::providers::RootProvider<tempo_alloy::TempoNetwork>,
+        ),
+        MppError,
+    > {
         challenge.ensure_payable()?;
         self.check_policy(challenge)?;
-        let from = self
-            .signing_mode
-            .from_address(alloy::signers::Signer::address(&self.signer));
         let challenge_chain_id = {
             use crate::protocol::methods::tempo::charge::TempoChargeExt;
             challenge
@@ -701,6 +705,18 @@ impl TempoProvider {
                 });
             }
         }
+        Ok((chain_id, rpc_provider))
+    }
+
+    async fn pay_from(
+        &self,
+        challenge: &PaymentChallenge,
+        origin: Option<String>,
+    ) -> Result<PaymentCredential, MppError> {
+        let (chain_id, rpc_provider) = self.payable_chain(challenge).await?;
+        let from = self
+            .signing_mode
+            .from_address(alloy::signers::Signer::address(&self.signer));
         if let Some(zone) = &self.zone {
             let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
             zone.reconcile_expired_blocking(
@@ -729,6 +745,7 @@ impl TempoProvider {
                         super::zone::ZoneCaps {
                             max_amount: self.max_amount,
                             max_atomic_amount: self.max_atomic_amount,
+                            max_fee: super::zone::fee_limit(),
                         },
                         &self.signer,
                         &self.signing_mode,
@@ -896,6 +913,46 @@ impl PaymentProvider for TempoProvider {
         self.zone
             .as_ref()
             .is_some_and(|zone| zone.resumes(challenge, &self.signer, &self.signing_mode))
+    }
+
+    async fn payment_fee(&self, challenge: &PaymentChallenge) -> Result<Option<u128>, MppError> {
+        // Only a Zone withdrawal pays a fee in the charge currency, on top of
+        // the amount.
+        let Some(zone) = &self.zone else {
+            return Ok(Some(0));
+        };
+        // Refused, as paying refuses it, before anything reads the Zone or
+        // its pending withdrawals; then on the chain paying would sign on.
+        let (chain_id, _) = self.payable_chain(challenge).await?;
+        let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
+        match zone.pays(
+            challenge,
+            &request,
+            chain_id,
+            None,
+            &self.signer,
+            &self.signing_mode,
+        ) {
+            // Quoted without the request's origin, so a pending withdrawal
+            // for another origin blocks here though it may not when paid:
+            // quote the fee then too, which can only count more than the
+            // payment costs, never less.
+            Ok(true) | Err(MppError::ZoneSettlementPending { .. }) => {
+                // Paying refuses a Challenge without a valid recipient: refuse
+                // it before reading the fee from the Zone RPC.
+                {
+                    use crate::protocol::methods::tempo::charge::TempoChargeExt;
+                    request.recipient_address()?;
+                }
+                zone.withdrawal_fee().await.map(Some)
+            }
+            // Paid on Tempo, which costs only the amount. Under spending
+            // limits, a withdrawal started after all is held to this fee of
+            // 0, so it fails closed.
+            Ok(false) => Ok(Some(0)),
+            // Not one the origin decides: paying refuses it the same way.
+            Err(error) => Err(error),
+        }
     }
 
     fn accept_payment_header(&self) -> Option<String> {

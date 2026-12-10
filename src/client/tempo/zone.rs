@@ -138,6 +138,10 @@ pub(crate) struct ZoneCaps {
     pub(crate) max_amount: Option<U256>,
     /// The provider's `max_atomic_amount`.
     pub(crate) max_atomic_amount: Option<U256>,
+    /// The most withdrawal fee the client's spending limits counted, when
+    /// [`LimitedProvider`](crate::client::spend::LimitedProvider) checked the
+    /// payment: see [`fee_limited`].
+    pub(crate) max_fee: Option<u128>,
 }
 
 /// A Zone withdrawal that was sent, or is being sent, and has not yet produced
@@ -292,8 +296,10 @@ enum WithdrawalFailure {
     /// The transaction may have been sent: reconcile its hash.
     OutcomeUnknown(String),
     /// Every payment waiting on the withdrawal was dropped before its
-    /// transaction was sent, so nothing was signed or sent. Never stored: the
-    /// next payment requests the withdrawal again.
+    /// transaction was sent, or the requesting payment's own fee limit
+    /// refused it, so nothing was signed or sent. Never stored: the next
+    /// payment, or one waiting on the same withdrawal, requests it again
+    /// under its own limits.
     Abandoned,
 }
 
@@ -1436,11 +1442,16 @@ impl TempoZone {
                 // Only a failure before the transaction was sent is safe to
                 // retry. After that, the withdrawal may have gone through, so
                 // retries of this challenge keep failing.
-                if matches!(
-                    failure,
-                    WithdrawalFailure::Retryable(_) | WithdrawalFailure::Abandoned
-                ) {
-                    self.forget(&key, &withdrawal);
+                match failure {
+                    WithdrawalFailure::Retryable(_) => self.forget(&key, &withdrawal),
+                    // This payment's own refusal, such as its fee limit: a
+                    // payment still waiting on the withdrawal requests it
+                    // under its own limit, so the entry stays for it.
+                    WithdrawalFailure::Abandoned => {
+                        drop(waiting);
+                        self.forget_abandoned(&key, &withdrawal);
+                    }
+                    _ => {}
                 }
                 return Err(own_error.unwrap_or_else(|| failure.to_error()));
             }
@@ -1544,6 +1555,22 @@ impl TempoZone {
                     )),
                 }));
             }
+        }
+        // The spending limits counted the fee quoted when they checked the
+        // payment: never pay a higher one, as mppx. That limit is this
+        // payment's own, so its refusal is never shared with another payment
+        // waiting on the withdrawal, which requests it under its own limit.
+        if caps.max_fee.is_some_and(|max_fee| fee > max_fee) {
+            return Err((
+                WithdrawalFailure::Abandoned,
+                MppError::InvalidChallenge {
+                    id: Some(challenge.id.clone()),
+                    reason: Some(
+                        "Payment limit exceeded: the Zone withdrawal fee rose above the one the spending limits approved"
+                            .into(),
+                    ),
+                },
+            ));
         }
         let calls = vec![
             Call {
@@ -1775,7 +1802,7 @@ impl TempoZone {
     }
 
     /// The Zone outbox's fee for a withdrawal without a callback.
-    async fn withdrawal_fee(&self) -> Result<u128, MppError> {
+    pub(crate) async fn withdrawal_fee(&self) -> Result<u128, MppError> {
         let data = alloy::hex::encode_prefixed(
             IZoneOutbox::calculateWithdrawalFeeCall { gasLimit: 0 }.abi_encode(),
         );
@@ -2256,6 +2283,26 @@ tokio::task_local! {
 /// [`MppError::InvalidChallenge`].
 pub(crate) async fn resume_only<F: std::future::Future>(payment: F) -> F::Output {
     RESUME_ONLY.scope((), payment).await
+}
+
+tokio::task_local! {
+    /// The most Zone withdrawal fee a payment may pay, as mppx's `fee`
+    /// spending constraint: `LimitedProvider` counted that fee against its
+    /// limits.
+    static FEE_LIMIT: u128;
+}
+
+/// Run `payment` so that a Zone withdrawal it starts pays at most `fee`, and
+/// at most any limit an enclosing call set: one whose fee is higher fails with
+/// [`MppError::InvalidChallenge`] before anything is signed.
+pub(crate) async fn fee_limited<F: std::future::Future>(fee: u128, payment: F) -> F::Output {
+    let fee = fee_limit().map_or(fee, |outer| outer.min(fee));
+    FEE_LIMIT.scope(fee, payment).await
+}
+
+/// The Zone withdrawal fee limit [`fee_limited`] set, if any.
+pub(crate) fn fee_limit() -> Option<u128> {
+    FEE_LIMIT.try_with(|fee| *fee).ok()
 }
 
 /// Result of looking up pending Zone withdrawals for a Challenge.

@@ -7,10 +7,12 @@
 //! expiry, never its `description`.
 //!
 //! The limits bound what the Challenge asks for: its `amount` of its
-//! `currency`, the asset the payee receives. They do not count what the
-//! wrapped provider spends besides, such as network or Zone withdrawal fees, or
-//! the token it funds the payment from (for example MACH, or a token it swaps
-//! from); bound those with the provider's own options.
+//! `currency`, the asset the payee receives, plus any fee the wrapped
+//! provider pays on top of it in that asset
+//! ([`PaymentProvider::payment_fee`], such as a Zone withdrawal fee), as mppx.
+//! They do not count network fees or the token the wrapped provider funds the
+//! payment from (for example MACH, or a token it swaps from); bound those with
+//! the provider's own options.
 //!
 //! ```
 //! use mpp::client::spend::{AssetLimit, SpendingLimits};
@@ -48,7 +50,7 @@ use crate::error::MppError;
 use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
 
 #[cfg(feature = "tempo")]
-use super::tempo::zone::resume_only;
+use super::tempo::zone::{fee_limited, resume_only};
 
 /// The only intent spending limits can bound: one payment of a known amount.
 const CHARGE_INTENT: &str = "charge";
@@ -122,7 +124,11 @@ pub struct Requirement {
     pub network: String,
     /// Asset on `network`: the request's `currency`.
     pub asset: String,
-    /// Atomic amount the credential pays in all, splits included.
+    /// Atomic amount the credential pays in all, splits included. When the
+    /// wrapped provider pays a fee on top of the Challenge's `amount` in the
+    /// same asset ([`PaymentProvider::payment_fee`], such as a Zone
+    /// withdrawal fee), the amount [`LimitedProvider`] checks and authorizes
+    /// includes it, as mppx.
     pub amount: u128,
     /// Payee: the request's `recipient`, or for Stripe the Business Network
     /// profile (`methodDetails.networkId`). Copied as the request spells it,
@@ -247,9 +253,10 @@ impl SpendingLimits {
     /// payment in an asset no limit names is refused.
     ///
     /// Each limit bounds the Challenge's `amount` of its `currency`, which the
-    /// payee receives; fees and the token the wrapped provider funds the
-    /// payment from are not counted. When several limits cover one asset, the
-    /// lowest applies.
+    /// payee receives, plus any fee [`LimitedProvider`]'s wrapped provider pays
+    /// on top of it in that asset, such as a Zone withdrawal fee; network fees
+    /// and the token the wrapped provider funds the payment from are not
+    /// counted. When several limits cover one asset, the lowest applies.
     pub fn max_payment(mut self, limits: impl IntoIterator<Item = AssetLimit>) -> Self {
         self.max_payment = Some(limits.into_iter().collect());
         self
@@ -339,7 +346,10 @@ impl SpendingLimits {
 /// While any limit is set, it supports, advertises and selects only `charge`
 /// offers the limits allow, refuses session vouchers (prepaid or requested
 /// in a stream), and runs `authorize` once per payment: in the pay methods,
-/// not in preparation. A payment the wrapped provider resumes
+/// not in preparation. When it pays, `max_payment` and `authorize` count the
+/// fee the wrapped provider quotes on top of the amount
+/// ([`PaymentProvider::payment_fee`], such as a Zone withdrawal fee), and the
+/// payment fails before signing if that fee has risen by then. A payment the wrapped provider resumes
 /// ([`PaymentProvider::resumes_payment`], such as a Zone withdrawal still
 /// settling) was checked when it started, so it is paid without checking
 /// again, under a new Challenge for the same terms or after its Challenge
@@ -426,10 +436,26 @@ impl<P: PaymentProvider> LimitedProvider<P> {
         if self.inner.resumes_payment(challenge) {
             return resume_only(pay()).await;
         }
-        let requirement = self.requirement(challenge)?;
+        let mut requirement = self.requirement(challenge)?;
+        self.limits.check_bounds(challenge, &requirement)?;
+        // What the payment costs on top of the amount, such as a Zone
+        // withdrawal fee, counts too, as mppx's `fee` spending hook.
+        let fee = self.inner.payment_fee(challenge).await?;
+        requirement.amount = requirement
+            .amount
+            .checked_add(fee.unwrap_or(0))
+            .ok_or_else(|| refusal(challenge, "amount plus fee overflows"))?;
+        // Checked again after the quote, which may have taken a while: the
+        // amount plus the fee must fit, and the Challenge must not have
+        // expired meanwhile.
         self.limits.check_bounds(challenge, &requirement)?;
         self.limits.run_authorize(&requirement, challenge)?;
-        pay().await
+        match fee {
+            // A fee that rose since it was counted is refused before signing.
+            Some(fee) => fee_limited(fee, pay()).await,
+            // The wrapped provider doesn't quote fees.
+            None => pay().await,
+        }
     }
 
     /// `challenge` normalized, reusing the last normalization of the same
@@ -663,6 +689,13 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         self.inner.resumes_payment(challenge)
     }
 
+    fn payment_fee(
+        &self,
+        challenge: &PaymentChallenge,
+    ) -> impl Future<Output = Result<Option<u128>, MppError>> + Send {
+        self.inner.payment_fee(challenge)
+    }
+
     fn stream_event(
         &self,
         client: &reqwest::Client,
@@ -741,6 +774,14 @@ fn evm_address(asset: &str) -> Option<String> {
 /// payment.
 #[cfg(not(feature = "tempo"))]
 async fn resume_only<F: Future>(payment: F) -> F::Output {
+    payment.await
+}
+
+/// Pays as is: without the `tempo` feature no provider here pays a Zone
+/// withdrawal fee.
+#[cfg(not(feature = "tempo"))]
+async fn fee_limited<F: Future>(fee: u128, payment: F) -> F::Output {
+    let _ = fee;
     payment.await
 }
 
@@ -908,6 +949,57 @@ mod tests {
         fn resumes_payment(&self, _challenge: &PaymentChallenge) -> bool {
             self.outstanding.load(std::sync::atomic::Ordering::SeqCst)
         }
+    }
+
+    /// Quotes no fee after `delay`, and pays as [`Recording`].
+    #[derive(Clone)]
+    struct SlowQuote {
+        inner: Recording,
+        delay: std::time::Duration,
+    }
+
+    impl PaymentProvider for SlowQuote {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            self.inner.supports(method, intent)
+        }
+
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            self.inner.pay(challenge).await
+        }
+
+        async fn payment_fee(
+            &self,
+            _challenge: &PaymentChallenge,
+        ) -> Result<Option<u128>, MppError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Some(0))
+        }
+    }
+
+    #[tokio::test]
+    async fn limited_provider_refuses_a_challenge_that_expired_while_its_fee_was_quoted() {
+        let inner = Recording::default();
+        let (limits, calls) = counting_authorize();
+        let provider = LimitedProvider::new(
+            SlowQuote {
+                inner: inner.clone(),
+                delay: std::time::Duration::from_millis(1500),
+            },
+            limits,
+        );
+        let mut challenge = charge("999", "USD", "merchant");
+        challenge.expires = Some(
+            (time::OffsetDateTime::now_utc() + time::Duration::seconds(1))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        );
+        let error = provider.pay(&challenge).await.unwrap_err();
+        assert!(
+            error.to_string().contains("challenge has expired"),
+            "{error}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(inner.paid.lock().unwrap().is_empty());
     }
 
     fn context() -> PaymentContext {
