@@ -1400,14 +1400,32 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
         source: None,
     };
     let header = crate::protocol::core::format_authorization(&credential).unwrap();
-    for name in ["Authorization", "Payment-Authorization"] {
+    for (name, prepaid) in [
+        ("Authorization", false),
+        ("Payment-Authorization", false),
+        ("Authorization", true),
+    ] {
         for via in BOTH {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let recorded = seen.clone();
             let app = Router::new().route(
                 "/paid",
-                get(|| async { payment_required("charge-0", "charge") }),
+                get(move |headers: axum::http::HeaderMap| {
+                    let value = headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    recorded.lock().unwrap().push(value);
+                    async { payment_required("charge-0", "charge") }
+                }),
             );
             let url = spawn_server(app).await;
-            let provider = TestProvider::default();
+            // A warm prepaid voucher never replaces the attached Credential.
+            let provider = TestProvider {
+                prepaid,
+                ..Default::default()
+            };
             let request = reqwest::Client::new()
                 .get(format!("{url}/paid"))
                 .header(name, header.as_str());
@@ -1422,6 +1440,11 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
                 other => panic!("{name} {via:?}: {other}"),
             }
             assert!(provider.paid().is_empty(), "{name} {via:?}");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                std::slice::from_ref(&header),
+                "{name} {via:?}"
+            );
         }
     }
 }

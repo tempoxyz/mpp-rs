@@ -257,9 +257,14 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         let insecure = (self.require_https
             && !crate::https::allows_url(request.url().scheme(), request.url().host_str()))
         .then(|| request.url().origin().ascii_serialization());
+        // A Credential the caller attached whose payment already moved funds
+        // is sent as attached, never replaced by a prepaid one.
         let prepaid = match (&initial_response, &payment_context) {
             (None, Some(context))
-                if payment_allowed && insecure.is_none() && exchange.allows_prepaid() =>
+                if payment_allowed
+                    && insecure.is_none()
+                    && attached_broadcast.is_none()
+                    && exchange.allows_prepaid() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
             }
