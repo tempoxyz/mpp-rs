@@ -288,42 +288,140 @@ fn parse_route_pattern(pattern: &str) -> (Option<String>, String) {
 /// Check if a URL path matches a route pattern path.
 ///
 /// Supports `:param` segments as wildcards (e.g., `/v1/customers/:id` matches
-/// `/v1/customers/cus_123`). A `:param` never matches a segment that a URL
-/// parser would rewrite into a different path once the request is forwarded:
-/// dot segments (`.`, `..`, also spelled with `%2e`) and segments containing a
-/// backslash.
+/// `/v1/customers/cus_123`). A literal segment is compared with the segment as
+/// it is forwarded upstream, with escapes of unreserved characters decoded (see
+/// [`normalize_unreserved`]), so `/v1/customers/%73earch` matches
+/// `/v1/customers/search`. A segment that matches a literal only once fully
+/// decoded, such as `gpt%3Ainfo` for `gpt:info`, reaches that route on an
+/// upstream that decodes paths but not on one that routes on the raw path, so
+/// a path that would match a route that way matches no route at all.
+/// A path never matches when a segment has a malformed escape or decodes to a
+/// `/`, and a `:param` never matches a segment that a URL parser would rewrite
+/// into a different path once the request is forwarded: dot segments (`.`,
+/// `..`, also spelled with `%2e`) and segments containing a backslash, once
+/// fully decoded. A `:param` matches a segment that decodes to bytes that
+/// aren't UTF-8, such as `%FF`.
+#[cfg(test)]
 fn path_matches(pattern: &str, path: &str) -> bool {
-    let pat_segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-
-    if pat_segments.len() != path_segments.len() {
-        return false;
-    }
-
-    pat_segments
-        .iter()
-        .zip(path_segments.iter())
-        .all(|(pat, seg)| {
-            if pat.starts_with(':') {
-                !is_dot_segment(seg) && !seg.contains('\\')
-            } else {
-                *pat == *seg
-            }
-        })
+    decode_path(path)
+        .and_then(|segments| segments_match(pattern, &segments))
+        .unwrap_or(false)
 }
 
-/// Whether `segment` is `.` or `..`, with `%2e` accepted for either dot.
-fn is_dot_segment(segment: &str) -> bool {
-    let mut rest = segment.as_bytes();
-    let mut dots = 0;
-    while !rest.is_empty() {
-        rest = match rest {
-            [b'.', tail @ ..] | [b'%', b'2', b'e' | b'E', tail @ ..] => tail,
-            _ => return false,
-        };
-        dots += 1;
+/// One request path segment, in the two forms route matching reads.
+struct PathSegment {
+    /// Fully percent-decoded, for the `:param` checks.
+    decoded: Vec<u8>,
+    /// As forwarded upstream, for literal segments.
+    forwarded: String,
+}
+
+/// Splits `path` into its segments, or `None` when one has a malformed escape
+/// or decodes to a `/` (see [`decode_segment`]). Decoded once per request, then
+/// matched against each route with [`segments_match`].
+fn decode_path(path: &str) -> Option<Vec<PathSegment>> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|segment| {
+            Some(PathSegment {
+                decoded: decode_segment(segment)?,
+                forwarded: normalize_unreserved(segment),
+            })
+        })
+        .collect()
+}
+
+/// Whether `path_segments` match a route pattern path, as [`path_matches`]
+/// describes: `None` when the route an upstream serves for them depends on
+/// whether it decodes the path, so matching must stop and refuse the path.
+fn segments_match(pattern: &str, path_segments: &[PathSegment]) -> Option<bool> {
+    let pat_segments = pattern.split('/').filter(|s| !s.is_empty());
+    if pat_segments.clone().count() != path_segments.len() {
+        return Some(false);
     }
-    matches!(dots, 1 | 2)
+
+    let mut decoded_only = false;
+    for (pat, seg) in pat_segments.zip(path_segments.iter()) {
+        if pat.starts_with(':') {
+            if is_dot_segment(&seg.decoded) || seg.decoded.contains(&b'\\') {
+                return Some(false);
+            }
+        } else if pat != seg.forwarded {
+            if pat.as_bytes() != seg.decoded.as_slice() {
+                return Some(false);
+            }
+            decoded_only = true;
+        }
+    }
+    (!decoded_only).then_some(true)
+}
+
+/// Whether a decoded `segment` is `.` or `..`.
+fn is_dot_segment(segment: &[u8]) -> bool {
+    matches!(segment, b"." | b"..")
+}
+
+/// Percent-decodes one path segment to bytes.
+///
+/// Returns `None` for a malformed escape or a segment that decodes to a `/`:
+/// an upstream may split it into two segments, so the proxy can't tell which
+/// route it reaches.
+fn decode_segment(segment: &str) -> Option<Vec<u8>> {
+    if !segment.contains('%') {
+        return Some(segment.as_bytes().to_vec());
+    }
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex = std::str::from_utf8(hex).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    (!decoded.contains(&b'/')).then_some(decoded)
+}
+
+/// `path` with each escape of an unreserved character (`A-Z`, `a-z`, `0-9`,
+/// `-`, `.`, `_`, `~`) decoded, which RFC 3986 says names the same resource,
+/// so an upstream that routes on the raw path reaches the route the proxy
+/// matched on the decoded one: `/articles/%73earch` is forwarded as
+/// `/articles/search`. Other escapes are kept as sent.
+fn normalize_unreserved(path: &str) -> String {
+    if !path.contains('%') {
+        return path.to_string();
+    }
+    let bytes = path.as_bytes();
+    let mut normalized = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let unreserved = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())
+            .filter(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(byte));
+        match unreserved {
+            Some(byte) => {
+                normalized.push(char::from(byte));
+                i += 3;
+            }
+            None => {
+                // `path` is a `str`, and only ASCII bytes are rewritten.
+                let len = path[i..].chars().next().map_or(1, char::len_utf8);
+                normalized.push_str(&path[i..i + len]);
+                i += len;
+            }
+        }
+    }
+    normalized
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +446,9 @@ pub struct ProxyConfig {
 pub struct ParsedRoute<'a> {
     pub service: &'a Service,
     pub route: &'a Route,
+    /// The path to forward upstream, below the service: the request's, with
+    /// escapes of unreserved characters decoded, so `/articles/%73earch`
+    /// reaches an upstream as the `/articles/search` it was matched as.
     pub upstream_path: String,
 }
 
@@ -367,7 +468,9 @@ impl ProxyConfig {
 
     /// Match a request to a service and route.
     ///
-    /// The `path` should be the full request path (base path will be stripped).
+    /// The `path` should be the full request path as sent, still
+    /// percent-encoded (base path will be stripped): a path decoded beforehand
+    /// may match another route, or none if it holds a `%` that isn't an escape.
     /// Returns the matched service, route, and the upstream path portion.
     ///
     /// Routes are tried in registration order and the first match wins, so a
@@ -384,7 +487,7 @@ impl ProxyConfig {
         Some(ParsedRoute {
             service,
             route,
-            upstream_path,
+            upstream_path: normalize_unreserved(&upstream_path),
         })
     }
 
@@ -415,17 +518,24 @@ impl ProxyConfig {
             .services
             .iter()
             .find(|service| service.id == service_id)?;
-        let route = service.routes.iter().find(|route| {
-            matches!(
-                &route.endpoint,
+        let segments = decode_path(&upstream_path)?;
+        let mut route = None;
+        for candidate in &service.routes {
+            if matches!(
+                &candidate.endpoint,
                 Endpoint::Paid(endpoint) if endpoint.intent.eq_ignore_ascii_case("session")
-            ) && path_matches(&route.path, &upstream_path)
-        })?;
+            ) && segments_match(&candidate.path, &segments)?
+            {
+                route = Some(candidate);
+                break;
+            }
+        }
+        let route = route?;
 
         Some(ParsedRoute {
             service,
             route,
-            upstream_path,
+            upstream_path: normalize_unreserved(&upstream_path),
         })
     }
 
@@ -505,14 +615,19 @@ fn parse_path(path: &str) -> Option<(String, String)> {
 
 /// Match a request against routes by method + path.
 fn match_route<'a>(routes: &'a [Route], method: &str, path: &str) -> Option<&'a Route> {
-    routes.iter().find(|r| {
-        if let Some(ref m) = r.method {
-            if !m.eq_ignore_ascii_case(method) {
-                return false;
-            }
+    let segments = decode_path(path)?;
+    for r in routes {
+        if r.method
+            .as_ref()
+            .is_some_and(|m| !m.eq_ignore_ascii_case(method))
+        {
+            continue;
         }
-        path_matches(&r.path, path)
-    })
+        if segments_match(&r.path, &segments)? {
+            return Some(r);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,6 +1212,116 @@ mod tests {
         for id in ["...", "cus_1.2", ".well-known", "%2e%2e%2e"] {
             let path = format!("/stripe/v1/customers/{id}");
             assert!(config.match_route("GET", &path).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn test_upstream_path_decodes_unreserved_escapes() {
+        let paid = || Endpoint::Paid(PaidEndpoint::new("tempo", "charge", "100"));
+        let svc = Service::new("news", "https://news.example.com")
+            .route("GET /articles/search", Endpoint::Free)
+            .route("GET /articles/search:info", Endpoint::Free)
+            .route("GET /articles/:id", paid())
+            .build();
+        let config = ProxyConfig {
+            base_path: None,
+            services: vec![svc],
+            title: None,
+            description: None,
+        };
+        let parsed = |path: &str| {
+            let m = config.match_route("GET", path).unwrap();
+            (m.route.path.clone(), m.upstream_path)
+        };
+
+        // Priced as the free route, and forwarded as it, so an upstream that
+        // routes on the raw path doesn't serve the paid one.
+        assert_eq!(
+            parsed("/news/articles/%73earch"),
+            ("/articles/search".into(), "/articles/search".into())
+        );
+        assert_eq!(
+            parsed("/news/articles/%7E%61-%5F.%30"),
+            ("/articles/:id".into(), "/articles/~a-_.0".into())
+        );
+        // Other escapes are forwarded as sent. One that matches a literal
+        // route only once decoded reaches it on an upstream that decodes
+        // paths, but `:id` on one that routes on the raw path: no route.
+        for path in [
+            "/news/articles/%73earch%3Ainfo",
+            "/news/articles/search%3ainfo",
+        ] {
+            assert!(config.match_route("GET", path).is_none(), "{path}");
+        }
+        assert_eq!(
+            parsed("/news/articles/search:info"),
+            (
+                "/articles/search:info".into(),
+                "/articles/search:info".into()
+            )
+        );
+        assert_eq!(
+            parsed("/news/articles/a%20b%E9%3a"),
+            ("/articles/:id".into(), "/articles/a%20b%E9%3a".into())
+        );
+        assert_eq!(
+            parsed("/news/articles/caf\u{e9}"),
+            ("/articles/:id".into(), "/articles/caf\u{e9}".into())
+        );
+    }
+
+    #[test]
+    fn test_routes_match_decoded_path_segments() {
+        let paid = || Endpoint::Paid(PaidEndpoint::new("tempo", "charge", "100"));
+        let svc = Service::new("news", "https://news.example.com")
+            .route("GET /articles/search", paid())
+            .route("GET /articles/:id/full", paid())
+            .route("GET /articles/:id", Endpoint::Free)
+            .build();
+        let config = ProxyConfig {
+            base_path: None,
+            services: vec![svc],
+            title: None,
+            description: None,
+        };
+        let pattern = |path: &str| {
+            config
+                .match_route("GET", path)
+                .map(|m| m.route.path.clone())
+        };
+
+        assert_eq!(
+            pattern("/news/articles/%73earch").as_deref(),
+            Some("/articles/search")
+        );
+        assert_eq!(
+            pattern("/news/articles/%61%62%63").as_deref(),
+            Some("/articles/:id")
+        );
+        assert_eq!(
+            pattern("/news/articles/a%20b").as_deref(),
+            Some("/articles/:id")
+        );
+        // A `:param` takes an ID that isn't UTF-8 once decoded.
+        assert_eq!(
+            pattern("/news/articles/id%E9").as_deref(),
+            Some("/articles/:id")
+        );
+        assert_eq!(
+            pattern("/news/articles/%ff/full").as_deref(),
+            Some("/articles/:id/full")
+        );
+        for path in [
+            "/news/articles/123%2ffull",
+            "/news/articles/123%2Ffull",
+            "/news/articles/x%2f..%2f..%2fadmin",
+            "/news/articles/x%5cadmin",
+            "/news/articles/%zz",
+            "/news/articles/%2",
+            "/news/articles/%+1",
+            "/news/%ff/search",
+        ] {
+            assert_eq!(pattern(path), None, "{path} must not match a route");
         }
     }
 
