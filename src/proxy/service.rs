@@ -288,13 +288,23 @@ fn parse_route_pattern(pattern: &str) -> (Option<String>, String) {
 /// Check if a URL path matches a route pattern path.
 ///
 /// Supports `:param` segments as wildcards (e.g., `/v1/customers/:id` matches
-/// `/v1/customers/cus_123`). A `:param` never matches a segment that a URL
+/// `/v1/customers/cus_123`). Path segments are compared percent-decoded, as
+/// upstream routers read them, so `/v1/customers/%73earch` matches
+/// `/v1/customers/search`. A path never matches when a segment has a malformed
+/// escape or decodes to a `/`, and a `:param` never matches a segment that a URL
 /// parser would rewrite into a different path once the request is forwarded:
 /// dot segments (`.`, `..`, also spelled with `%2e`) and segments containing a
 /// backslash.
 fn path_matches(pattern: &str, path: &str) -> bool {
     let pat_segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(path_segments) = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(decode_segment)
+        .collect::<Option<Vec<String>>>()
+    else {
+        return false;
+    };
 
     if pat_segments.len() != path_segments.len() {
         return false;
@@ -312,18 +322,39 @@ fn path_matches(pattern: &str, path: &str) -> bool {
         })
 }
 
-/// Whether `segment` is `.` or `..`, with `%2e` accepted for either dot.
+/// Whether a decoded `segment` is `.` or `..`.
 fn is_dot_segment(segment: &str) -> bool {
-    let mut rest = segment.as_bytes();
-    let mut dots = 0;
-    while !rest.is_empty() {
-        rest = match rest {
-            [b'.', tail @ ..] | [b'%', b'2', b'e' | b'E', tail @ ..] => tail,
-            _ => return false,
-        };
-        dots += 1;
+    matches!(segment, "." | "..")
+}
+
+/// Percent-decodes one path segment.
+///
+/// Returns `None` for a malformed escape, a segment that isn't UTF-8 once
+/// decoded, or one that decodes to a `/`: an upstream may split it into two
+/// segments, so the proxy can't tell which route it reaches.
+fn decode_segment(segment: &str) -> Option<String> {
+    if !segment.contains('%') {
+        return Some(segment.to_string());
     }
-    matches!(dots, 1 | 2)
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex = std::str::from_utf8(hex).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    (!decoded.contains('/')).then_some(decoded)
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,6 +1128,52 @@ mod tests {
         for id in ["...", "cus_1.2", ".well-known", "%2e%2e%2e"] {
             let path = format!("/stripe/v1/customers/{id}");
             assert!(config.match_route("GET", &path).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn test_routes_match_decoded_path_segments() {
+        let paid = || Endpoint::Paid(PaidEndpoint::new("tempo", "charge", "100"));
+        let svc = Service::new("news", "https://news.example.com")
+            .route("GET /articles/search", paid())
+            .route("GET /articles/:id/full", paid())
+            .route("GET /articles/:id", Endpoint::Free)
+            .build();
+        let config = ProxyConfig {
+            base_path: None,
+            services: vec![svc],
+            title: None,
+            description: None,
+        };
+        let pattern = |path: &str| {
+            config
+                .match_route("GET", path)
+                .map(|m| m.route.path.clone())
+        };
+
+        assert_eq!(
+            pattern("/news/articles/%73earch").as_deref(),
+            Some("/articles/search")
+        );
+        assert_eq!(
+            pattern("/news/articles/%61%62%63").as_deref(),
+            Some("/articles/:id")
+        );
+        assert_eq!(
+            pattern("/news/articles/a%20b").as_deref(),
+            Some("/articles/:id")
+        );
+        for path in [
+            "/news/articles/123%2ffull",
+            "/news/articles/123%2Ffull",
+            "/news/articles/x%2f..%2f..%2fadmin",
+            "/news/articles/x%5cadmin",
+            "/news/articles/%zz",
+            "/news/articles/%2",
+            "/news/articles/%+1",
+            "/news/articles/%ff",
+        ] {
+            assert_eq!(pattern(path), None, "{path} must not match a route");
         }
     }
 
