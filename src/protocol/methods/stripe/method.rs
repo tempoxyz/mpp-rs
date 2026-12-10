@@ -263,9 +263,12 @@ impl ChargeMethod {
         let pi: PaymentIntentResponse = response.json().await.map_err(|e| {
             VerificationError::internal(format!("Failed to parse Stripe response: {e}"))
         })?;
-        if replayed && pi.status == "succeeded" {
+        // A replayed response is the PaymentIntent an earlier request with
+        // this idempotency key created, whatever its status, so this
+        // credential was already used, as mppx's `CredentialReplayedError`.
+        if replayed {
             return Err(VerificationError::credential_replayed(
-                "Payment has already been processed.",
+                "Payment has already been processed",
             ));
         }
 

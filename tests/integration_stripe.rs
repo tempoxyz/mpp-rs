@@ -1469,11 +1469,14 @@ async fn test_live_stripe_invalid_spt_rejected() {
 }
 
 #[tokio::test]
-async fn test_stripe_unsuccessful_replay_preserves_status_error() {
-    for (status, problem_type) in [
-        ("requires_action", "payment-action-required"),
-        ("requires_payment_method", "verification-failed"),
-        ("canceled", "verification-failed"),
+async fn test_stripe_replay_of_any_status_is_credential_replayed() {
+    // As mppx: a replayed PaymentIntent means the credential was already used,
+    // whatever status the earlier request left it in.
+    for status in [
+        "processing",
+        "requires_action",
+        "requires_payment_method",
+        "canceled",
     ] {
         let (stripe_url, handle) = start_mock_stripe_replayed(status).await;
         let mpp = create_mock_mpp(&stripe_url);
@@ -1486,11 +1489,15 @@ async fn test_stripe_unsuccessful_replay_preserves_status_error() {
             },
         );
         let err = mpp.broadcast_credential(&credential).await.unwrap_err();
+        assert_eq!(
+            err.code,
+            Some(mpp::protocol::traits::ErrorCode::CredentialReplayed),
+            "{status}"
+        );
         let problem = err.to_problem_details(None);
         assert_eq!(problem.status, 402, "{status}");
         assert_eq!(
-            problem.problem_type,
-            format!("https://paymentauth.org/problems/{problem_type}"),
+            problem.problem_type, "https://paymentauth.org/problems/invalid-challenge",
             "{status}"
         );
         handle.abort();
