@@ -1524,7 +1524,12 @@ impl TempoZone {
         begin_send: &(dyn Fn(B256) -> bool + Sync),
     ) -> Result<SentWithdrawal, (WithdrawalFailure, MppError)> {
         let abandon = || (WithdrawalFailure::Abandoned, abandoned_error());
-        let retryable = |error: MppError| (WithdrawalFailure::Retryable(error.to_string()), error);
+        // Signing reads the Zone through shared code whose errors may name the
+        // Zone RPC URL, so that is taken out of every failure here.
+        let retryable = |error: MppError| {
+            let error = self.without_rpc_url(error);
+            (WithdrawalFailure::Retryable(error.to_string()), error)
+        };
         let request: ChargeRequest = challenge.request.decode().map_err(retryable)?;
         let amount = request.amount_u256().map_err(retryable)?;
         let currency = request.currency_address().map_err(retryable)?;
@@ -1631,7 +1636,12 @@ impl TempoZone {
             })
             .await
             .ok_or_else(|| retryable(MppError::Http("timed out fetching the Zone nonce".into())))?
-            .map_err(|e| retryable(MppError::Http(format!("failed to fetch Zone nonce: {e}"))))?;
+            .map_err(|e| {
+                retryable(MppError::Http(format!(
+                    "failed to fetch Zone nonce: {}",
+                    describe_rpc_error(&e)
+                )))
+            })?;
         let charge = TempoCharge::from_zone_challenge(challenge)
             .map_err(retryable)?
             .into_zone_withdrawal(self.chain_id, calls);
@@ -1695,7 +1705,8 @@ impl TempoZone {
             Some(Err(error)) => {
                 if self.refused(&error, hash).await {
                     return Err(retryable(MppError::Http(format!(
-                        "failed to send Zone withdrawal: {error}"
+                        "failed to send Zone withdrawal: {}",
+                        describe_rpc_error(&error)
                     ))));
                 }
                 self.recover_receipt(hash).await.ok_or_else(unknown)?
@@ -1801,6 +1812,18 @@ impl TempoZone {
             .clone()
     }
 
+    /// `error` with the Zone RPC URL taken out of its message: a transport
+    /// failure names the request URL, which may hold an API key in its path
+    /// or query.
+    fn without_rpc_url(&self, error: MppError) -> MppError {
+        match error {
+            MppError::Http(message) => {
+                MppError::Http(message.replace(self.rpc_url.as_str(), "the Zone RPC"))
+            }
+            error => error,
+        }
+    }
+
     /// The Zone outbox's fee for a withdrawal without a callback.
     pub(crate) async fn withdrawal_fee(&self) -> Result<u128, MppError> {
         let data = alloy::hex::encode_prefixed(
@@ -1816,7 +1839,12 @@ impl TempoZone {
             ))
             .await
             .ok_or_else(|| MppError::Http("timed out reading the Zone withdrawal fee".into()))?
-            .map_err(|e| MppError::Http(format!("failed to read the Zone withdrawal fee: {e}")))?;
+            .map_err(|e| {
+                MppError::Http(format!(
+                    "failed to read the Zone withdrawal fee: {}",
+                    describe_rpc_error(&e)
+                ))
+            })?;
         IZoneOutbox::calculateWithdrawalFeeCall::abi_decode_returns(&result)
             .map_err(|e| MppError::Http(format!("invalid Zone withdrawal fee: {e}")))
     }

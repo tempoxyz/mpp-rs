@@ -4276,3 +4276,30 @@ async fn test_challenge_on_another_chain_is_blocked_by_an_expired_withdrawal_onl
     assert!(zone.pending.lock().unwrap().is_empty());
     assert!(sent.lock().unwrap().is_empty());
 }
+
+/// A Zone RPC URL may hold an API key in its path or query, so a failed Zone
+/// payment never names it.
+#[tokio::test]
+async fn test_zone_errors_leave_out_the_rpc_url() {
+    // Nothing listens on port 1, so every Zone RPC request fails to connect.
+    let zone_url = "http://127.0.0.1:1/zone-path-key?apikey=query-key";
+    let (provider, _) =
+        provider_with_zone(TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap()).await;
+    let error = provider
+        .pay(&challenge_with(json!({}), None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("zone-path-key"), "{error}");
+    assert!(!error.contains("query-key"), "{error}");
+}
+
+#[test]
+fn test_without_rpc_url_replaces_the_url_in_http_errors() {
+    let zone = TempoZone::new("https://zone.example/v1/secret?key=k", MODERATO_ZONE_3).unwrap();
+    let message = format!("error sending request for url ({})", zone.rpc_url);
+    let MppError::Http(cleaned) = zone.without_rpc_url(MppError::Http(message)) else {
+        panic!("expected an HTTP error");
+    };
+    assert_eq!(cleaned, "error sending request for url (the Zone RPC)");
+}
