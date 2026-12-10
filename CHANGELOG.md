@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.24.3 (2026-12-10)
+
+### Patch Changes
+
+- Bumped `alloy` to 2.7.0. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Stopped paying a new Challenge when a Tempo charge Credential the caller attached (a push hash or Zone withdrawal) gets a 402; the client returns `PaymentOutcomeUnknown` with its transaction hash instead, as mppx does. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Rejected session close requests signed by a payer's primitive root key once the payer account has a config commitment, and voucher-signer primitive signatures when the channel opened with a nonzero commitment, as mppx does. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Bound Tempo charge Credentials to the route's settlement policy when verifying against an expected request, as mppx does: a Credential issued for a fee-sponsored route is rejected by a route that does not sponsor, and `methodDetails.supportedModes` must match. An expected request that leaves `feePayer` or `zones` unset takes the handler's default, and `expected_charge_request` now sets `feePayer: false` for a route that opts out of a sponsoring handler. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Fixed proxy route matching so an encoded path picks the same route, and price, as the form forwarded upstream: `ParsedRoute::upstream_path` now decodes escapes of unreserved characters, literal route segments are compared with that forwarded form, and `:param` segments are checked fully decoded. A path with a malformed escape or an encoded `/` now matches no route, nor does one whose segment matches a literal route only once fully decoded, such as `gpt%3Ainfo` for `gpt:info`. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Fixed the Tempo session client's `needVoucher` handling to raise its stored channel deposit only to what the chain confirms when the server reports a larger deposit, and to check the request against `max_deposit` and the active session before reading or storing anything the server reports. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Fixed the Tempo session server accepting `voucher`, `topUp` and `close` credentials whose `source` names an account other than the channel's payer, as mppx does for vouchers. `topUp` and `close` now also reject a stored channel from a different chain or escrow contract, as `voucher` already did. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Fixed Tempo charge validation and broadcast of unsponsored transaction Credentials to simulate the transaction with `eth_call` first, as mppx does, so a transaction that would revert, such as one whose sender cannot pay, is rejected and never broadcast. A resent Credential whose transaction is already used fails that simulation as a replay, as in mppx. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Fixed Stripe charge verification to reject any replayed PaymentIntent (`Idempotent-Replayed: true`) as a replayed Credential, whatever its status, as mppx does. A replayed PaymentIntent that was still `processing` or needed action previously failed with a status error instead. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Fixed `LimitedProvider` spending limits to count a Zone withdrawal fee, as mppx does: `max_payment` and `authorize` now check the charge amount plus the fee the Tempo provider quotes, and a withdrawal whose fee rose after it was counted is refused before anything is signed. Added `PaymentProvider::payment_fee`, which quotes what paying a Challenge costs on top of its amount: `None` by default, for providers that don't quote fees, whose payments are checked on the amount alone. A wrapper around a Zone-enabled `TempoProvider` should forward it. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+- Removed the Zone RPC URL from Zone payment errors, since it may carry an API key in its path or query. (by @brendanjryan, [#832](https://github.com/tempoxyz/mpp-rs/pull/832))
+
 ## 0.24.2 (2026-12-09)
 
 ### Patch Changes
