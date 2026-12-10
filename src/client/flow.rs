@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use reqwest::header::{HeaderMap, HeaderValue, HOST, WWW_AUTHENTICATE};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, HOST, WWW_AUTHENTICATE};
 use reqwest::{Method, Request, Response, StatusCode};
 
 use super::accept_payment_policy::AcceptPaymentPolicy;
@@ -24,8 +24,8 @@ use super::provider::{PaymentContext, PaymentProvider, PendingPayment};
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
 use crate::protocol::core::{
-    format_authorization, parse_payable_challenges, parse_receipt, PaymentChallenge,
-    PaymentCredential, Receipt,
+    extract_payment_scheme, format_authorization, parse_authorization, parse_payable_challenges,
+    parse_receipt, PaymentChallenge, PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
 };
 
 /// Sends the requests of a payment flow.
@@ -235,6 +235,10 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // otherwise fall back to the provider's preferences.
         let ranking_accept = caller_accept.or(provider_accept);
 
+        // A Payment credential the caller attached whose funds already moved:
+        // a 402 answering it is not paid again.
+        let mut attached_broadcast = attached_broadcast_credential(request.headers());
+
         let retry = request.try_clone();
         // The provider sees the request as the caller built it.
         let payment_context = retry.as_ref().map(|retry| {
@@ -253,9 +257,14 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         let insecure = (self.require_https
             && !crate::https::allows_url(request.url().scheme(), request.url().host_str()))
         .then(|| request.url().origin().ascii_serialization());
+        // A Credential the caller attached whose payment already moved funds
+        // is sent as attached, never replaced by a prepaid one.
         let prepaid = match (&initial_response, &payment_context) {
             (None, Some(context))
-                if payment_allowed && insecure.is_none() && exchange.allows_prepaid() =>
+                if payment_allowed
+                    && insecure.is_none()
+                    && attached_broadcast.is_none()
+                    && exchange.allows_prepaid() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
             }
@@ -464,6 +473,41 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             {
                 reject(previous.take()).await?;
                 return Err(self.fail(Some(challenge), error).await);
+            }
+
+            // As mppx does, a 402 answering a Credential the caller attached
+            // whose payment already moved funds (a Tempo push hash or Zone
+            // withdrawal) is not paid: paying the new Challenge would pay
+            // twice, so hand back its transaction hash to reconcile instead.
+            if let Some((header, credential)) = attached_broadcast.take() {
+                let transaction_hash = broadcast_hash(&credential).unwrap_or_default();
+                let error = HttpError::Payment(MppError::PaymentOutcomeUnknown {
+                    transaction_hash: transaction_hash.clone(),
+                });
+                let echo = &credential.challenge;
+                let mut attached = PaymentChallenge::new(
+                    echo.id.clone(),
+                    echo.realm.clone(),
+                    echo.method.clone(),
+                    echo.intent.clone(),
+                    echo.request.clone(),
+                );
+                attached.expires = echo.expires.clone();
+                attached.description = echo.description.clone();
+                attached.digest = echo.digest.clone();
+                attached.opaque = echo.opaque.clone();
+                self.events
+                    .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
+                        challenge: Some(attached),
+                        error: error.to_string(),
+                        reason: Some(PaymentFailureReason::OutcomeUnknown {
+                            status: Some(resp.status().as_u16()),
+                            credential: header,
+                            transaction_hash: Some(transaction_hash),
+                        }),
+                    }))
+                    .await;
+                return Err(error.into());
             }
 
             // As mppx does, the Challenge just answered, offered again, gets the
@@ -1189,6 +1233,40 @@ pub(crate) fn already_settled(credential: &PaymentCredential) -> bool {
         credential.payload.get("type").and_then(|v| v.as_str()),
         Some("hash" | "zone")
     )
+}
+
+/// The transaction hash of a Tempo charge Credential whose payment settled
+/// before it was sent ([`already_settled`]).
+fn broadcast_hash(credential: &PaymentCredential) -> Option<String> {
+    if credential.challenge.method.as_str() != "tempo"
+        || credential.challenge.intent.as_str() != "charge"
+        || !already_settled(credential)
+    {
+        return None;
+    }
+    credential
+        .payload
+        .get("hash")
+        .and_then(|v| v.as_str())
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_owned)
+}
+
+/// The first Payment credential the caller attached in `Authorization` or
+/// `Payment-Authorization` whose payment already moved funds (a Tempo
+/// charge's push hash or Zone withdrawal), with its `Payment` header value,
+/// as mppx's `getInitialBroadcastPayment`.
+fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, PaymentCredential)> {
+    [AUTHORIZATION.as_str(), PAYMENT_AUTHORIZATION_HEADER]
+        .into_iter()
+        .flat_map(|name| headers.get_all(name))
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(extract_payment_scheme)
+        .find_map(|value| {
+            let credential = parse_authorization(value).ok()?;
+            broadcast_hash(&credential)?;
+            Some((value.to_owned(), credential))
+        })
 }
 
 /// Whether two Credentials serialize identically, so sending either is the

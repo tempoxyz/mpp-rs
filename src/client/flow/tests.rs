@@ -1382,6 +1382,73 @@ async fn refused_hash_credential_is_not_paid_again() {
     }
 }
 
+/// A hash credential the caller attached itself moved funds before the
+/// server answered: a 402 with a new Challenge is not paid, as in mppx, and
+/// the error carries the attached credential's transaction hash.
+#[tokio::test]
+async fn caller_attached_hash_credential_is_not_paid_again() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let credential = PaymentCredential {
+        challenge: challenge.to_echo(),
+        payload: serde_json::json!({"type": "hash", "hash": "0xattached"}),
+        source: None,
+    };
+    let header = crate::protocol::core::format_authorization(&credential).unwrap();
+    for (name, prepaid) in [
+        ("Authorization", false),
+        ("Payment-Authorization", false),
+        ("Authorization", true),
+    ] {
+        for via in BOTH {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let recorded = seen.clone();
+            let app = Router::new().route(
+                "/paid",
+                get(move |headers: axum::http::HeaderMap| {
+                    let value = headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    recorded.lock().unwrap().push(value);
+                    async { payment_required("charge-0", "charge") }
+                }),
+            );
+            let url = spawn_server(app).await;
+            // A warm prepaid voucher never replaces the attached Credential.
+            let provider = TestProvider {
+                prepaid,
+                ..Default::default()
+            };
+            let request = reqwest::Client::new()
+                .get(format!("{url}/paid"))
+                .header(name, header.as_str());
+            let error = via
+                .send(request, &provider, ClientEvents::default())
+                .await
+                .unwrap_err();
+            match error {
+                HttpError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash }) => {
+                    assert_eq!(transaction_hash, "0xattached", "{name} {via:?}");
+                }
+                other => panic!("{name} {via:?}: {other}"),
+            }
+            assert!(provider.paid().is_empty(), "{name} {via:?}");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                std::slice::from_ref(&header),
+                "{name} {via:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn session_receipt_spending_is_bounded_by_the_sent_voucher() {
     let challenge = PaymentChallenge::new(
