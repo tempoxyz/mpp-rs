@@ -3299,6 +3299,40 @@ async fn test_spending_limits_refuse_a_withdrawal_fee_that_rose_after_it_was_cou
     assert_eq!(sent.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn test_fee_limit_refusal_keeps_the_withdrawal_a_joined_payment_sends() {
+    // One payment's limit refuses the fee of 7; another for the same challenge
+    // joined its withdrawal and has no such limit, so it sends it. The entry
+    // stays, so a retry resumes that withdrawal instead of paying again.
+    let (provider, sent) = quoting_provider(&[7]).await;
+    let challenge = challenge_with(json!({}), None);
+    let other = provider.clone();
+    let (limited, joined) = tokio::join!(fee_limited(5, provider.pay(&challenge)), async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        other.pay(&challenge).await
+    });
+    let error = limited.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Zone withdrawal fee rose above the one the spending limits approved"),
+        "{error}"
+    );
+    assert_eq!(pending_challenge_id(joined.unwrap_err()), challenge.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(
+        provider
+            .zone
+            .as_ref()
+            .unwrap()
+            .pending
+            .lock()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn test_settlement_pending_message_omits_unknown_sender_tag() {
     let challenge = challenge_with(json!({}), None);

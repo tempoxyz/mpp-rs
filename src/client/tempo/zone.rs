@@ -1442,11 +1442,16 @@ impl TempoZone {
                 // Only a failure before the transaction was sent is safe to
                 // retry. After that, the withdrawal may have gone through, so
                 // retries of this challenge keep failing.
-                if matches!(
-                    failure,
-                    WithdrawalFailure::Retryable(_) | WithdrawalFailure::Abandoned
-                ) {
-                    self.forget(&key, &withdrawal);
+                match failure {
+                    WithdrawalFailure::Retryable(_) => self.forget(&key, &withdrawal),
+                    // This payment's own refusal, such as its fee limit: a
+                    // payment still waiting on the withdrawal requests it
+                    // under its own limit, so the entry stays for it.
+                    WithdrawalFailure::Abandoned => {
+                        drop(waiting);
+                        self.forget_abandoned(&key, &withdrawal);
+                    }
+                    _ => {}
                 }
                 return Err(own_error.unwrap_or_else(|| failure.to_error()));
             }
