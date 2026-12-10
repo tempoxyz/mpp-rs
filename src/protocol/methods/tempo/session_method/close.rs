@@ -7,7 +7,7 @@ use alloy::providers::Provider;
 use tempo_alloy::TempoNetwork;
 
 use super::chain::get_on_chain_channel_at;
-use super::payload::validate_settlement_route;
+use super::payload::{validate_settlement_route, verify_channel_source};
 use super::precompile;
 use super::receipt::session_receipt;
 use super::{normalize_channel_id, ChannelState, PendingClose, SessionMethod};
@@ -366,6 +366,17 @@ where
             ));
         }
         validate_settlement_route(&channel, details, settlement_route)?;
+        if channel.chain_id != self.resolve_chain_id(details) {
+            return Err(VerificationError::credential_mismatch(
+                "channel chain_id does not match session chain_id",
+            ));
+        }
+        if channel.escrow_contract != self.resolve_escrow(details)? {
+            return Err(VerificationError::credential_mismatch(
+                "channel escrow does not match session escrow",
+            ));
+        }
+        verify_channel_source(credential.source.as_deref(), &channel)?;
 
         if channel.finalized {
             return Err(VerificationError::channel_closed(

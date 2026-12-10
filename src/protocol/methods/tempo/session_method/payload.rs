@@ -32,6 +32,31 @@ pub(super) fn validate_settlement_route(
     Ok(())
 }
 
+/// Check that a credential's `source`, when present, names the channel's
+/// payer on the channel's chain, as mppx does for vouchers: the source names
+/// the account paying, so it must be the account that funds the channel.
+pub(super) fn verify_channel_source(
+    source: Option<&str>,
+    channel: &ChannelState,
+) -> Result<(), VerificationError> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let parsed = crate::protocol::methods::tempo::proof::parse_proof_source(source)
+        .map_err(|_| VerificationError::credential_mismatch("invalid credential source"))?;
+    if parsed.chain_id != channel.chain_id {
+        return Err(VerificationError::credential_mismatch(
+            "credential source does not match channel",
+        ));
+    }
+    if parsed.address != channel.payer {
+        return Err(VerificationError::credential_mismatch(
+            "credential source does not match channel payer",
+        ));
+    }
+    Ok(())
+}
+
 impl<P> SessionMethod<P> {
     /// Parse a hex channel ID string to B256.
     pub(super) fn parse_channel_id(channel_id: &str) -> Result<B256, VerificationError> {

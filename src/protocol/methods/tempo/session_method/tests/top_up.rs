@@ -279,3 +279,108 @@ async fn test_top_up_rejects_uncertain_close_before_broadcast() {
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::ChannelClosed));
 }
+
+/// A topUp's `source` must name the channel's payer, and the stored channel
+/// must belong to the session's chain and escrow, before anything is
+/// broadcast.
+#[tokio::test]
+async fn test_top_up_rejects_mismatched_channel_before_broadcast() {
+    use alloy::primitives::U256;
+    use alloy::sol_types::SolCall;
+
+    let payer = alloy::signers::local::PrivateKeySigner::random();
+    let channel_id = B256::repeat_byte(0xab);
+    let base = test_channel_state(&channel_id.to_string());
+    let other_payer = crate::protocol::core::PaymentCredential::evm_did(
+        base.chain_id,
+        &Address::repeat_byte(0x99).to_string(),
+    );
+    let cases = [
+        (base.clone(), Some(other_payer), "channel payer"),
+        (
+            ChannelState {
+                chain_id: 1,
+                ..base.clone()
+            },
+            None,
+            "chain_id",
+        ),
+        (
+            ChannelState {
+                escrow_contract: Address::repeat_byte(0x66),
+                ..base.clone()
+            },
+            None,
+            "escrow",
+        ),
+    ];
+    for (state, source, expected) in cases {
+        let store = Arc::new(InMemoryChannelStore::new());
+        store.insert(&channel_id.to_string(), state);
+        let asserter = alloy::providers::mock::Asserter::new();
+        push_mined_transaction(&asserter);
+        let method = mocked_session_method(store, asserter.clone());
+
+        let (request, mut credential) = top_up_credential(
+            &channel_id.to_string(),
+            "5000",
+            signed_call_transaction(
+                &payer,
+                TEST_ESCROW,
+                ITestEscrow::topUpCall::new((channel_id, U256::from(5_000))).abi_encode(),
+            ),
+        );
+        credential.source = source;
+        let err = method
+            .verify_session(&credential, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::CredentialMismatch));
+        assert!(err.message.contains(expected), "{}", err.message);
+        assert_eq!(asserter.read_q().len(), 3, "transaction was broadcast");
+    }
+}
+
+#[tokio::test]
+async fn test_top_up_accepts_source_naming_channel_payer() {
+    use alloy::primitives::U256;
+    use alloy::sol_types::SolCall;
+
+    let payer = alloy::signers::local::PrivateKeySigner::random();
+    let channel_id = B256::repeat_byte(0xab);
+    let state = test_channel_state(&channel_id.to_string());
+    let store = Arc::new(InMemoryChannelStore::new());
+    store.insert(&channel_id.to_string(), state.clone());
+
+    let asserter = alloy::providers::mock::Asserter::new();
+    push_mined_transaction(&asserter);
+    push_on_chain_channel(
+        &asserter,
+        state.payer,
+        state.authorized_signer,
+        state.deposit + 5_000,
+    );
+    let method = mocked_session_method(store.clone(), asserter);
+
+    let (request, mut credential) = top_up_credential(
+        &channel_id.to_string(),
+        "5000",
+        signed_call_transaction(
+            &payer,
+            TEST_ESCROW,
+            ITestEscrow::topUpCall::new((channel_id, U256::from(5_000))).abi_encode(),
+        ),
+    );
+    credential.source = Some(crate::protocol::core::PaymentCredential::evm_did(
+        state.chain_id,
+        &state.payer.to_string(),
+    ));
+    method.verify_session(&credential, &request).await.unwrap();
+    assert_eq!(
+        store
+            .get_channel_sync(&channel_id.to_string())
+            .unwrap()
+            .deposit,
+        state.deposit + 5_000
+    );
+}
