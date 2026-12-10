@@ -3073,6 +3073,125 @@ async fn test_withdrawal_fee_counts_against_client_caps() {
     }
 }
 
+/// A provider paying from Zone 3 whose outbox quotes the fees in `fees` in
+/// turn, then the last one, with the Zone sends it records.
+async fn quoting_provider(fees: &'static [u128]) -> (TempoProvider, Arc<Mutex<Vec<String>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let inner = recording_zone_handler(sent.clone());
+    let quotes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (zone_url, _) = spawn_rpc(Arc::new(move |method, params| {
+        if method == "eth_call" {
+            let quote = quotes.fetch_add(1, Ordering::SeqCst).min(fees.len() - 1);
+            return Ok(json!(format!("{:#066x}", fees[quote])));
+        }
+        inner(method, params)
+    }))
+    .await;
+    let zone = TempoZone::new(zone_url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::ZERO);
+    let (provider, _) = provider_with_zone(zone).await;
+    (provider, sent)
+}
+
+/// Spending limits of `max` atomic units of the charge currency, recording
+/// the amount each authorized payment costs.
+fn fee_limits(max: u128) -> (crate::client::spend::SpendingLimits, Arc<Mutex<Vec<u128>>>) {
+    use crate::client::spend::{AssetLimit, SpendingLimits};
+    let authorized = Arc::new(Mutex::new(Vec::new()));
+    let seen = authorized.clone();
+    let limits = SpendingLimits::new()
+        .max_payment([AssetLimit::new(
+            "eip155:42431",
+            format!("{CURRENCY:#x}"),
+            max,
+        )])
+        .authorize(move |requirement, _| {
+            seen.lock().unwrap().push(requirement.amount);
+            Ok(())
+        });
+    (limits, authorized)
+}
+
+#[tokio::test]
+async fn test_payment_fee_quotes_the_withdrawal_fee_only_for_zone_payments() {
+    let (provider, _) = quoting_provider(&[5]).await;
+    let zone_payment = challenge_with(json!({}), None);
+    assert_eq!(provider.payment_fee(&zone_payment).await.unwrap(), 5);
+    // A charge that does not accept this Zone is paid on Tempo: no fee.
+    let tempo_payment = challenge_with(json!({ "zones": [4] }), None);
+    assert_eq!(provider.payment_fee(&tempo_payment).await.unwrap(), 0);
+    // So is any charge without a Zone configured.
+    let (tempo_url, _) = tempo_rpc(Arc::new(Mutex::new(json!([])))).await;
+    let plain = TempoProvider::new(payer(), tempo_url).unwrap();
+    assert_eq!(plain.payment_fee(&zone_payment).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_spending_limits_count_the_withdrawal_fee() {
+    // The amount fits the limit, but not with the fee of 5: refused before
+    // `authorize` runs or anything is sent.
+    let (provider, sent) = quoting_provider(&[5]).await;
+    let (limits, authorized) = fee_limits(1_000_004);
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let challenge = challenge_with(json!({}), None);
+    let error = limited.pay(&challenge).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("amount 1000005 exceeds the limit of 1000004"),
+        "{error}"
+    );
+    assert!(authorized.lock().unwrap().is_empty());
+    assert!(sent.lock().unwrap().is_empty());
+
+    // With room for the fee, `authorize` sees the amount plus the fee and the
+    // withdrawal is sent.
+    let (provider, sent) = quoting_provider(&[5]).await;
+    let (limits, authorized) = fee_limits(1_000_005);
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let error = limited.pay(&challenge).await.unwrap_err();
+    assert_eq!(pending_challenge_id(error), challenge.id);
+    assert_eq!(*authorized.lock().unwrap(), vec![1_000_005]);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_spending_limits_refuse_a_withdrawal_fee_that_rose_after_it_was_counted() {
+    // Quoted at 5 when the limits checked it, then 7 when the withdrawal is
+    // built: nothing is sent, and the payment can be retried.
+    let (provider, sent) = quoting_provider(&[5, 7]).await;
+    let (limits, authorized) = fee_limits(10_000_000);
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let challenge = challenge_with(json!({}), None);
+    let error = limited.pay(&challenge).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Zone withdrawal fee rose above the one the spending limits approved"),
+        "{error}"
+    );
+    assert_eq!(*authorized.lock().unwrap(), vec![1_000_005]);
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(limited
+        .inner()
+        .zone
+        .as_ref()
+        .unwrap()
+        .pending
+        .lock()
+        .unwrap()
+        .is_empty());
+
+    // A lower fee than counted is paid.
+    let (provider, sent) = quoting_provider(&[7, 5]).await;
+    let (limits, _) = fee_limits(10_000_000);
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let error = limited.pay(&challenge).await.unwrap_err();
+    assert_eq!(pending_challenge_id(error), challenge.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn test_settlement_pending_message_omits_unknown_sender_tag() {
     let challenge = challenge_with(json!({}), None);

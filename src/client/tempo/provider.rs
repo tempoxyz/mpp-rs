@@ -729,6 +729,7 @@ impl TempoProvider {
                         super::zone::ZoneCaps {
                             max_amount: self.max_amount,
                             max_atomic_amount: self.max_atomic_amount,
+                            max_fee: super::zone::fee_limit(),
                         },
                         &self.signer,
                         &self.signing_mode,
@@ -896,6 +897,35 @@ impl PaymentProvider for TempoProvider {
         self.zone
             .as_ref()
             .is_some_and(|zone| zone.resumes(challenge, &self.signer, &self.signing_mode))
+    }
+
+    async fn payment_fee(&self, challenge: &PaymentChallenge) -> Result<u128, MppError> {
+        // Only a Zone withdrawal pays a fee in the charge currency, on top of
+        // the amount.
+        let Some(zone) = &self.zone else {
+            return Ok(0);
+        };
+        let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
+        let challenge_chain_id = {
+            use crate::protocol::methods::tempo::charge::TempoChargeExt;
+            request.chain_id()
+        };
+        // On the chain paying it would sign on, as `pay_from` decides.
+        let (chain_id, _) = self.resolve_chain(challenge_chain_id).await?;
+        match zone.pays(
+            challenge,
+            &request,
+            chain_id,
+            None,
+            &self.signer,
+            &self.signing_mode,
+        ) {
+            Ok(true) => zone.withdrawal_fee().await,
+            // Paid on Tempo, which costs only the amount, or refused when paid.
+            // Under spending limits, a withdrawal started after all is held
+            // to this fee of 0, so it fails closed.
+            Ok(false) | Err(_) => Ok(0),
+        }
     }
 
     fn accept_payment_header(&self) -> Option<String> {
