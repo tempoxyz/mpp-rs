@@ -380,7 +380,15 @@ pub(super) async fn verify_close_authorization<P: Provider<TempoNetwork>>(
         chain_id,
     ) {
         Some(CloseAuthorizer::VoucherSigner) => Ok(true),
-        Some(CloseAuthorizer::Payer) => Ok(get_config_commitment(provider, payer).await?.is_zero()),
+        // At the latest block, as the close flow reads the channel: a
+        // registration still pending must not refuse a valid close.
+        Some(CloseAuthorizer::Payer) => {
+            Ok(
+                get_config_commitment_at(provider, payer, alloy::eips::BlockId::latest())
+                    .await?
+                    .is_zero(),
+            )
+        }
         None => Ok(false),
     }
 }
@@ -407,6 +415,7 @@ alloy::sol! {
 }
 
 pub(super) use crate::protocol::methods::tempo::configurable_account::get_config_commitment;
+use crate::protocol::methods::tempo::configurable_account::get_config_commitment_at;
 
 /// The TIP-1166 opening commitment of an open channel whose open receipt this
 /// server did not see (a reused channel, or state recorded before the field
