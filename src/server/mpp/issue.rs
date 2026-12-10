@@ -655,7 +655,8 @@ where
     /// Pass it to the `*_with_expected_request` verification methods, for
     /// example to validate without accepting payment or to verify a
     /// body-bound challenge. It names the first accepted currency; credentials
-    /// for the other accepted currencies match it too.
+    /// for the other accepted currencies match it too. On a handler that
+    /// sponsors fees, a route that does not carries `feePayer: false`.
     #[cfg(feature = "tempo")]
     pub fn expected_charge_request(
         &self,
@@ -663,9 +664,24 @@ where
         options: crate::server::ChargeOptions<'_>,
     ) -> Result<ChargeRequest> {
         let (currency, _) = self.require_bound_config()?;
-        self.charge_for_currency(amount, currency, &options, false)?
+        let mut request: ChargeRequest = self
+            .charge_for_currency(amount, currency, &options, false)?
             .request
-            .decode()
+            .decode()?;
+        // Verification reads an unset `feePayer` as this handler's default,
+        // so a route that opts out of a sponsoring handler says so.
+        if self.config.fee_payer {
+            if let Some(details) = request
+                .method_details
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+            {
+                details
+                    .entry("feePayer")
+                    .or_insert(serde_json::Value::Bool(false));
+            }
+        }
+        Ok(request)
     }
 
     #[cfg(any(feature = "tempo", feature = "stripe"))]

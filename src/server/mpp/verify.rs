@@ -737,7 +737,19 @@ where
             // must match, as in mppx's `chargeBinding`.
             {
                 use crate::protocol::methods::tempo::charge::TempoChargeExt;
-                if request.fee_payer() && !expected.fee_payer() {
+                // An expected request that leaves `feePayer` unset takes this
+                // handler's default sponsorship, as the challenges it issues
+                // do; an explicit value, including `false`, is used as given.
+                let sets_fee_payer = expected
+                    .method_details
+                    .as_ref()
+                    .is_some_and(|details| details.get("feePayer").is_some());
+                let expected_sponsors = if sets_fee_payer {
+                    expected.fee_payer()
+                } else {
+                    self.config.fee_payer
+                };
+                if request.fee_payer() && !expected_sponsors {
                     return Err(VerificationError::with_code(
                         "Tempo settlement policy mismatch: credential was issued for a fee-sponsored route",
                         crate::protocol::traits::ErrorCode::InvalidChallenge,
@@ -772,8 +784,22 @@ where
                 modes.dedup();
                 Some(modes)
             };
+            // Issuance normalizes with the handler's Zones when the request
+            // leaves them unset, so the expected side does too.
+            let mut expected_with_zones = expected.clone();
+            if !sets_zones {
+                if let Some(zones) = &self.config.zones {
+                    if let Some(details) = expected_with_zones
+                        .method_details
+                        .get_or_insert_with(|| serde_json::json!({}))
+                        .as_object_mut()
+                    {
+                        details.insert("zones".into(), zones.clone());
+                    }
+                }
+            }
             let request_modes = modes(request);
-            if request_modes.is_none() || request_modes != modes(expected) {
+            if request_modes.is_none() || request_modes != modes(&expected_with_zones) {
                 return Err(VerificationError::with_code(
                     "Tempo settlement policy mismatch: credential was issued with different payment modes",
                     crate::protocol::traits::ErrorCode::InvalidChallenge,
