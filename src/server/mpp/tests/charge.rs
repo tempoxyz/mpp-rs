@@ -1079,6 +1079,172 @@ async fn test_zones_bind_credentials_to_the_route() {
     }
 }
 
+/// A credential pays only a route with the settlement policy it was issued
+/// for: one issued for a sponsored route is never accepted where the route
+/// does not sponsor, and the payment modes must match.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_settlement_policy_binds_credentials_to_the_route() {
+    let mpp = success_mpp_from(
+        offers_builder().fee_payer_signer(alloy::signers::local::PrivateKeySigner::random()),
+    );
+    let credential = |fee_payer, supported_modes| {
+        let options = ChargeOptions {
+            fee_payer,
+            supported_modes,
+            ..Default::default()
+        };
+        PaymentCredential::new(
+            mpp.charge_with_options("0.10", options).unwrap()[0].to_echo(),
+            PaymentPayload::hash(format!("0x{}", "ab".repeat(32))),
+        )
+    };
+    let verify = |credential: PaymentCredential, fee_payer, supported_modes| {
+        let options = ChargeOptions {
+            fee_payer,
+            supported_modes,
+            ..Default::default()
+        };
+        let mpp = &mpp;
+        async move {
+            mpp.verify_charge_with_options(&credential, "0.10", options)
+                .await
+        }
+    };
+
+    // The same policy, or a sponsored route taking an unsponsored credential.
+    verify(credential(None, None), None, None).await.unwrap();
+    verify(credential(Some(false), None), Some(false), None)
+        .await
+        .unwrap();
+    verify(credential(Some(false), None), None, None)
+        .await
+        .unwrap();
+    // An omitted list allows both modes, in any order.
+    verify(credential(None, None), None, Some(&["push", "pull"]))
+        .await
+        .unwrap();
+    verify(
+        credential(None, Some(&["pull", "push"])),
+        None,
+        Some(&["push", "pull"]),
+    )
+    .await
+    .unwrap();
+
+    // A route that does not sponsor refuses a credential issued for one that does.
+    let err = verify(credential(None, None), Some(false), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+    assert!(
+        err.message.contains("settlement policy mismatch"),
+        "{}",
+        err.message
+    );
+
+    // An expected request that leaves `feePayer` unset takes the handler's
+    // default sponsorship; an explicit `false` still refuses.
+    let sponsored = credential(None, None);
+    let mut unset = mpp
+        .expected_charge_request("0.10", ChargeOptions::default())
+        .unwrap();
+    let details = unset
+        .method_details
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    details.remove("feePayer");
+    mpp.verify_credential_with_expected_request(&sponsored, &unset)
+        .await
+        .unwrap();
+    let opted_out = mpp
+        .expected_charge_request(
+            "0.10",
+            ChargeOptions {
+                fee_payer: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        opted_out.method_details.as_ref().unwrap()["feePayer"],
+        serde_json::json!(false)
+    );
+    let err = mpp
+        .verify_credential_with_expected_request(&sponsored, &opted_out)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("settlement policy mismatch"),
+        "{}",
+        err.message
+    );
+
+    // Other payment modes are refused either way.
+    for (issued, expected) in [
+        (None, Some(&["pull"][..])),
+        (Some(&["pull"][..]), None),
+        (Some(&["push", "pull"][..]), Some(&["pull"][..])),
+    ] {
+        let err = verify(credential(None, issued), None, expected)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+        assert!(
+            err.message.contains("settlement policy mismatch"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+/// A caller-built server-memo request that leaves Zones unset is normalized
+/// with the handler's Zones on both sides, so its own Credentials verify.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_settlement_policy_applies_handler_zones_to_expected_modes() {
+    use crate::protocol::methods::tempo::zone::Zones;
+
+    let mpp = success_mpp_from(
+        offers_builder()
+            .chain_id(CHAIN_ID)
+            .zones(Zones::ids([3]).unwrap())
+            .fee_payer_signer(alloy::signers::local::PrivateKeySigner::random()),
+    );
+    for details in [
+        serde_json::json!({ "feePayer": true, "memo": format!("0x{}", "ab".repeat(32)) }),
+        serde_json::json!({
+            "feePayer": true,
+            "memo": format!("0x{}", "ab".repeat(32)),
+            "supportedModes": ["pull", "push"],
+        }),
+    ] {
+        let request = ChargeRequest {
+            amount: "1000".into(),
+            currency: crate::protocol::methods::tempo::OUSD.into(),
+            recipient: Some(TEST_RECIPIENT.into()),
+            method_details: Some(details),
+            ..Default::default()
+        };
+        let challenge = mpp
+            .charge_challenge_with_options(&request, None, None)
+            .unwrap();
+        let credential = PaymentCredential::new(
+            challenge.to_echo(),
+            PaymentPayload::zone(
+                format!("0x{}", "ab".repeat(32)),
+                format!("0x{}", "a1".repeat(32)),
+                3,
+            ),
+        );
+        mpp.verify_credential_with_expected_request(&credential, &request)
+            .await
+            .unwrap();
+    }
+}
+
 #[cfg(feature = "tempo")]
 #[tokio::test]
 async fn test_unbound_verification_rejects_withdrawals_from_other_zones() {

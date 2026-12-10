@@ -729,6 +729,82 @@ where
                     crate::protocol::traits::ErrorCode::InvalidChallenge,
                 ));
             }
+
+            // The settlement policy a challenge offers binds the credential
+            // to the route too. A credential issued for a sponsored route is
+            // never co-signed for a route that does not sponsor, as mppx
+            // sponsors only when the route allows it, and the payment modes
+            // must match, as in mppx's `chargeBinding`.
+            {
+                use crate::protocol::methods::tempo::charge::TempoChargeExt;
+                // An expected request that leaves `feePayer` unset takes this
+                // handler's default sponsorship, as the challenges it issues
+                // do; an explicit value, including `false`, is used as given.
+                let sets_fee_payer = expected
+                    .method_details
+                    .as_ref()
+                    .is_some_and(|details| details.get("feePayer").is_some());
+                let expected_sponsors = if sets_fee_payer {
+                    expected.fee_payer()
+                } else {
+                    self.config.fee_payer
+                };
+                if request.fee_payer() && !expected_sponsors {
+                    return Err(VerificationError::with_code(
+                        "Tempo settlement policy mismatch: credential was issued for a fee-sponsored route",
+                        crate::protocol::traits::ErrorCode::InvalidChallenge,
+                    ));
+                }
+            }
+            // Compared as sets, after the normalization issuance applies (a
+            // server memo leaves out `push`); an omitted list allows both.
+            let modes = |request: &ChargeRequest| {
+                let mut request = request.clone();
+                if crate::protocol::methods::tempo::exclude_push_for_server_memo(&mut request)
+                    .is_err()
+                {
+                    return None;
+                }
+                let mut modes: Vec<String> = match request
+                    .method_details
+                    .as_ref()
+                    .and_then(|details| details.get("supportedModes"))
+                {
+                    None | Some(serde_json::Value::Null) => vec!["pull".into(), "push".into()],
+                    Some(serde_json::Value::Array(modes)) => modes
+                        .iter()
+                        .map(|mode| match mode.as_str() {
+                            Some(mode) => mode.to_owned(),
+                            None => mode.to_string(),
+                        })
+                        .collect(),
+                    Some(other) => vec![other.to_string()],
+                };
+                modes.sort_unstable();
+                modes.dedup();
+                Some(modes)
+            };
+            // Issuance normalizes with the handler's Zones when the request
+            // leaves them unset, so the expected side does too.
+            let mut expected_with_zones = expected.clone();
+            if !sets_zones {
+                if let Some(zones) = &self.config.zones {
+                    if let Some(details) = expected_with_zones
+                        .method_details
+                        .get_or_insert_with(|| serde_json::json!({}))
+                        .as_object_mut()
+                    {
+                        details.insert("zones".into(), zones.clone());
+                    }
+                }
+            }
+            let request_modes = modes(request);
+            if request_modes.is_none() || request_modes != modes(&expected_with_zones) {
+                return Err(VerificationError::with_code(
+                    "Tempo settlement policy mismatch: credential was issued with different payment modes",
+                    crate::protocol::traits::ErrorCode::InvalidChallenge,
+                ));
+            }
         }
 
         self.method.validate_expected_request(request, expected)
