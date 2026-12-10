@@ -1382,6 +1382,50 @@ async fn refused_hash_credential_is_not_paid_again() {
     }
 }
 
+/// A hash credential the caller attached itself moved funds before the
+/// server answered: a 402 with a new Challenge is not paid, as in mppx, and
+/// the error carries the attached credential's transaction hash.
+#[tokio::test]
+async fn caller_attached_hash_credential_is_not_paid_again() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let credential = PaymentCredential {
+        challenge: challenge.to_echo(),
+        payload: serde_json::json!({"type": "hash", "hash": "0xattached"}),
+        source: None,
+    };
+    let header = crate::protocol::core::format_authorization(&credential).unwrap();
+    for name in ["Authorization", "Payment-Authorization"] {
+        for via in BOTH {
+            let app = Router::new().route(
+                "/paid",
+                get(|| async { payment_required("charge-0", "charge") }),
+            );
+            let url = spawn_server(app).await;
+            let provider = TestProvider::default();
+            let request = reqwest::Client::new()
+                .get(format!("{url}/paid"))
+                .header(name, header.as_str());
+            let error = via
+                .send(request, &provider, ClientEvents::default())
+                .await
+                .unwrap_err();
+            match error {
+                HttpError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash }) => {
+                    assert_eq!(transaction_hash, "0xattached", "{name} {via:?}");
+                }
+                other => panic!("{name} {via:?}: {other}"),
+            }
+            assert!(provider.paid().is_empty(), "{name} {via:?}");
+        }
+    }
+}
+
 #[test]
 fn session_receipt_spending_is_bounded_by_the_sent_voucher() {
     let challenge = PaymentChallenge::new(
