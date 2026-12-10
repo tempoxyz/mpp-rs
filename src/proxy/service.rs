@@ -294,14 +294,15 @@ fn parse_route_pattern(pattern: &str) -> (Option<String>, String) {
 /// escape or decodes to a `/`, and a `:param` never matches a segment that a URL
 /// parser would rewrite into a different path once the request is forwarded:
 /// dot segments (`.`, `..`, also spelled with `%2e`) and segments containing a
-/// backslash.
+/// backslash. A `:param` matches a segment that decodes to bytes that aren't
+/// UTF-8, such as `caf%E9`; a literal segment never does.
 fn path_matches(pattern: &str, path: &str) -> bool {
     let pat_segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let Some(path_segments) = path
         .split('/')
         .filter(|s| !s.is_empty())
         .map(decode_segment)
-        .collect::<Option<Vec<String>>>()
+        .collect::<Option<Vec<Vec<u8>>>>()
     else {
         return false;
     };
@@ -315,26 +316,26 @@ fn path_matches(pattern: &str, path: &str) -> bool {
         .zip(path_segments.iter())
         .all(|(pat, seg)| {
             if pat.starts_with(':') {
-                !is_dot_segment(seg) && !seg.contains('\\')
+                !is_dot_segment(seg) && !seg.contains(&b'\\')
             } else {
-                *pat == *seg
+                pat.as_bytes() == seg.as_slice()
             }
         })
 }
 
 /// Whether a decoded `segment` is `.` or `..`.
-fn is_dot_segment(segment: &str) -> bool {
-    matches!(segment, "." | "..")
+fn is_dot_segment(segment: &[u8]) -> bool {
+    matches!(segment, b"." | b"..")
 }
 
-/// Percent-decodes one path segment.
+/// Percent-decodes one path segment to bytes.
 ///
-/// Returns `None` for a malformed escape, a segment that isn't UTF-8 once
-/// decoded, or one that decodes to a `/`: an upstream may split it into two
-/// segments, so the proxy can't tell which route it reaches.
-fn decode_segment(segment: &str) -> Option<String> {
+/// Returns `None` for a malformed escape or a segment that decodes to a `/`:
+/// an upstream may split it into two segments, so the proxy can't tell which
+/// route it reaches.
+fn decode_segment(segment: &str) -> Option<Vec<u8>> {
     if !segment.contains('%') {
-        return Some(segment.to_string());
+        return Some(segment.as_bytes().to_vec());
     }
     let bytes = segment.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -353,8 +354,7 @@ fn decode_segment(segment: &str) -> Option<String> {
             i += 1;
         }
     }
-    let decoded = String::from_utf8(decoded).ok()?;
-    (!decoded.contains('/')).then_some(decoded)
+    (!decoded.contains(&b'/')).then_some(decoded)
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,6 +1163,15 @@ mod tests {
             pattern("/news/articles/a%20b").as_deref(),
             Some("/articles/:id")
         );
+        // A `:param` takes an ID that isn't UTF-8 once decoded.
+        assert_eq!(
+            pattern("/news/articles/caf%E9").as_deref(),
+            Some("/articles/:id")
+        );
+        assert_eq!(
+            pattern("/news/articles/%ff/full").as_deref(),
+            Some("/articles/:id/full")
+        );
         for path in [
             "/news/articles/123%2ffull",
             "/news/articles/123%2Ffull",
@@ -1171,7 +1180,7 @@ mod tests {
             "/news/articles/%zz",
             "/news/articles/%2",
             "/news/articles/%+1",
-            "/news/articles/%ff",
+            "/news/%ff/search",
         ] {
             assert_eq!(pattern(path), None, "{path} must not match a route");
         }
