@@ -381,14 +381,19 @@ pub trait PaymentProvider: Clone + Send + Sync {
     /// in atomic units of its `currency`, such as a Zone withdrawal fee, as
     /// mppx's `fee` spending hook. [`LimitedProvider`](crate::client::spend::LimitedProvider)
     /// counts it against its limits and `authorize`, so a provider that
-    /// reports a fee must not then pay more than it. Providers that pay only
-    /// the amount report `0`, the default.
+    /// quotes a fee must not then pay more than it.
+    ///
+    /// `None`, the default, means the provider doesn't quote fees: the
+    /// payment is checked on its amount and paid without a fee cap. A
+    /// provider that pays only the amount may quote `Some(0)`. A provider
+    /// that wraps one paying fees, such as a Zone-enabled
+    /// [`TempoProvider`](crate::client::TempoProvider), should forward this.
     fn payment_fee(
         &self,
         challenge: &PaymentChallenge,
-    ) -> impl Future<Output = Result<u128, MppError>> + Send {
+    ) -> impl Future<Output = Result<Option<u128>, MppError>> + Send {
         let _ = challenge;
-        std::future::ready(Ok(0))
+        std::future::ready(Ok(None))
     }
 
     /// Handle a named server-sent event from a paid response to `url`, such as
@@ -921,13 +926,13 @@ impl PaymentProvider for MultiProvider {
             .is_some_and(|provider| provider.dyn_resumes_payment(challenge))
     }
 
-    async fn payment_fee(&self, challenge: &PaymentChallenge) -> Result<u128, MppError> {
+    async fn payment_fee(&self, challenge: &PaymentChallenge) -> Result<Option<u128>, MppError> {
         // Asks the provider that pays it.
         match self.providers.iter().find(|provider| {
             provider.dyn_supports(challenge.method.as_str(), challenge.intent.as_str())
         }) {
             Some(provider) => provider.dyn_payment_fee(challenge).await,
-            None => Ok(0),
+            None => Ok(None),
         }
     }
 
@@ -1040,7 +1045,7 @@ trait DynPaymentProvider: Send + Sync {
     fn dyn_payment_fee<'a>(
         &'a self,
         challenge: &'a PaymentChallenge,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u128, MppError>> + Send + 'a>>;
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<u128>, MppError>> + Send + 'a>>;
     fn dyn_accept_payment_header(&self) -> Option<String>;
     fn clone_box(&self) -> Box<dyn DynPaymentProvider>;
 }
@@ -1201,7 +1206,7 @@ impl<P: PaymentProvider + 'static> DynPaymentProvider for P {
     fn dyn_payment_fee<'a>(
         &'a self,
         challenge: &'a PaymentChallenge,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u128, MppError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<u128>, MppError>> + Send + 'a>> {
         Box::pin(PaymentProvider::payment_fee(self, challenge))
     }
 

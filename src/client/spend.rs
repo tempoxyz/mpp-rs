@@ -441,16 +441,21 @@ impl<P: PaymentProvider> LimitedProvider<P> {
         // What the payment costs on top of the amount, such as a Zone
         // withdrawal fee, counts too, as mppx's `fee` spending hook.
         let fee = self.inner.payment_fee(challenge).await?;
-        if fee > 0 {
-            requirement.amount = requirement
-                .amount
-                .checked_add(fee)
-                .ok_or_else(|| refusal(challenge, "amount plus fee overflows"))?;
-            self.limits.check_bounds(challenge, &requirement)?;
-        }
+        requirement.amount = requirement
+            .amount
+            .checked_add(fee.unwrap_or(0))
+            .ok_or_else(|| refusal(challenge, "amount plus fee overflows"))?;
+        // Checked again after the quote, which may have taken a while: the
+        // amount plus the fee must fit, and the Challenge must not have
+        // expired meanwhile.
+        self.limits.check_bounds(challenge, &requirement)?;
         self.limits.run_authorize(&requirement, challenge)?;
-        // A fee that rose since it was counted is refused before signing.
-        fee_limited(fee, pay()).await
+        match fee {
+            // A fee that rose since it was counted is refused before signing.
+            Some(fee) => fee_limited(fee, pay()).await,
+            // The wrapped provider doesn't quote fees.
+            None => pay().await,
+        }
     }
 
     /// `challenge` normalized, reusing the last normalization of the same
@@ -687,7 +692,7 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
     fn payment_fee(
         &self,
         challenge: &PaymentChallenge,
-    ) -> impl Future<Output = Result<u128, MppError>> + Send {
+    ) -> impl Future<Output = Result<Option<u128>, MppError>> + Send {
         self.inner.payment_fee(challenge)
     }
 
@@ -944,6 +949,57 @@ mod tests {
         fn resumes_payment(&self, _challenge: &PaymentChallenge) -> bool {
             self.outstanding.load(std::sync::atomic::Ordering::SeqCst)
         }
+    }
+
+    /// Quotes no fee after `delay`, and pays as [`Recording`].
+    #[derive(Clone)]
+    struct SlowQuote {
+        inner: Recording,
+        delay: std::time::Duration,
+    }
+
+    impl PaymentProvider for SlowQuote {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            self.inner.supports(method, intent)
+        }
+
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            self.inner.pay(challenge).await
+        }
+
+        async fn payment_fee(
+            &self,
+            _challenge: &PaymentChallenge,
+        ) -> Result<Option<u128>, MppError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Some(0))
+        }
+    }
+
+    #[tokio::test]
+    async fn limited_provider_refuses_a_challenge_that_expired_while_its_fee_was_quoted() {
+        let inner = Recording::default();
+        let (limits, calls) = counting_authorize();
+        let provider = LimitedProvider::new(
+            SlowQuote {
+                inner: inner.clone(),
+                delay: std::time::Duration::from_millis(1500),
+            },
+            limits,
+        );
+        let mut challenge = charge("999", "USD", "merchant");
+        challenge.expires = Some(
+            (time::OffsetDateTime::now_utc() + time::Duration::seconds(1))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        );
+        let error = provider.pay(&challenge).await.unwrap_err();
+        assert!(
+            error.to_string().contains("challenge has expired"),
+            "{error}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(inner.paid.lock().unwrap().is_empty());
     }
 
     fn context() -> PaymentContext {

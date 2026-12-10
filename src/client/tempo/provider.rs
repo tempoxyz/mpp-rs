@@ -899,11 +899,11 @@ impl PaymentProvider for TempoProvider {
             .is_some_and(|zone| zone.resumes(challenge, &self.signer, &self.signing_mode))
     }
 
-    async fn payment_fee(&self, challenge: &PaymentChallenge) -> Result<u128, MppError> {
+    async fn payment_fee(&self, challenge: &PaymentChallenge) -> Result<Option<u128>, MppError> {
         // Only a Zone withdrawal pays a fee in the charge currency, on top of
         // the amount.
         let Some(zone) = &self.zone else {
-            return Ok(0);
+            return Ok(Some(0));
         };
         let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
         let challenge_chain_id = {
@@ -920,11 +920,15 @@ impl PaymentProvider for TempoProvider {
             &self.signer,
             &self.signing_mode,
         ) {
-            Ok(true) => zone.withdrawal_fee().await,
-            // Paid on Tempo, which costs only the amount, or refused when paid.
-            // Under spending limits, a withdrawal started after all is held
-            // to this fee of 0, so it fails closed.
-            Ok(false) | Err(_) => Ok(0),
+            // Quoted without the request's origin, so a pending withdrawal
+            // for another origin blocks here though it may not when paid:
+            // quote the fee then too, which can only count more than the
+            // payment costs, never less.
+            Ok(true) | Err(_) => zone.withdrawal_fee().await.map(Some),
+            // Paid on Tempo, which costs only the amount. Under spending
+            // limits, a withdrawal started after all is held to this fee of
+            // 0, so it fails closed.
+            Ok(false) => Ok(Some(0)),
         }
     }
 

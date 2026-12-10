@@ -3117,14 +3117,71 @@ fn fee_limits(max: u128) -> (crate::client::spend::SpendingLimits, Arc<Mutex<Vec
 async fn test_payment_fee_quotes_the_withdrawal_fee_only_for_zone_payments() {
     let (provider, _) = quoting_provider(&[5]).await;
     let zone_payment = challenge_with(json!({}), None);
-    assert_eq!(provider.payment_fee(&zone_payment).await.unwrap(), 5);
+    assert_eq!(provider.payment_fee(&zone_payment).await.unwrap(), Some(5));
     // A charge that does not accept this Zone is paid on Tempo: no fee.
     let tempo_payment = challenge_with(json!({ "zones": [4] }), None);
-    assert_eq!(provider.payment_fee(&tempo_payment).await.unwrap(), 0);
+    assert_eq!(provider.payment_fee(&tempo_payment).await.unwrap(), Some(0));
     // So is any charge without a Zone configured.
     let (tempo_url, _) = tempo_rpc(Arc::new(Mutex::new(json!([])))).await;
     let plain = TempoProvider::new(payer(), tempo_url).unwrap();
-    assert_eq!(plain.payment_fee(&zone_payment).await.unwrap(), 0);
+    assert_eq!(plain.payment_fee(&zone_payment).await.unwrap(), Some(0));
+}
+
+#[tokio::test]
+async fn test_spending_limits_count_the_fee_for_a_payment_another_origin_blocks_without_context() {
+    // A withdrawal to the recipient from one origin is still settling.
+    let (provider, sent) = quoting_provider(&[5]).await;
+    let (limits, authorized) = fee_limits(10_000_000);
+    let limited = crate::client::spend::LimitedProvider::new(provider, limits);
+    let first = challenge_with(json!({}), expires_in(600));
+    let error = limited
+        .pay_with_context(&first, context_for("https://api.example.com/paid"))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), first.id);
+
+    // Other terms to the same recipient from another origin are paid anew:
+    // the fee is quoted though the pending withdrawal blocks the quote,
+    // which has no origin, and the withdrawal is sent under that fee.
+    let mut other = same_terms(json!({}), "zone-challenge-2");
+    let mut request = other.request.decode_value().unwrap();
+    request["amount"] = json!("2000000");
+    other.request = Base64UrlJson::from_value(&request).unwrap();
+    let error = limited
+        .pay_with_context(&other, context_for("https://other.example.com/paid"))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), other.id);
+    assert_eq!(*authorized.lock().unwrap(), vec![1_000_005, 2_000_005]);
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_spending_limits_pay_a_zone_withdrawal_through_a_wrapper_that_quotes_no_fee() {
+    /// Forwards payments, but not `payment_fee`.
+    #[derive(Clone)]
+    struct Wrapper(TempoProvider);
+
+    impl PaymentProvider for Wrapper {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            self.0.supports(method, intent)
+        }
+
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            self.0.pay(challenge).await
+        }
+    }
+
+    // Checked on the amount alone, and the withdrawal pays the fee it is
+    // quoted when built.
+    let (provider, sent) = quoting_provider(&[5]).await;
+    let (limits, authorized) = fee_limits(1_000_000);
+    let limited = crate::client::spend::LimitedProvider::new(Wrapper(provider), limits);
+    let challenge = challenge_with(json!({}), None);
+    let error = limited.pay(&challenge).await.unwrap_err();
+    assert_eq!(pending_challenge_id(error), challenge.id);
+    assert_eq!(*authorized.lock().unwrap(), vec![1_000_000]);
+    assert_eq!(sent.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
