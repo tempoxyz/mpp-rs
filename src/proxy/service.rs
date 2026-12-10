@@ -291,8 +291,10 @@ fn parse_route_pattern(pattern: &str) -> (Option<String>, String) {
 /// `/v1/customers/cus_123`). A literal segment is compared with the segment as
 /// it is forwarded upstream, with escapes of unreserved characters decoded (see
 /// [`normalize_unreserved`]), so `/v1/customers/%73earch` matches
-/// `/v1/customers/search` but `/v1/models/gpt%3Ainfo` does not match
-/// `/v1/models/gpt:info`: a raw-path upstream wouldn't route it there either.
+/// `/v1/customers/search`. A segment that matches a literal only once fully
+/// decoded, such as `gpt%3Ainfo` for `gpt:info`, reaches that route on an
+/// upstream that decodes paths but not on one that routes on the raw path, so
+/// a path that would match a route that way matches no route at all.
 /// A path never matches when a segment has a malformed escape or decodes to a
 /// `/`, and a `:param` never matches a segment that a URL parser would rewrite
 /// into a different path once the request is forwarded: dot segments (`.`,
@@ -301,7 +303,9 @@ fn parse_route_pattern(pattern: &str) -> (Option<String>, String) {
 /// aren't UTF-8, such as `%FF`.
 #[cfg(test)]
 fn path_matches(pattern: &str, path: &str) -> bool {
-    decode_path(path).is_some_and(|segments| segments_match(pattern, &segments))
+    decode_path(path)
+        .and_then(|segments| segments_match(pattern, &segments))
+        .unwrap_or(false)
 }
 
 /// One request path segment, in the two forms route matching reads.
@@ -327,21 +331,29 @@ fn decode_path(path: &str) -> Option<Vec<PathSegment>> {
         .collect()
 }
 
-/// Whether the decoded `path_segments` match a route pattern path, as
-/// [`path_matches`] describes.
-fn segments_match(pattern: &str, path_segments: &[PathSegment]) -> bool {
+/// Whether `path_segments` match a route pattern path, as [`path_matches`]
+/// describes: `None` when the route an upstream serves for them depends on
+/// whether it decodes the path, so matching must stop and refuse the path.
+fn segments_match(pattern: &str, path_segments: &[PathSegment]) -> Option<bool> {
     let pat_segments = pattern.split('/').filter(|s| !s.is_empty());
     if pat_segments.clone().count() != path_segments.len() {
-        return false;
+        return Some(false);
     }
 
-    pat_segments.zip(path_segments.iter()).all(|(pat, seg)| {
+    let mut decoded_only = false;
+    for (pat, seg) in pat_segments.zip(path_segments.iter()) {
         if pat.starts_with(':') {
-            !is_dot_segment(&seg.decoded) && !seg.decoded.contains(&b'\\')
-        } else {
-            pat == seg.forwarded
+            if is_dot_segment(&seg.decoded) || seg.decoded.contains(&b'\\') {
+                return Some(false);
+            }
+        } else if pat != seg.forwarded {
+            if pat.as_bytes() != seg.decoded.as_slice() {
+                return Some(false);
+            }
+            decoded_only = true;
         }
-    })
+    }
+    (!decoded_only).then_some(true)
 }
 
 /// Whether a decoded `segment` is `.` or `..`.
@@ -507,12 +519,18 @@ impl ProxyConfig {
             .iter()
             .find(|service| service.id == service_id)?;
         let segments = decode_path(&upstream_path)?;
-        let route = service.routes.iter().find(|route| {
-            matches!(
-                &route.endpoint,
+        let mut route = None;
+        for candidate in &service.routes {
+            if matches!(
+                &candidate.endpoint,
                 Endpoint::Paid(endpoint) if endpoint.intent.eq_ignore_ascii_case("session")
-            ) && segments_match(&route.path, &segments)
-        })?;
+            ) && segments_match(&candidate.path, &segments)?
+            {
+                route = Some(candidate);
+                break;
+            }
+        }
+        let route = route?;
 
         Some(ParsedRoute {
             service,
@@ -598,14 +616,18 @@ fn parse_path(path: &str) -> Option<(String, String)> {
 /// Match a request against routes by method + path.
 fn match_route<'a>(routes: &'a [Route], method: &str, path: &str) -> Option<&'a Route> {
     let segments = decode_path(path)?;
-    routes.iter().find(|r| {
-        if let Some(ref m) = r.method {
-            if !m.eq_ignore_ascii_case(method) {
-                return false;
-            }
+    for r in routes {
+        if r.method
+            .as_ref()
+            .is_some_and(|m| !m.eq_ignore_ascii_case(method))
+        {
+            continue;
         }
-        segments_match(&r.path, &segments)
-    })
+        if segments_match(&r.path, &segments)? {
+            return Some(r);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,12 +1244,15 @@ mod tests {
             parsed("/news/articles/%7E%61-%5F.%30"),
             ("/articles/:id".into(), "/articles/~a-_.0".into())
         );
-        // Other escapes are forwarded as sent, and so don't match a literal
-        // route a raw-path upstream wouldn't route them to.
-        assert_eq!(
-            parsed("/news/articles/%73earch%3Ainfo"),
-            ("/articles/:id".into(), "/articles/search%3Ainfo".into())
-        );
+        // Other escapes are forwarded as sent. One that matches a literal
+        // route only once decoded reaches it on an upstream that decodes
+        // paths, but `:id` on one that routes on the raw path: no route.
+        for path in [
+            "/news/articles/%73earch%3Ainfo",
+            "/news/articles/search%3ainfo",
+        ] {
+            assert!(config.match_route("GET", path).is_none(), "{path}");
+        }
         assert_eq!(
             parsed("/news/articles/search:info"),
             (
