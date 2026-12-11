@@ -2628,8 +2628,7 @@ impl TempoSessionProvider {
         {
             return Ok(true);
         }
-        let _store_lease = self.acquire_store_lease(&key, challenge).await?;
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
+        let (_store_lease, _process_lease) = self.acquire_payment_leases(&key, challenge).await?;
         if self
             .channels
             .lock()
@@ -3072,8 +3071,7 @@ impl TempoSessionProvider {
         self.bind_origin(url)?;
         ensure_redirect_safe_credential_header(challenge)?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let _store_lease = self.acquire_store_lease(&key, challenge).await?;
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
+        let (_store_lease, _process_lease) = self.acquire_payment_leases(&key, challenge).await?;
         let _funding = self.acquire_funding_lock(&key, challenge).await?;
         self.top_up_with_lease(
             client,
@@ -3668,8 +3666,8 @@ impl TempoSessionProvider {
             self.bind_origin(url)?;
             ensure_redirect_safe_credential_header(challenge)?;
             let (key, _) = self.expected_channel_key(challenge)?;
-            let _store_lease = self.acquire_store_lease(&key, challenge).await?;
-            let _process_lease = self.acquire_payment_lock(challenge).await?;
+            let (_store_lease, _process_lease) =
+                self.acquire_payment_leases(&key, challenge).await?;
             let _funding = self.acquire_funding_lock(&key, challenge).await?;
             // Another request may have funded the channel while this waited.
             let deposit = self
@@ -4125,17 +4123,9 @@ impl TempoSessionProvider {
         &self,
         key: &str,
     ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
-        tokio::time::timeout(self.management_timeout, async {
-            let store = self
-                .channel_store
-                .acquire(key)
-                .await
-                .map_err(Self::store_error)?;
-            let process = self.payment_lock.clone().lock_owned().await;
-            Ok((store, process))
-        })
-        .await
-        .map_err(|_| MppError::Http("timed out waiting to close session channel".into()))?
+        tokio::time::timeout(self.management_timeout, self.acquire_leases(key))
+            .await
+            .map_err(|_| MppError::Http("timed out waiting to close session channel".into()))?
     }
 
     /// Close the payment channel and settle on-chain.
@@ -4378,8 +4368,7 @@ impl TempoSessionProvider {
         challenge.validate_for_session(crate::protocol::methods::tempo::METHOD_NAME)?;
         self.check_policy(challenge)?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let store_lease = self.acquire_store_lease(&key, challenge).await?;
-        let process_lease = self.acquire_payment_lock(challenge).await?;
+        let (store_lease, process_lease) = self.acquire_payment_leases(&key, challenge).await?;
         let credential = self.payment_credential_inner(challenge, top_up).await?;
         self.pending_payment_leases.lock().unwrap().insert(
             challenge.id.clone(),
@@ -4394,9 +4383,47 @@ impl TempoSessionProvider {
         Ok(credential)
     }
 
-    /// Always lease the scope before taking the process lock. A background
-    /// top-up holds its lease across the POST, so a waiter must not serialize
-    /// payments on unrelated channels while that POST is outstanding.
+    /// Never wait for one lease while holding the other. A background top-up
+    /// can own the scope while a different channel owns the process lock.
+    async fn acquire_leases(
+        &self,
+        key: &str,
+    ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
+        loop {
+            let store = self
+                .channel_store
+                .acquire(key)
+                .await
+                .map_err(Self::store_error)?;
+            if let Ok(process) = self.payment_lock.clone().try_lock_owned() {
+                return Ok((store, process));
+            }
+            drop(store);
+            // Wait for progress rather than spinning, then check both again.
+            drop(self.payment_lock.lock().await);
+            // Let the mutex hand off to queued waiters before trying again.
+            // Otherwise two waiters can keep rejoining each other's queue.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    async fn acquire_payment_leases(
+        &self,
+        key: &str,
+        challenge: &PaymentChallenge,
+    ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
+        let leases = self.acquire_leases(key);
+        let Some(expires) = challenge.expires_at() else {
+            return leases.await;
+        };
+        let remaining = (expires - time::OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or_default();
+        tokio::time::timeout(remaining, leases)
+            .await
+            .map_err(|_| MppError::PaymentExpired(challenge.expires.clone()))?
+    }
+
     async fn acquire_store_lease(
         &self,
         key: &str,
@@ -8717,6 +8744,44 @@ mod tests {
         assert_eq!(posted[0].1["action"], "topUp");
         let deposit = provider.channels().values().next().unwrap().deposit;
         assert!((1_500..=2_000).contains(&deposit), "{deposit}");
+    }
+
+    #[tokio::test]
+    async fn queued_payments_on_distinct_scopes_both_progress() {
+        let provider = make_test_provider();
+        let process = provider.payment_lock.lock().await;
+        let provider = &provider;
+        let acquire = |key| async move {
+            drop(provider.acquire_leases(key).await.unwrap());
+        };
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(process);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(acquire("first"), acquire("second"), release);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_payment_does_not_reserve_an_idle_store_scope() {
+        let provider = make_test_provider();
+        let process = provider.payment_lock.lock().await;
+        let payment = provider.acquire_leases("idle");
+        tokio::pin!(payment);
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, &mut payment).await.is_err());
+        let other = tokio::time::timeout(wait, provider.channel_store.acquire("idle"))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(process);
+        assert!(tokio::time::timeout(wait, &mut payment).await.is_err());
+        assert!(provider.payment_lock.try_lock().is_ok());
+        drop(other);
+        assert!(tokio::time::timeout(wait, payment).await.unwrap().is_ok());
     }
 
     #[tokio::test]
