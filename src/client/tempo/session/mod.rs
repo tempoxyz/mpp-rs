@@ -2628,12 +2628,8 @@ impl TempoSessionProvider {
         {
             return Ok(true);
         }
+        let _store_lease = self.acquire_store_lease(&key, challenge).await?;
         let _process_lease = self.acquire_payment_lock(challenge).await?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&key)
-            .await
-            .map_err(Self::store_error)?;
         if self
             .channels
             .lock()
@@ -3075,13 +3071,9 @@ impl TempoSessionProvider {
         self.check_policy(challenge)?;
         self.bind_origin(url)?;
         ensure_redirect_safe_credential_header(challenge)?;
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&key)
-            .await
-            .map_err(Self::store_error)?;
+        let _store_lease = self.acquire_store_lease(&key, challenge).await?;
+        let _process_lease = self.acquire_payment_lock(challenge).await?;
         let _funding = self.acquire_funding_lock(&key, challenge).await?;
         self.top_up_with_lease(
             client,
@@ -3191,11 +3183,7 @@ impl TempoSessionProvider {
         let Some(key) = key else {
             return Ok(());
         };
-        let _store_lease = self
-            .channel_store
-            .acquire(&key)
-            .await
-            .map_err(Self::store_error)?;
+        let _store_lease = self.acquire_store_lease(&key, challenge).await?;
         let _funding = self.acquire_funding_lock(&key, challenge).await?;
         let Some(mut entry) = self.channels.lock().unwrap().get(&key).cloned() else {
             return Ok(());
@@ -3679,13 +3667,9 @@ impl TempoSessionProvider {
         {
             self.bind_origin(url)?;
             ensure_redirect_safe_credential_header(challenge)?;
-            let _process_lease = self.acquire_payment_lock(challenge).await?;
             let (key, _) = self.expected_channel_key(challenge)?;
-            let _store_lease = self
-                .channel_store
-                .acquire(&key)
-                .await
-                .map_err(Self::store_error)?;
+            let _store_lease = self.acquire_store_lease(&key, challenge).await?;
+            let _process_lease = self.acquire_payment_lock(challenge).await?;
             let _funding = self.acquire_funding_lock(&key, challenge).await?;
             // Another request may have funded the channel while this waited.
             let deposit = self
@@ -4182,13 +4166,9 @@ impl TempoSessionProvider {
             }
         }
 
-        let _process_lease = self.acquire_payment_lock(&challenge).await?;
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&expected_key)
-            .await
-            .map_err(Self::store_error)?;
+        let _store_lease = self.acquire_store_lease(&expected_key, &challenge).await?;
+        let _process_lease = self.acquire_payment_lock(&challenge).await?;
         let entry = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -4267,13 +4247,9 @@ impl TempoSessionProvider {
         let Some(challenge) = self.last_challenge.lock().unwrap().clone() else {
             return Ok(None);
         };
-        let _process_lease = self.acquire_payment_lock(&challenge).await?;
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&expected_key)
-            .await
-            .map_err(Self::store_error)?;
+        let _store_lease = self.acquire_store_lease(&expected_key, &challenge).await?;
+        let _process_lease = self.acquire_payment_lock(&challenge).await?;
         let entry = self
             .channels
             .lock()
@@ -4384,13 +4360,9 @@ impl TempoSessionProvider {
     ) -> Result<PaymentCredential, MppError> {
         challenge.validate_for_session(crate::protocol::methods::tempo::METHOD_NAME)?;
         self.check_policy(challenge)?;
-        let process_lease = self.acquire_payment_lock(challenge).await?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let store_lease = self
-            .channel_store
-            .acquire(&key)
-            .await
-            .map_err(Self::store_error)?;
+        let store_lease = self.acquire_store_lease(&key, challenge).await?;
+        let process_lease = self.acquire_payment_lock(challenge).await?;
         let credential = self.payment_credential_inner(challenge, top_up).await?;
         self.pending_payment_leases.lock().unwrap().insert(
             challenge.id.clone(),
@@ -4403,6 +4375,27 @@ impl TempoSessionProvider {
             },
         );
         Ok(credential)
+    }
+
+    /// Always lease the scope before taking the process lock. A background
+    /// top-up holds its lease across the POST, so a waiter must not serialize
+    /// payments on unrelated channels while that POST is outstanding.
+    async fn acquire_store_lease(
+        &self,
+        key: &str,
+        challenge: &PaymentChallenge,
+    ) -> Result<Box<dyn ChannelStoreLease>, MppError> {
+        let lease = self.channel_store.acquire(key);
+        let Some(expires) = challenge.expires_at() else {
+            return lease.await.map_err(Self::store_error);
+        };
+        let remaining = (expires - time::OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or_default();
+        tokio::time::timeout(remaining, lease)
+            .await
+            .map_err(|_| MppError::PaymentExpired(challenge.expires.clone()))?
+            .map_err(Self::store_error)
     }
 
     /// Waits for the payment lock, but not past the challenge's expiry: an
@@ -8736,7 +8729,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(provider.payment_lock.try_lock().is_ok());
+        // A foreground request queued on the same lease must leave other
+        // channels free to take the process lock as well.
+        {
+            let foreground = provider.payment_credential(&challenge, None);
+            tokio::pin!(foreground);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut foreground)
+                    .await
+                    .is_err()
+            );
+            assert!(provider.payment_lock.try_lock().is_ok());
+        }
         let mut entry = provider.channels.lock().unwrap().get(&key).unwrap().clone();
         entry.deposit = 2_000;
         provider.persist_channel(&entry).await.unwrap();
