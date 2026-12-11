@@ -389,12 +389,15 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
             .await
             .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?
             .to_bytes();
+        let caller_preferences = parts.headers.contains_key("accept-payment");
         strip_hop_by_hop(&mut parts.headers);
+        // A Connection nomination may remove the caller's local payment policy.
+        let stripped_policy = caller_preferences && !parts.headers.contains_key("accept-payment");
         parts.headers.remove(HOST);
         let mut forwarded = reqwest::Request::new(parts.method, url.clone());
         *forwarded.headers_mut() = parts.headers;
         *forwarded.body_mut() = Some(body.into());
-        let provider = match self.policy.allows(&url) {
+        let provider = match !stripped_policy && self.policy.allows(&url) {
             true => Some(
                 self.provider(&url)
                     .map_err(|error| (StatusCode::BAD_GATEWAY, error))?,
@@ -429,18 +432,30 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
+        let channel = response
+            .extensions()
+            .get::<super::flow::PaidChannel>()
+            .cloned();
         let mut response = Response::<reqwest::Body>::from(response);
         strip_hop_by_hop(response.headers_mut());
         *response.version_mut() = parts.version;
-        Ok(match provider.filter(|_| stream) {
-            Some(provider) => response.map(|body| self.answer_events(body, provider, url)),
+        Ok(match provider.filter(|_| stream).zip(channel) {
+            Some((provider, channel)) => {
+                response.map(|body| self.answer_events(body, provider, url, channel))
+            }
             None => response.map(|body| body.map_err(Into::into).boxed_unsync()),
         })
     }
 
     /// Passes a paid event stream through unchanged while the provider answers
     /// its payment events, such as an mppx session's `payment-need-voucher`.
-    fn answer_events(&self, body: reqwest::Body, provider: P, url: Url) -> Body {
+    fn answer_events(
+        &self,
+        body: reqwest::Body,
+        provider: P,
+        url: Url,
+        channel: super::flow::PaidChannel,
+    ) -> Body {
         let (client, events) = (self.client.clone(), self.events.clone());
         let mut stream = ServerSentEvents::default();
         body.map_frame(move |frame| {
@@ -449,6 +464,9 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
                 .map(|data| stream.push(data))
                 .unwrap_or_default()
             {
+                if !matches_channel(&data, &channel.0) {
+                    continue;
+                }
                 let Some(work) = provider.stream_event(&client, url.as_str(), &name, &data) else {
                     continue;
                 };
@@ -576,6 +594,23 @@ impl ServerSentEvents {
         }
         events
     }
+}
+
+fn matches_channel(data: &str, expected: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data).is_ok_and(|event| {
+        event
+            .get("channelId")
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| id.eq_ignore_ascii_case(expected))
+    })
+}
+
+#[test]
+fn stream_events_must_match_the_paid_channel() {
+    assert!(matches_channel(r#"{"channelId":"0xAB"}"#, "0xab"));
+    assert!(!matches_channel(r#"{"channelId":"0xCD"}"#, "0xab"));
+    assert!(!matches_channel("{}", "0xab"));
+    assert!(!matches_channel("not json", "0xab"));
 }
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
