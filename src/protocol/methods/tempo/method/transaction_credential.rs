@@ -842,7 +842,12 @@ where
                 (cosigned, fee_payer)
             } else if let Some(fee_payer_signer) = &self.fee_payer_signer {
                 let fee_token = self
-                    .resolve_fee_payer_fee_token(expected_chain_id, fee_payer_signer.address())
+                    .resolve_fee_payer_fee_token(
+                        expected_chain_id,
+                        fee_payer_signer.address(),
+                        signed.tx().gas_limit,
+                        signed.tx().max_fee_per_gas,
+                    )
                     .await?;
                 let cosigned = self
                     .cosign_fee_payer_transaction(&tx_bytes, fee_payer_signer.as_ref(), fee_token)

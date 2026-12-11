@@ -347,8 +347,8 @@ where
 
     /// Replace the default sponsor fee-token allowlist.
     ///
-    /// By default, fee-payer co-signing accepts pathUSD and the known default
-    /// currency for the transaction chain ID (see
+    /// By default, fee-payer co-signing accepts OUSD, the known default
+    /// currency for the transaction chain ID and pathUSD (see
     /// [`FeePayerPolicy::default_allowed_fee_tokens`]). Use this to restrict
     /// or widen the accepted fee tokens for a server.
     pub fn with_fee_payer_allowed_fee_tokens(mut self, allowed_fee_tokens: Vec<Address>) -> Self {

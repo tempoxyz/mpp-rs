@@ -142,7 +142,7 @@ pub(super) async fn apply_funding(
 /// Funds a charge like [`apply_funding`] and returns the token the payer spends (MACH through
 /// the machine-token swapper, the autoswap input token, or the charge currency) and the gas
 /// token autoswap implies ([`AutoswapConfig::fee_token_for`]): the swap's input token, or
-/// `None` so the charge currency pays its own gas when no swap was needed. Never OUSD.
+/// `None` so the charge currency pays its own gas when no swap was needed.
 pub(super) async fn fund(
     charge: TempoCharge,
     autoswap: Option<&AutoswapConfig>,
@@ -510,18 +510,17 @@ impl TempoProvider {
     /// Enable autoswap: if the client doesn't hold enough of the challenge
     /// currency, automatically swap via the Tempo Stablecoin DEX before
     /// paying, from `config.token_in` or, unless `config.fallback` is off,
-    /// the first of pathUSD, USDC.e and OUSD the client holds, as mppx does.
+    /// the first of OUSD, USDC.e and pathUSD the client holds, as mppx does.
     ///
     /// The swap and payment execute atomically in a single AA transaction.
-    /// Gas is paid in the swap's input token, or `config.token_in` when that
-    /// is OUSD, which cannot pay fees.
+    /// Gas is paid in the swap's input token.
     ///
     /// # Example
     ///
     /// ```ignore
     /// use mpp::client::tempo::autoswap::AutoswapConfig;
     ///
-    /// // pathUSD, USDC.e, then OUSD with 1% slippage (mppx's `autoSwap: true`).
+    /// // OUSD, USDC.e, then pathUSD with 1% slippage (mppx's `autoSwap: true`).
     /// let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")?
     ///     .with_autoswap(AutoswapConfig::default());
     ///
@@ -1131,13 +1130,13 @@ mod tests {
 
         assert_eq!(provider.fee_token(), Some(token_in));
 
-        // OUSD cannot pay fees, so it is never the gas token.
+        // OUSD pays fees like any other USD stablecoin.
         let signer = alloy::signers::local::PrivateKeySigner::random();
         let ousd = crate::protocol::methods::tempo::OUSD.parse().unwrap();
         let provider = TempoProvider::new(signer, "https://rpc.example.com")
             .unwrap()
             .with_autoswap(AutoswapConfig::new(ousd, 100));
-        assert_eq!(provider.fee_token(), None);
+        assert_eq!(provider.fee_token(), Some(ousd));
     }
 
     #[test]

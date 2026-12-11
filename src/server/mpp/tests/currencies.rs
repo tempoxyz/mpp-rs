@@ -628,7 +628,7 @@ async fn test_charges_with_body_bind_every_offer() {
 
 #[cfg(feature = "tempo")]
 #[test]
-fn test_fee_payer_allowed_fee_token_defaults_match_mppx() {
+fn test_fee_payer_allowed_fee_token_defaults_prefer_ousd() {
     use crate::protocol::methods::tempo::{MODERATO_CHAIN_ID, OUSD, PATH_USD, USDC};
 
     let usdc: Address = USDC.parse().unwrap();
@@ -636,20 +636,18 @@ fn test_fee_payer_allowed_fee_token_defaults_match_mppx() {
     let ousd: Address = OUSD.parse().unwrap();
     assert_eq!(
         FeePayerPolicy::default_allowed_fee_tokens(CHAIN_ID),
-        vec![path_usd, usdc]
+        vec![ousd, usdc, path_usd]
     );
     assert_eq!(
         FeePayerPolicy::default_allowed_fee_tokens(MODERATO_CHAIN_ID),
-        vec![path_usd]
+        vec![ousd, path_usd]
     );
+    // Unknown chains may not have OUSD deployed.
     assert_eq!(
         FeePayerPolicy::default_allowed_fee_tokens(31337),
         vec![path_usd]
     );
-    // OUSD is accepted as a charge currency but never as a default fee token.
-    for chain_id in [CHAIN_ID, MODERATO_CHAIN_ID, 31337] {
-        assert!(!FeePayerPolicy::default_allows_fee_token(chain_id, ousd));
-    }
+    assert!(!FeePayerPolicy::default_allows_fee_token(31337, ousd));
     // The single-value network defaults are untouched.
     assert_eq!(DEFAULT_CURRENCY_MAINNET, USDC);
     assert_eq!(DEFAULT_CURRENCY_TESTNET, PATH_USD);

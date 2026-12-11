@@ -706,7 +706,7 @@ impl TempoSessionProvider {
     /// Enable atomic stablecoin swaps before native session opens and top-ups.
     ///
     /// The swap comes from `config.token_in` or, unless `config.fallback` is
-    /// off, the first of pathUSD, USDC.e and OUSD the payer holds, as mppx does.
+    /// off, the first of OUSD, USDC.e and pathUSD the payer holds, as mppx does.
     pub fn with_autoswap(mut self, config: AutoswapConfig) -> Self {
         self.autoswap = Some(config);
         self
@@ -719,10 +719,10 @@ impl TempoSessionProvider {
 
     /// Pay gas for unsponsored channel opens and top-ups in `token`.
     ///
-    /// Without it, gas is paid in the autoswap `token_in` (unless it is
-    /// OUSD, which cannot pay fees), or else in the session currency. A recipient-restricted currency such as MACH cannot
-    /// pay its own gas, so a MACH session without fee sponsorship needs a
-    /// separate fee token.
+    /// Without it, gas is paid in the token an autoswap spends, or else in
+    /// the session currency. A recipient-restricted currency such as MACH
+    /// cannot pay its own gas, so a MACH session without fee sponsorship needs
+    /// a separate fee token.
     pub fn with_fee_token(mut self, token: Address) -> Self {
         self.fee_token = Some(token);
         self
@@ -5519,13 +5519,13 @@ mod tests {
             calls: Vec::new(),
         };
         assert_eq!(provider.fee_token(currency, Some(&route)), usdc);
-        // An OUSD swap never pays gas in OUSD.
+        // An OUSD swap pays gas in OUSD.
         let ousd: Address = crate::protocol::methods::tempo::OUSD.parse().unwrap();
         let ousd_route = AutoswapRoute {
             token_in: ousd,
             calls: Vec::new(),
         };
-        assert_eq!(provider.fee_token(currency, Some(&ousd_route)), swap_token);
+        assert_eq!(provider.fee_token(currency, Some(&ousd_route)), ousd);
         let fee_token = Address::repeat_byte(0x55);
         assert_eq!(
             provider
