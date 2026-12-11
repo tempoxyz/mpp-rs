@@ -2911,7 +2911,7 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
         waiters: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: std::sync::atomic::AtomicBool::new(true),
-        sent_transaction: std::sync::OnceLock::from(hash),
+        sent_transaction: std::sync::OnceLock::from(signed_withdrawal(hash)),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
     });
@@ -3757,6 +3757,37 @@ async fn test_sent_unresolved_withdrawal_stays_pending_past_expiry_until_reconci
     );
 }
 
+fn signed_withdrawal(hash: B256) -> SignedWithdrawal {
+    SignedWithdrawal {
+        hash,
+        sender: payer().address(),
+        token: CURRENCY,
+        recipient: MERCHANT,
+        amount: 1_000_000,
+        memo: B256::ZERO,
+    }
+}
+
+#[tokio::test]
+async fn recovered_receipt_uses_the_signed_withdrawals_event_without_block_state() {
+    let (provider, sent, _) = resumable_provider().await;
+    let _ = provider
+        .pay(&challenge_with(json!({}), None))
+        .await
+        .unwrap_err();
+    let raw = sent.lock().unwrap()[0].clone();
+    let mut receipt = zone_receipt(&raw, "0x1", json!([withdrawal_requested_log(&raw)]));
+    receipt.as_object_mut().unwrap().remove("blockHash");
+    let mut signed = signed_withdrawal(tx_hash(&raw));
+    signed.memo = withdrawal_requested(&receipt).unwrap().memo;
+    assert_eq!(
+        signed.included(&receipt).unwrap().sender_tags,
+        Some(vec![sent_sender_tag(&sent)])
+    );
+    signed.amount += 1;
+    assert!(signed.included(&receipt).is_none());
+}
+
 #[tokio::test]
 async fn expired_unknown_send_requires_a_matching_revert_to_retry() {
     let hash = B256::repeat_byte(42);
@@ -3774,7 +3805,7 @@ async fn expired_unknown_send_requires_a_matching_revert_to_retry() {
     let mut entry = insert_withdrawal_with(&provider, &expired, "https://api.example.com", None);
     let (key, _) = zone.pending.lock().unwrap().drain().next().unwrap();
     let inner = Arc::get_mut(&mut entry).unwrap();
-    inner.sent_transaction.set(hash).unwrap();
+    inner.sent_transaction.set(signed_withdrawal(hash)).unwrap();
     inner.request = OnceCell::new_with(Some(Err(WithdrawalFailure::OutcomeUnknown(format!(
         "{hash:#x}"
     )))));
@@ -3782,17 +3813,8 @@ async fn expired_unknown_send_requires_a_matching_revert_to_retry() {
         .lock()
         .unwrap()
         .insert(key.clone(), entry.clone());
-    let reconcile = || {
-        zone.reconcile_expired_entry(
-            &key,
-            &entry,
-            3,
-            false,
-            true,
-            payer().address(),
-            &zone.rpc_provider,
-        )
-    };
+    let reconcile =
+        || zone.reconcile_expired_entry(&key, &entry, 3, false, true, &zone.rpc_provider);
     assert!(matches!(
         reconcile().await,
         Err(MppError::PaymentOutcomeUnknown { .. })

@@ -181,10 +181,10 @@ struct PendingWithdrawal {
     /// being or was sent: only then may a payment that only resumes join it.
     /// `sending` is set before that check, which may still drop it.
     sent: std::sync::atomic::AtomicBool,
-    /// The hash of the transaction being or last sent, stored before `sent`
+    /// The signed withdrawal being or last sent, stored before `sent`
     /// is set: a request whose outcome was never stored (its task panicked or
     /// was aborted) fails closed under it rather than signing another.
-    sent_transaction: std::sync::OnceLock<B256>,
+    sent_transaction: std::sync::OnceLock<SignedWithdrawal>,
     /// Where the waits for its settlement search Tempo: a resumed wait
     /// continues from there, so a settlement older than the lookback window
     /// is still found.
@@ -268,6 +268,55 @@ impl PendingWithdrawal {
             return tags.iter().map(|tag| format!("{tag:#x}")).collect();
         }
         Vec::new()
+    }
+}
+
+/// The fields needed to check a receipt, even if the original send timed out.
+#[derive(Clone, Copy, Debug)]
+struct SignedWithdrawal {
+    hash: B256,
+    sender: Address,
+    token: Address,
+    recipient: Address,
+    amount: u128,
+    memo: B256,
+}
+
+impl SignedWithdrawal {
+    fn included(&self, receipt: &serde_json::Value) -> Option<SentWithdrawal> {
+        if receipt["status"] != "0x1"
+            || receipt["transactionHash"].as_str()?.parse::<B256>().ok()? != self.hash
+        {
+            return None;
+        }
+        let sender_tags = match withdrawal_requested(receipt) {
+            Some(event) => {
+                if event.sender != self.sender
+                    || event.token != self.token
+                    || event.to != self.recipient
+                    || event.amount != self.amount
+                    || event.memo != self.memo
+                {
+                    return None;
+                }
+                Some(vec![zone::sender_tag(
+                    event.sender,
+                    self.hash,
+                    event.fallbackNonce,
+                )])
+            }
+            None => None,
+        };
+        let block_hash = receipt_block_hash(receipt);
+        if block_hash.is_none() && sender_tags.is_none() {
+            return None;
+        }
+        Some(SentWithdrawal {
+            block_hash,
+            sender: self.sender,
+            transaction_hash: self.hash,
+            sender_tags,
+        })
     }
 }
 
@@ -929,22 +978,13 @@ impl TempoZone {
             };
             let is_own = key == own_key;
             let result = self
-                .reconcile_expired_entry(
-                    &key,
-                    &entry,
-                    zone_id,
-                    is_own,
-                    same_terms,
-                    signing_mode.from_address(alloy::signers::Signer::address(signer)),
-                    tempo,
-                )
+                .reconcile_expired_entry(&key, &entry, zone_id, is_own, same_terms, tempo)
                 .await;
             drop(waiting);
             result?;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn reconcile_expired_entry(
         &self,
         key: &str,
@@ -952,7 +992,6 @@ impl TempoZone {
         zone_id: u32,
         is_own: bool,
         same_terms: bool,
-        sender: Address,
         tempo: &impl Provider<TempoNetwork>,
     ) -> Result<(), MppError> {
         let paid = &withdrawal.challenge;
@@ -973,10 +1012,11 @@ impl TempoZone {
             Err(failure @ WithdrawalFailure::OutcomeUnknown(_)) => {
                 // A dropped send response may have preceded inclusion. Only a
                 // receipt for the locally signed hash can resolve that send.
-                let hash = *withdrawal
+                let signed = withdrawal
                     .sent_transaction
                     .get()
                     .ok_or_else(|| failure.to_error())?;
+                let hash = signed.hash;
                 let Some(Ok(Some(receipt))) = self
                     .bounded(
                         self.rpc_provider
@@ -1000,13 +1040,9 @@ impl TempoZone {
                     self.forget(key, withdrawal);
                     return Ok(());
                 }
-                let block = included_block(&receipt, hash).ok_or_else(|| failure.to_error())?;
-                recovered = SentWithdrawal {
-                    sender,
-                    transaction_hash: hash,
-                    block_hash: Some(block),
-                    sender_tags: None,
-                };
+                recovered = signed
+                    .included(&receipt)
+                    .ok_or_else(|| failure.to_error())?;
                 &recovered
             }
         };
@@ -1354,7 +1390,7 @@ impl TempoZone {
                     || withdrawal.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0;
                 // Marks the withdrawal as sending before the last abandonment
                 // check, so no payment forgets it once the send may start.
-                let begin_send = |hash: B256| {
+                let begin_send = |signed: SignedWithdrawal| {
                     withdrawal
                         .sending
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1366,7 +1402,7 @@ impl TempoZone {
                     }
                     // Only one request is ever sent per withdrawal: an earlier
                     // one that sent keeps its hash.
-                    let _ = withdrawal.sent_transaction.set(hash);
+                    let _ = withdrawal.sent_transaction.set(signed);
                     withdrawal
                         .sent
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1388,7 +1424,7 @@ impl TempoZone {
                             let transaction_hash = withdrawal
                                 .sent_transaction
                                 .get()
-                                .map(|hash| format!("{hash:#x}"))
+                                .map(|signed| format!("{:#x}", signed.hash))
                                 .unwrap_or_default();
                             own_error = Some(MppError::PaymentOutcomeUnknown {
                                 transaction_hash: transaction_hash.clone(),
@@ -1531,7 +1567,7 @@ impl TempoZone {
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
         abandoned: &(dyn Fn() -> bool + Sync),
-        begin_send: &(dyn Fn(B256) -> bool + Sync),
+        begin_send: &(dyn Fn(SignedWithdrawal) -> bool + Sync),
     ) -> Result<SentWithdrawal, (WithdrawalFailure, MppError)> {
         let abandon = || (WithdrawalFailure::Abandoned, abandoned_error());
         // Signing reads the Zone through shared code whose errors may name the
@@ -1698,7 +1734,15 @@ impl TempoZone {
         }
         // The last point a dropped payment can stop the withdrawal: once the
         // send starts, its outcome is kept for a retry to reconcile.
-        if !begin_send(hash) {
+        let withdrawal = SignedWithdrawal {
+            hash,
+            sender: from,
+            token: currency,
+            recipient,
+            amount: amount_u128,
+            memo: B256::from(memo),
+        };
+        if !begin_send(withdrawal) {
             return Err(abandon());
         }
         // A send that never answers may still have been admitted: its outcome
@@ -1742,40 +1786,7 @@ impl TempoZone {
             }
             _ => return Err(unknown()),
         }
-        // The withdrawal succeeded, but its event doesn't describe the
-        // withdrawal signed here: its outcome is unknown, so no flow pays the
-        // challenge another way. A Zone RPC that redacts other contracts' logs
-        // leaves the event out of the receipt: then the sender tag is derived
-        // from the outbox's state at the receipt's block.
-        let sender_tags = match withdrawal_requested(&receipt) {
-            Some(event) => {
-                if !(event.sender == from
-                    && event.token == currency
-                    && event.to == recipient
-                    && event.amount == amount_u128
-                    && event.memo == B256::from(memo))
-                {
-                    return Err(unknown());
-                }
-                Some(vec![zone::sender_tag(
-                    event.sender,
-                    hash,
-                    event.fallbackNonce,
-                )])
-            }
-            None => None,
-        };
-        let block_hash = receipt_block_hash(&receipt);
-        // Without the event, only the block derives the tag.
-        if block_hash.is_none() && sender_tags.is_none() {
-            return Err(unknown());
-        }
-        Ok(SentWithdrawal {
-            block_hash,
-            sender: from,
-            transaction_hash: hash,
-            sender_tags,
-        })
+        withdrawal.included(&receipt).ok_or_else(unknown)
     }
 
     /// Whether the Zone refused the withdrawal `hash` whose send failed with
