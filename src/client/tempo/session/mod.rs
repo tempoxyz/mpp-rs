@@ -3169,8 +3169,8 @@ impl TempoSessionProvider {
         Ok(receipt)
     }
 
-    /// Use the same lock order as a foreground top-up, including the lease
-    /// shared by independent providers. Recheck the reserve after acquiring it.
+    /// Take only the scope's store and funding leases, in foreground order.
+    /// Waiting on another provider or the POST must not hold the global lock.
     #[allow(clippy::too_many_arguments)]
     async fn top_up_in_background(
         &self,
@@ -3191,7 +3191,6 @@ impl TempoSessionProvider {
         let Some(key) = key else {
             return Ok(());
         };
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
         let _store_lease = self
             .channel_store
             .acquire(&key)
@@ -8737,6 +8736,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(provider.payment_lock.try_lock().is_ok());
         let mut entry = provider.channels.lock().unwrap().get(&key).unwrap().clone();
         entry.deposit = 2_000;
         provider.persist_channel(&entry).await.unwrap();

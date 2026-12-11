@@ -2,6 +2,4 @@
 mpp: patch
 ---
 
-Kept unresolved Zone withdrawals pending across retries, including while another request waits or the original Challenge has expired. A new payment to the same merchant may need to wait for reconciliation.
-
-Serialized background top-ups with the channel store lease and rechecked the reserve before funding. Required an explicit proof realm pin for HTTP and non-default ports during session bootstrap.
+Kept unresolved Zone withdrawals pending across retries, so concurrent payments to the same merchant can return `ZoneSettlementPending` until reconciliation. Coordinated background top-ups through the channel store and required an explicit proof realm pin for HTTP and non-default ports during session bootstrap.
