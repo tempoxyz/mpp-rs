@@ -185,6 +185,8 @@ struct PendingWithdrawal {
     /// is set: a request whose outcome was never stored (its task panicked or
     /// was aborted) fails closed under it rather than signing another.
     sent_transaction: std::sync::OnceLock<SignedWithdrawal>,
+    /// Exact transaction reported as unknown by the last post-expiry reconciliation.
+    unresolved_hash: Mutex<Option<B256>>,
     /// Where the waits for its settlement search Tempo: a resumed wait
     /// continues from there, so a settlement older than the lookback window
     /// is still found.
@@ -480,6 +482,40 @@ impl TempoZone {
     /// The Zone's chain ID.
     pub fn chain_id(&self) -> u64 {
         self.chain_id
+    }
+
+    /// Acknowledge external reconciliation of an expired withdrawal reported
+    /// as [`MppError::PaymentOutcomeUnknown`]. Keep a clone of this Zone when
+    /// configuring the provider to call this method on the same pending state.
+    ///
+    /// Only call after independently confirming the final outcome and stopping
+    /// retries of the original purchase. A missing receipt or elapsed time is
+    /// not proof of failure. This does not reverse a transfer; acknowledging an
+    /// unresolved payment can allow a second withdrawal for the same purchase.
+    ///
+    /// Returns true only when the exact transaction was released. An active
+    /// waiter, redeemable Challenge or known settlement cannot be released.
+    pub fn acknowledge_reconciled_withdrawal(&self, transaction_hash: B256) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let key = pending.iter().find_map(|(key, entry)| {
+            if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) != 0
+                || is_redeemable(&entry.challenge)
+                || entry
+                    .redeemed_late
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+                || *entry
+                    .unresolved_hash
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    != Some(transaction_hash)
+            {
+                return None;
+            }
+            Some(key.clone())
+        });
+        key.is_some_and(|key| pending.remove(&key).is_some())
     }
 
     /// [`pays`](Self::pays), before the chain the client signs on is known:
@@ -980,6 +1016,15 @@ impl TempoZone {
             let result = self
                 .reconcile_expired_entry(&key, &entry, zone_id, is_own, same_terms, tempo)
                 .await;
+            *entry
+                .unresolved_hash
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = match &result {
+                Err(MppError::PaymentOutcomeUnknown { transaction_hash }) => {
+                    transaction_hash.parse::<B256>().ok()
+                }
+                _ => None,
+            };
             drop(waiting);
             result?;
         }
@@ -1289,6 +1334,7 @@ impl TempoZone {
                                 sending: Default::default(),
                                 sent: Default::default(),
                                 sent_transaction: Default::default(),
+                                unresolved_hash: Default::default(),
                                 settlement_cursor: Mutex::default(),
                                 settled_after_window: Default::default(),
                             })

@@ -2515,6 +2515,7 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
         sending: Default::default(),
         // Sent by a payment that never saw its outcome.
         sent: true.into(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2605,6 +2606,7 @@ fn insert_withdrawal_with(
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2808,6 +2810,7 @@ async fn test_unsent_withdrawal_is_not_resumed() {
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2851,6 +2854,7 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2911,6 +2915,7 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
         waiters: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: std::sync::atomic::AtomicBool::new(true),
+        unresolved_hash: Default::default(),
         sent_transaction: std::sync::OnceLock::from(signed_withdrawal(hash)),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -3462,6 +3467,7 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
         waiters: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -3510,6 +3516,7 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
         waiters: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -4303,6 +4310,23 @@ async fn test_unknown_withdrawal_still_blocks_after_the_grace() {
         .unwrap()
         .values()
         .any(|current| current.challenge.id == expired.id));
+
+    let zone = provider.zone.as_ref().unwrap().clone();
+    assert!(!zone.acknowledge_reconciled_withdrawal(B256::repeat_byte(1)));
+    let waiting = Waiting::new(&entry);
+    assert!(!zone.acknowledge_reconciled_withdrawal(B256::ZERO));
+    drop(waiting);
+    assert!(zone.acknowledge_reconciled_withdrawal(B256::ZERO));
+    assert!(!zone.acknowledge_reconciled_withdrawal(B256::ZERO));
+    assert!(provider
+        .zone
+        .as_ref()
+        .unwrap()
+        .pending
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(sent.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
