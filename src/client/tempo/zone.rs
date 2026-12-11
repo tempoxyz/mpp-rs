@@ -190,7 +190,7 @@ struct PendingWithdrawal {
     /// is still found.
     settlement_cursor: Mutex<SettlementCursor>,
     /// When reconciliation found this withdrawal settled after its
-    /// redemption window, or found its outcome unknown after it: the merchant
+    /// redemption window: the merchant
     /// may have been paid but no Credential can redeem it. The entry keeps
     /// blocking for [`zone::MAX_ZONE_CREDENTIAL_GRACE`] after that, long
     /// enough for the payment that found it to stop retrying, and is then
@@ -503,12 +503,7 @@ impl TempoZone {
                     || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
                     || entry.sending.load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    // Nothing on this chain reconciles it, and no Credential
-                    // can redeem it any more: fail closed for the hold, then
-                    // let a later purchase pay rather than block it for good.
-                    if !is_redeemable(&entry.challenge) {
-                        entry.hold_after_window();
-                    }
+                    // A different chain cannot establish whether this withdrawal settled.
                     return Err(settlement_pending(
                         &entry.challenge,
                         entry.known_sender_tags(),
@@ -730,9 +725,7 @@ impl TempoZone {
             };
         }
         let zone_id = self.zone_id.unwrap_or_default();
-        // Only a withdrawal that reconciliation already resolved (settled
-        // with a late Credential, or past its window with an unknown outcome)
-        // may be evicted once its redemption window and hold end. Unresolved
+        // Only a known late settlement may age out after the hold. Unresolved
         // withdrawals stay until reconciled so retries never pay the merchant
         // a second time.
         pending.retain(|_, entry| {
@@ -753,11 +746,6 @@ impl TempoZone {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_none()
-                && entry
-                    .settled_after_window
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_none()
         });
         let mut entries: Vec<(&String, &Arc<PendingWithdrawal>)> = pending.iter().collect();
         entries.sort_by(|(_, a), (_, b)| a.challenge.id.cmp(&b.challenge.id));
@@ -802,12 +790,8 @@ impl TempoZone {
                         same_terms: true,
                     };
                 }
-                // A redeemable one has a payment still waiting on it: another
-                // payment in flight, not one this challenge retries. Sharing
-                // its Credential would leave one of the two unpaid.
-                if is_redeemable(&entry.challenge) {
-                    continue;
-                }
+                // Never start a second withdrawal just because another caller
+                // is already polling the first one.
                 if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                     return PendingMatch::Blocked {
                         error: settlement_pending(
@@ -884,9 +868,6 @@ impl TempoZone {
                     entry: (*entry).clone(),
                     same_terms: false,
                 };
-            }
-            if has_waiters {
-                continue;
             }
             return PendingMatch::Blocked {
                 error: settlement_pending(&entry.challenge, entry.known_sender_tags(), zone_id),
@@ -979,31 +960,14 @@ impl TempoZone {
                 return Ok(());
             }
             Err(failure) => {
-                // Its transaction may have gone through, and no Credential can
-                // redeem it any more: fail closed for the hold, then let a
-                // later purchase pay rather than block it for good.
-                if !is_redeemable(paid) {
-                    withdrawal.hold_after_window();
-                }
+                // An ambiguous send is not a confirmed settlement.
                 return Err(failure.to_error());
             }
         };
-        let settlement = match self
+        // A missing sender tag is not evidence that the payment failed.
+        let settlement = self
             .scan_sent_withdrawal(paid, withdrawal.recipient, zone_id, withdrawal, sent, tempo)
-            .await
-        {
-            Ok(settlement) => settlement,
-            Err(error) => {
-                // Its sender tag can never be read, so no later scan finds its
-                // settlement: past its redemption window, fail closed for the
-                // hold, then let a later purchase pay. A failed read or wait
-                // stays pending for a retry to reconcile.
-                if matches!(error, MppError::PaymentOutcomeUnknown { .. }) && !is_redeemable(paid) {
-                    withdrawal.hold_after_window();
-                }
-                return Err(error);
-            }
-        };
+            .await?;
         let sender_tag = format!("{:#x}", settlement.sender_tag);
         if settlement.bounced {
             self.forget(key, withdrawal);

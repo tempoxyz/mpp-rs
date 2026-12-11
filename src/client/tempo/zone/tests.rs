@@ -1603,12 +1603,11 @@ async fn test_serializes_nonces_across_challenges() {
         .with_settlement_timeout(Duration::ZERO);
     let (provider, _) = provider_with_zone(zone).await;
     let first = challenge_with(json!({}), None);
-    // Another payment: a challenge for the same terms would share the
-    // first withdrawal.
+    // Distinct merchants can pay concurrently, but share the account nonce.
     let mut second = first.clone();
     second.id = "other-challenge".into();
     let mut request = second.request.decode_value().unwrap();
-    request["amount"] = json!("2000000");
+    request["recipient"] = json!("0x9999999999999999999999999999999999999999");
     second.request = Base64UrlJson::from_value(&request).unwrap();
     let other = provider.clone();
     let (a, b) = tokio::join!(provider.pay(&first), other.pay(&second));
@@ -2948,16 +2947,18 @@ async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
         "https://api.example.com",
         B256::repeat_byte(0x77),
     );
-    // Another payment is still waiting on it: a concurrent request with the
-    // same terms is a payment of its own.
     let waiting = Waiting::new(&entry);
-    let second = same_terms(json!({}), "zone-challenge-2");
-    let error = provider
-        .pay_with_context(&second, context_for(origin))
-        .await
-        .unwrap_err();
-    assert_eq!(pending_challenge_id(error), second.id);
-    assert_eq!(sent.lock().unwrap().len(), 1);
+    for second in [
+        same_terms(json!({}), "zone-challenge-2"),
+        same_terms(json!({"amount":"2000"}), "zone-challenge-3"),
+    ] {
+        let error = provider
+            .pay_with_context(&second, context_for(origin))
+            .await
+            .unwrap_err();
+        assert_eq!(pending_challenge_id(error), first.id);
+        assert!(sent.lock().unwrap().is_empty());
+    }
     drop(waiting);
     assert_eq!(entry.waiters.load(Ordering::SeqCst), 0);
 }
@@ -4190,7 +4191,7 @@ async fn test_expired_never_sent_withdrawal_blocks_nothing() {
 }
 
 #[tokio::test]
-async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking_after_the_grace() {
+async fn test_unknown_withdrawal_still_blocks_after_the_grace() {
     let sent = Arc::new(Mutex::new(Vec::new()));
     // The block holding the withdrawal added too many to tell which is its.
     let (zone_url, _) =
@@ -4207,8 +4208,7 @@ async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking
     let expired = challenge_with(json!({}), expired_ago(301));
     let entry = insert_withdrawal_with(&provider, &expired, "https://api.example.com", None);
 
-    // Reconciling can never find its settlement, so it fails closed for the
-    // hold.
+    // No confirmed settlement means no timer can release this payment.
     let same = same_terms(json!({}), "zone-challenge-same-unknown");
     let error = provider
         .pay_with_context(&same, context_for(origin))
@@ -4218,19 +4218,15 @@ async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking
         matches!(error, MppError::PaymentOutcomeUnknown { .. }),
         "{error}"
     );
-    assert!(entry.settled_after_window.lock().unwrap().is_some());
+    assert!(entry.settled_after_window.lock().unwrap().is_none());
     assert!(sent.lock().unwrap().is_empty());
-
-    // Once the grace has passed, a later purchase with the same terms pays.
-    *entry.settled_after_window.lock().unwrap() =
-        Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(301));
     let later = same_terms(json!({}), "zone-challenge-same-after-grace");
     provider
         .pay_with_context(&later, context_for(origin))
         .await
         .unwrap_err();
-    assert_eq!(sent.lock().unwrap().len(), 1);
-    assert!(!provider
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(provider
         .zone
         .as_ref()
         .unwrap()
@@ -4242,7 +4238,7 @@ async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking
 }
 
 #[tokio::test]
-async fn test_challenge_on_another_chain_is_blocked_by_an_expired_withdrawal_only_for_the_grace() {
+async fn test_another_chain_cannot_expire_an_unresolved_withdrawal() {
     let (provider, sent, _) = resumable_provider().await;
     let expired = challenge_with(json!({}), expired_ago(301));
     let entry = insert_withdrawal(
@@ -4265,15 +4261,9 @@ async fn test_challenge_on_another_chain_is_blocked_by_an_expired_withdrawal_onl
             &TempoSigningMode::Direct,
         )
     };
-    // Nothing on that chain reconciles it, so it fails closed for the hold.
     assert_eq!(pending_challenge_id(pays().unwrap_err()), expired.id);
-    assert!(entry.settled_after_window.lock().unwrap().is_some());
-
-    // Once the grace has passed, it no longer blocks the other chain.
-    *entry.settled_after_window.lock().unwrap() =
-        Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(301));
-    assert!(!pays().unwrap());
-    assert!(zone.pending.lock().unwrap().is_empty());
+    assert!(entry.settled_after_window.lock().unwrap().is_none());
+    assert!(!zone.pending.lock().unwrap().is_empty());
     assert!(sent.lock().unwrap().is_empty());
 }
 
