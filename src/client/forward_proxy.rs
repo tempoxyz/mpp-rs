@@ -598,30 +598,36 @@ impl ServerSentEvents {
 
 fn accepts_event(stream: &super::flow::PaidStream, name: &str, data: &str) -> bool {
     use super::flow::PaidStream;
+    let session_event = matches!(name, "payment-need-voucher" | "payment-receipt");
     match stream {
-        PaidStream::TempoSession(channel) => matches_channel(data, channel),
+        // Application events pass through untouched. Only inspect bounded
+        // payment messages on the proxy runtime.
+        PaidStream::TempoSession(channel) => {
+            session_event && data.len() <= 64 * 1024 && matches_channel(data, channel)
+        }
         // A composite provider can route these names to a Tempo session, even
         // when another method paid for this response.
-        PaidStream::Other => !matches!(name, "payment-need-voucher" | "payment-receipt"),
+        PaidStream::Other => !session_event,
     }
 }
 
 fn matches_channel(data: &str, expected: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(data).is_ok_and(|event| {
-        event
-            .get("channelId")
-            .and_then(|id| id.as_str())
-            .is_some_and(|id| {
-                fn digits(s: &str) -> &str {
-                    s.strip_prefix("0x")
-                        .or_else(|| s.strip_prefix("0X"))
-                        .unwrap_or(s)
-                }
-                id.eq_ignore_ascii_case(expected)
-                    || (digits(expected).len() == 64
-                        && digits(expected).bytes().all(|c| c.is_ascii_hexdigit())
-                        && digits(id).eq_ignore_ascii_case(digits(expected)))
-            })
+    #[derive(serde::Deserialize)]
+    struct Event {
+        #[serde(rename = "channelId")]
+        channel: String,
+    }
+    serde_json::from_str::<Event>(data).is_ok_and(|event| {
+        let id = event.channel.as_str();
+        fn digits(s: &str) -> &str {
+            s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s)
+        }
+        id.eq_ignore_ascii_case(expected)
+            || (digits(expected).len() == 64
+                && digits(expected).bytes().all(|c| c.is_ascii_hexdigit())
+                && digits(id).eq_ignore_ascii_case(digits(expected)))
     })
 }
 
@@ -674,6 +680,15 @@ mod tests {
     use super::{accepts_event, matches_channel};
     #[test]
     fn stream_events_must_match_the_paid_channel() {
+        let paid = super::super::flow::PaidStream::TempoSession("0xab".into());
+        let data = r#"{"channelId":"0xab"}"#;
+        assert!(accepts_event(&paid, "payment-receipt", data));
+        assert!(!accepts_event(&paid, "application", data));
+        assert!(!accepts_event(
+            &paid,
+            "payment-need-voucher",
+            &format!("{data}{}", " ".repeat(65536))
+        ));
         let other = super::super::flow::PaidStream::Other;
         assert!(accepts_event(&other, "custom-payment", "plain text"));
         assert!(!accepts_event(&other, "payment-need-voucher", "{}"));
