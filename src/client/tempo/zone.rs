@@ -773,7 +773,7 @@ impl TempoZone {
                     };
                 }
             }
-            for (entry_key, entry) in &same_terms {
+            if let Some((entry_key, entry)) = same_terms.first() {
                 // Its Credential was sent after its challenge expired, and its
                 // server may still accept or refuse it. Sending it again for
                 // this challenge could redeem it twice, and a new payment could
