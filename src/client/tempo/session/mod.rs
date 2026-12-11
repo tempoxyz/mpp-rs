@@ -2090,7 +2090,9 @@ impl TempoSessionProvider {
     ///
     /// The first request advertises `tempo/charge`. A supporting server returns
     /// a zero-amount proof challenge, which this provider signs with the same
-    /// root/access-key identity used for the session. The authorized response
+    /// root/access-key identity used for the session. A hostname realm implies
+    /// HTTPS on its default port. For another origin, configure the realm via
+    /// [`Self::with_trusted_tempo_proof_realm`]. The authorized response
     /// carries `Payment-Session-Snapshot`; this provider reconciles it with
     /// TIP-1034 on-chain state, persists it, and activates it in memory.
     /// Importing an unknown channel requires an explicitly configured origin;
@@ -2276,13 +2278,20 @@ impl TempoSessionProvider {
             };
 
             if reqwest::Url::parse(url).ok().is_none_or(|requested| {
-                requested.origin() != challenge_response.url().origin()
-                    || crate::client::flow::is_cross_realm_proof_with_trust(
-                        &challenge,
-                        &requested,
-                        &headers,
-                        self.trusted_tempo_proof_realm(&requested),
-                    )
+                // A hostname alone cannot distinguish services on different ports.
+                // Bind to the destination URL, never a forwarded Host header.
+                let trusted = self.trusted_tempo_proof_realm(&requested);
+                let matches = match trusted {
+                    Some(realm) => realm == challenge.realm,
+                    None => {
+                        requested.scheme() == "https"
+                            && requested.port().is_none()
+                            && requested
+                                .host_str()
+                                .is_some_and(|host| host.eq_ignore_ascii_case(&challenge.realm))
+                    }
+                };
+                requested.origin() != challenge_response.url().origin() || !matches
             }) {
                 return Err(MppError::InvalidConfig(
                     "refusing to sign a session bootstrap proof for a different HTTP origin or realm".into(),
@@ -3160,11 +3169,8 @@ impl TempoSessionProvider {
         Ok(receipt)
     }
 
-    /// A top-up that holds the payment lock only while it is recorded, so
-    /// vouchers can be signed while it is read, signed and submitted. Signing
-    /// only reads channel state. It holds the funding lock throughout, so it
-    /// is skipped when another top-up already restored `reserve`, and a
-    /// foreground top-up waiting on it plans against the raised deposit.
+    /// Use the same lock order as a foreground top-up, including the lease
+    /// shared by independent providers. Recheck the reserve after acquiring it.
     #[allow(clippy::too_many_arguments)]
     async fn top_up_in_background(
         &self,
@@ -3185,15 +3191,21 @@ impl TempoSessionProvider {
         let Some(key) = key else {
             return Ok(());
         };
-        let funding = self.acquire_funding_lock(&key, challenge).await?;
-        let covered = self
-            .channels
-            .lock()
-            .unwrap()
-            .get(&key)
-            .filter(|entry| entry.channel_id.to_string() == channel_id_hex)
-            .is_none_or(|entry| entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve);
-        if covered {
+        let _process_lease = self.acquire_payment_lock(challenge).await?;
+        let _store_lease = self
+            .channel_store
+            .acquire(&key)
+            .await
+            .map_err(Self::store_error)?;
+        let _funding = self.acquire_funding_lock(&key, challenge).await?;
+        let Some(mut entry) = self.channels.lock().unwrap().get(&key).cloned() else {
+            return Ok(());
+        };
+        if entry.channel_id.to_string() != channel_id_hex {
+            return Ok(());
+        }
+        self.merge_stored_channel(&key, &mut entry).await?;
+        if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve {
             return Ok(());
         }
         let prepared = self
@@ -3202,8 +3214,6 @@ impl TempoSessionProvider {
         self.submit_top_up(client, url, challenge, &prepared)
             .await?;
         let previous = self.raise_local_deposit(&prepared, channel_id_hex);
-        drop(funding);
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
         self.record_top_up(url, &prepared, previous).await
     }
 
@@ -8701,6 +8711,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_top_up_rechecks_a_shared_stores_reserve_under_lease() {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let provider = make_test_provider().with_top_up_amount(1_000);
+        let id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
+        let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+        let lease = provider.channel_store.acquire(&key).await.unwrap();
+        let client = reqwest::Client::new();
+        let channel_id = id.to_string();
+        let background = provider.top_up_in_background(
+            &client,
+            "https://api.example.com",
+            reqwest::header::HeaderMap::new(),
+            &challenge,
+            &channel_id,
+            1_000,
+            500,
+        );
+        tokio::pin!(background);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut background)
+                .await
+                .is_err()
+        );
+        let mut entry = provider.channels.lock().unwrap().get(&key).unwrap().clone();
+        entry.deposit = 2_000;
+        provider.persist_channel(&entry).await.unwrap();
+        drop(lease);
+        tokio::time::timeout(std::time::Duration::from_secs(2), background)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn background_and_foreground_top_ups_fund_the_channel_once() {
         use axum::{http::StatusCode, response::IntoResponse};
         use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
@@ -11923,6 +11970,16 @@ mod tests {
                 key_authorization: None,
                 version: KeychainVersion::V2,
             });
+        let url = format!("http://{address}/v1/responses");
+        let other = format!("http://127.0.0.1:{}/", address.port() ^ 1);
+        let provider = provider.with_trusted_tempo_proof_realm(other.parse().unwrap(), "127.0.0.1");
+        provider
+            .bootstrap(&reqwest::Client::new(), &url)
+            .await
+            .unwrap();
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+        assert!(!proof_valid.load(Ordering::SeqCst));
+        let provider = provider.with_trusted_tempo_proof_realm(url.parse().unwrap(), "127.0.0.1");
         let result = provider
             .bootstrap(
                 &reqwest::Client::new(),
@@ -12011,6 +12068,7 @@ mod tests {
                     tokio::spawn(async move { axum::serve(source, app).await.unwrap() });
                 let url = format!("http://{address}/bootstrap");
                 let provider = make_test_provider()
+                    .with_trusted_tempo_proof_realm(url.parse().unwrap(), "127.0.0.1")
                     .with_origin(&url.parse().unwrap())
                     .unwrap();
                 let result = provider
