@@ -886,6 +886,22 @@ impl TempoZone {
             let same_terms: Vec<_> = entries
                 .iter()
                 .filter(|(_, entry)| entry.terms.as_deref() == Some(terms.as_str()))
+                // The exact Challenge key was handled above. Concurrent
+                // purchases at distinct verified origins have separate queues.
+                // Never bypass recovery of an idle, expired or late withdrawal.
+                .filter(|(_, entry)| {
+                    let separate = origin
+                        .zip(entry.origin.as_deref())
+                        .is_some_and(|(a, b)| a != b);
+                    !(separate
+                        && entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0
+                        && is_redeemable(&entry.challenge)
+                        && entry
+                            .redeemed_late
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .is_none())
+                })
                 .collect();
             // A redeemable withdrawal for these terms that no payment is
             // waiting on is recovered first: another one that expired or was

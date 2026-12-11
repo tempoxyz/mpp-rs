@@ -2979,6 +2979,40 @@ async fn overlapping_purchases_wait_for_the_first_withdrawal_to_settle() {
 }
 
 #[tokio::test]
+async fn concurrent_same_terms_purchases_queue_only_within_a_verified_origin() {
+    let (provider, sent, _) = resumable_provider().await;
+    let first = challenge_with(json!({}), expires_in(600));
+    let entry = insert_withdrawal(
+        &provider,
+        &first,
+        "https://api.example.com",
+        B256::repeat_byte(0x77),
+    );
+    let _waiting = Waiting::new(&entry);
+    let other = "https://other.example.com/paid";
+    let second = same_terms(json!({}), "other-purchase");
+    // An unknown origin cannot establish a separate purchase. An exact
+    // Challenge replay from a different origin cannot do so either.
+    for error in [
+        provider.pay(&second).await.unwrap_err(),
+        provider
+            .pay_with_context(&first, context_for(other))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(pending_challenge_id(error), first.id);
+    }
+    assert!(sent.lock().unwrap().is_empty());
+    let error = provider
+        .pay_with_context(&second, context_for(other))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), second.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(entry.waiters.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
     let (provider, sent) = quoting_provider(&[5]).await;
     let origin = "https://api.example.com/paid";
