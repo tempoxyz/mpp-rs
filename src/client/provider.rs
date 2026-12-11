@@ -929,8 +929,10 @@ impl PaymentProvider for MultiProvider {
     ) -> Option<PaymentEventFuture> {
         self.providers
             .iter()
-            .find(|p| p.dyn_supports(paid.0, paid.1))
-            .and_then(|p| p.dyn_stream_event_for(paid, client, url, name, data))
+            // A prepaid credential can come from a later matching provider.
+            // A child without a handler must not hide that provider's callback.
+            .filter(|p| p.dyn_supports(paid.0, paid.1))
+            .find_map(|p| p.dyn_stream_event_for(paid, client, url, name, data))
     }
 
     fn stream_event(
@@ -1487,7 +1489,9 @@ mod tests {
             intent: "session",
         });
         assert!(dispatch(&multi).is_none());
-        assert!(dispatch(&multi.with(custom)).is_some());
+        // The first matching child supports the offer but has no event hook.
+        let multi = multi.with(PinnedProvider::default()).with(custom);
+        assert!(dispatch(&multi).is_some());
     }
 
     #[derive(Clone)]
