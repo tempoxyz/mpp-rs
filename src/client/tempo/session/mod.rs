@@ -4383,8 +4383,8 @@ impl TempoSessionProvider {
         Ok(credential)
     }
 
-    /// Never wait for one lease while holding the other. A background top-up
-    /// can own the scope while a different channel owns the process lock.
+    /// Wait for a busy scope outside the process queue, and never reserve a
+    /// scope while queued behind a different payment.
     async fn acquire_leases(
         &self,
         key: &str,
@@ -4399,11 +4399,16 @@ impl TempoSessionProvider {
                 return Ok((store, process));
             }
             drop(store);
-            // Wait for progress rather than spinning, then check both again.
-            drop(self.payment_lock.lock().await);
-            // Let the mutex hand off to queued waiters before trying again.
-            // Otherwise two waiters can keep rejoining each other's queue.
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            // Keep FIFO ownership on handoff. Recheck the previously free
+            // scope under a short bound: if another provider took it meanwhile,
+            // release the process lock and wait on the scope alone again.
+            let process = self.payment_lock.clone().lock_owned().await;
+            if let Ok(store) =
+                tokio::time::timeout(Duration::from_millis(10), self.channel_store.acquire(key))
+                    .await
+            {
+                return Ok((store.map_err(Self::store_error)?, process));
+            }
         }
     }
 
@@ -8744,6 +8749,27 @@ mod tests {
         assert_eq!(posted[0].1["action"], "topUp");
         let deposit = provider.channels().values().next().unwrap().deposit;
         assert!((1_500..=2_000).contains(&deposit), "{deposit}");
+    }
+
+    #[tokio::test]
+    async fn queued_payment_keeps_its_turn_when_scope_is_free() {
+        let provider = make_test_provider();
+        let held = provider.payment_lock.lock().await;
+        let first = provider.acquire_leases("first");
+        tokio::pin!(first);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut first)
+            .await
+            .is_err());
+        drop(held);
+        // A later request must not overtake the waiter on the handoff poll.
+        let later = provider.acquire_leases("later");
+        tokio::pin!(later);
+        tokio::select! {
+            biased;
+            lease = &mut first => drop(lease.unwrap()),
+            _ = &mut later => panic!("later payment overtook the queued payment"),
+        }
+        drop(later.await.unwrap());
     }
 
     #[tokio::test]
