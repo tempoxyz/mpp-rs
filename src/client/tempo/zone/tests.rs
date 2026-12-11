@@ -3758,6 +3758,52 @@ async fn test_sent_unresolved_withdrawal_stays_pending_past_expiry_until_reconci
 }
 
 #[tokio::test]
+async fn expired_unknown_send_requires_a_matching_revert_to_retry() {
+    let hash = B256::repeat_byte(42);
+    let returned = Arc::new(Mutex::new(B256::ZERO));
+    let reply = returned.clone();
+    let (url, _) = spawn_rpc(Arc::new(move |method, params| {
+        assert_eq!(method, "eth_getTransactionReceipt");
+        assert_eq!(params[0], json!(hash));
+        Ok(json!({"transactionHash": *reply.lock().unwrap(), "status": "0x0"}))
+    }))
+    .await;
+    let (provider, _) = provider_with_zone(TempoZone::new(url, MODERATO_ZONE_3).unwrap()).await;
+    let expired = challenge_with(json!({}), expired_ago(600));
+    let zone = provider.zone.as_ref().unwrap();
+    let mut entry = insert_withdrawal_with(&provider, &expired, "https://api.example.com", None);
+    let (key, _) = zone.pending.lock().unwrap().drain().next().unwrap();
+    let inner = Arc::get_mut(&mut entry).unwrap();
+    inner.sent_transaction.set(hash).unwrap();
+    inner.request = OnceCell::new_with(Some(Err(WithdrawalFailure::OutcomeUnknown(format!(
+        "{hash:#x}"
+    )))));
+    zone.pending
+        .lock()
+        .unwrap()
+        .insert(key.clone(), entry.clone());
+    let reconcile = || {
+        zone.reconcile_expired_entry(
+            &key,
+            &entry,
+            3,
+            false,
+            true,
+            payer().address(),
+            &zone.rpc_provider,
+        )
+    };
+    assert!(matches!(
+        reconcile().await,
+        Err(MppError::PaymentOutcomeUnknown { .. })
+    ));
+    assert!(zone.pending.lock().unwrap().contains_key(&key));
+    *returned.lock().unwrap() = hash;
+    reconcile().await.unwrap();
+    assert!(zone.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_expired_unresolved_withdrawal_bounced_reconciles_and_allows_fresh_payment() {
     let (provider, sent, logs) = resumable_provider().await;
     let origin = "https://api.example.com/paid";

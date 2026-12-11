@@ -929,13 +929,22 @@ impl TempoZone {
             };
             let is_own = key == own_key;
             let result = self
-                .reconcile_expired_entry(&key, &entry, zone_id, is_own, same_terms, tempo)
+                .reconcile_expired_entry(
+                    &key,
+                    &entry,
+                    zone_id,
+                    is_own,
+                    same_terms,
+                    signing_mode.from_address(alloy::signers::Signer::address(signer)),
+                    tempo,
+                )
                 .await;
             drop(waiting);
             result?;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn reconcile_expired_entry(
         &self,
         key: &str,
@@ -943,6 +952,7 @@ impl TempoZone {
         zone_id: u32,
         is_own: bool,
         same_terms: bool,
+        sender: Address,
         tempo: &impl Provider<TempoNetwork>,
     ) -> Result<(), MppError> {
         let paid = &withdrawal.challenge;
@@ -953,15 +963,51 @@ impl TempoZone {
                 zone_id,
             ));
         };
+        let recovered;
         let sent = match outcome {
             Ok(sent) => sent,
             Err(WithdrawalFailure::Retryable(_) | WithdrawalFailure::Abandoned) => {
                 self.forget(key, withdrawal);
                 return Ok(());
             }
-            Err(failure) => {
-                // An ambiguous send is not a confirmed settlement.
-                return Err(failure.to_error());
+            Err(failure @ WithdrawalFailure::OutcomeUnknown(_)) => {
+                // A dropped send response may have preceded inclusion. Only a
+                // receipt for the locally signed hash can resolve that send.
+                let hash = *withdrawal
+                    .sent_transaction
+                    .get()
+                    .ok_or_else(|| failure.to_error())?;
+                let Some(Ok(Some(receipt))) = self
+                    .bounded(
+                        self.rpc_provider
+                            .raw_request::<_, Option<serde_json::Value>>(
+                                "eth_getTransactionReceipt".into(),
+                                [hash],
+                            ),
+                    )
+                    .await
+                else {
+                    return Err(failure.to_error());
+                };
+                if receipt["transactionHash"]
+                    .as_str()
+                    .and_then(|v| v.parse::<B256>().ok())
+                    != Some(hash)
+                {
+                    return Err(failure.to_error());
+                }
+                if receipt["status"] == "0x0" {
+                    self.forget(key, withdrawal);
+                    return Ok(());
+                }
+                let block = included_block(&receipt, hash).ok_or_else(|| failure.to_error())?;
+                recovered = SentWithdrawal {
+                    sender,
+                    transaction_hash: hash,
+                    block_hash: Some(block),
+                    sender_tags: None,
+                };
+                &recovered
             }
         };
         // A missing sender tag is not evidence that the payment failed.
