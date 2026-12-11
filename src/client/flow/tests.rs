@@ -1047,13 +1047,18 @@ async fn session_commit_requires_a_matching_receipt() {
             );
             let url = spawn_server(app).await;
             let provider = TestProvider::default();
-            via.send(
-                reqwest::Client::new().get(&url),
-                &provider,
-                ClientEvents::default(),
-            )
-            .await
-            .unwrap();
+            let _response = via
+                .send(
+                    reqwest::Client::new().get(&url),
+                    &provider,
+                    ClientEvents::default(),
+                )
+                .await
+                .unwrap();
+            #[cfg(feature = "forward-proxy")]
+            assert!(
+                matches!(_response.extensions().get::<super::PaidStream>(), Some(super::PaidStream::TempoSession(channel)) if channel == "0xsession")
+            );
             assert_eq!(
                 provider.committed.load(Ordering::SeqCst),
                 u32::from(variant == "valid"),
@@ -1282,6 +1287,31 @@ async fn prepaid_credentials_respect_the_callers_realm_pins() {
             };
             assert_eq!(provider.paid(), fresh, "{via:?} {trusted_realm:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn repeated_preferences_exclude_sessions_on_direct_responses() {
+    let url = spawn_server(Router::new().route("/", get(|| async { StatusCode::OK }))).await;
+    for via in BOTH {
+        let provider = TestProvider {
+            prepaid: true,
+            ..TestProvider::default()
+        };
+        let _response = via
+            .send(
+                reqwest::Client::new()
+                    .get(&url)
+                    .header("Accept-Payment", "*/*")
+                    .header("Accept-Payment", "tempo/session;q=0"),
+                &provider,
+                ClientEvents::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(provider.abandoned.load(Ordering::SeqCst), 1);
+        #[cfg(feature = "forward-proxy")]
+        assert!(_response.extensions().get::<super::PaidStream>().is_none());
     }
 }
 

@@ -782,6 +782,48 @@ async fn json_rpc_round_trips_through_mpp_message_envelope() {
 }
 
 #[tokio::test]
+async fn progress_does_not_leave_a_blocked_voucher_write_unbounded() {
+    #[derive(Clone)]
+    struct LargeVoucher;
+    impl VoucherProvider for LargeVoucher {
+        async fn next_voucher(&self, _: &VoucherRequest) -> Result<PaymentCredential, MppError> {
+            LargeCredentialProvider::default()
+                .pay(&test_challenge())
+                .await
+        }
+    }
+    let url = spawn_server(|mut ws| {
+        Box::pin(async move {
+            send_text(&mut ws, challenge_frame()).await;
+            let _ = recv_value(&mut ws).await;
+            send_text(
+                &mut ws,
+                json!({"type":"needVoucher", "channelId":"0xchannel",
+            "requiredCumulative":"2000","acceptedCumulative":"1000","deposit":"5000"}),
+            )
+            .await;
+            sleep(Duration::from_secs(10)).await;
+        })
+    })
+    .await;
+    let provider = LifecycleProvider::default();
+    let connect = MppWsConnect::new(url, provider.clone())
+        .with_voucher_provider(LargeVoucher)
+        .with_handshake_timeout(Duration::from_millis(500));
+    let mut events = connect.mpp_handle().events;
+    let _connection = connect.connect().await.unwrap();
+    let error = next_error(&mut events).await;
+    assert!(error.contains("in time"), "{error}");
+    timeout(TIMEOUT, async {
+        while provider.abandons.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn need_voucher_with_provider_emits_voucher_credential() {
     let url = spawn_server(|mut ws| {
         Box::pin(async move {
@@ -1536,6 +1578,43 @@ async fn server_error_frame_surfaces_event_and_closes() {
         MppEvent::Error(s) => assert_eq!(s, "bad request"),
         other => panic!("unexpected event: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn excluded_challenge_skips_pay() {
+    #[derive(Clone, Default)]
+    struct SelectiveProvider(Arc<AtomicUsize>);
+    impl PaymentProvider for SelectiveProvider {
+        fn supports(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn accept_payment_header(&self) -> Option<String> {
+            Some("*/*, tempo/charge;q=0".into())
+        }
+        async fn pay(&self, _: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(MppError::bad_request("should not be called"))
+        }
+    }
+
+    let url = spawn_server(|mut ws| {
+        Box::pin(async move {
+            send_text(&mut ws, challenge_frame()).await;
+            // Server must not receive a credential frame.
+            let next = timeout(Duration::from_millis(200), ws.next()).await;
+            assert!(next.is_err() || matches!(next, Ok(None) | Ok(Some(Err(_)))));
+        })
+    })
+    .await;
+
+    let pay_calls = Arc::new(AtomicUsize::new(0));
+    let connect = MppWsConnect::new(url, SelectiveProvider(pay_calls.clone()));
+    let mut handle = connect.mpp_handle();
+    let _conn = connect.connect().await.unwrap();
+
+    let error = next_error(&mut handle.events).await;
+    assert!(error.contains("Accept-Payment"), "{error}");
+    assert_eq!(pay_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
