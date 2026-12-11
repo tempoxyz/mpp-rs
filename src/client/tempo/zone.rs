@@ -148,6 +148,9 @@ pub(crate) struct ZoneCaps {
 /// a Credential. Every payment of its Challenge, and of a later Challenge for
 /// the same terms, shares it.
 struct PendingWithdrawal {
+    /// Settlement RPC selected when the withdrawal was started. A later
+    /// Challenge can name a different chain, which cannot prove a bounce.
+    settlement_rpc: Option<alloy::providers::RootProvider<TempoNetwork>>,
     /// The Challenge the withdrawal pays, bound to it by its memo.
     challenge: PaymentChallenge,
     /// Scope identifying the Zone, paying account and signing key.
@@ -174,6 +177,7 @@ struct PendingWithdrawal {
     redeemed_late: Mutex<Option<String>>,
     /// Payments waiting on this withdrawal for a Credential right now.
     waiters: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
     /// Set before its transaction is sent: from then on its outcome is kept
     /// for a retry to reconcile, so it is never forgotten as abandoned.
     sending: std::sync::atomic::AtomicBool,
@@ -181,16 +185,18 @@ struct PendingWithdrawal {
     /// being or was sent: only then may a payment that only resumes join it.
     /// `sending` is set before that check, which may still drop it.
     sent: std::sync::atomic::AtomicBool,
-    /// The hash of the transaction being or last sent, stored before `sent`
+    /// The signed withdrawal being or last sent, stored before `sent`
     /// is set: a request whose outcome was never stored (its task panicked or
     /// was aborted) fails closed under it rather than signing another.
-    sent_transaction: std::sync::OnceLock<B256>,
+    sent_transaction: std::sync::OnceLock<SignedWithdrawal>,
+    /// Exact transaction reported as unknown by the last post-expiry reconciliation.
+    unresolved_hash: Mutex<Option<B256>>,
     /// Where the waits for its settlement search Tempo: a resumed wait
     /// continues from there, so a settlement older than the lookback window
     /// is still found.
     settlement_cursor: Mutex<SettlementCursor>,
     /// When reconciliation found this withdrawal settled after its
-    /// redemption window, or found its outcome unknown after it: the merchant
+    /// redemption window: the merchant
     /// may have been paid but no Credential can redeem it. The entry keeps
     /// blocking for [`zone::MAX_ZONE_CREDENTIAL_GRACE`] after that, long
     /// enough for the payment that found it to stop retrying, and is then
@@ -268,6 +274,55 @@ impl PendingWithdrawal {
             return tags.iter().map(|tag| format!("{tag:#x}")).collect();
         }
         Vec::new()
+    }
+}
+
+/// The fields needed to check a receipt, even if the original send timed out.
+#[derive(Clone, Copy, Debug)]
+struct SignedWithdrawal {
+    hash: B256,
+    sender: Address,
+    token: Address,
+    recipient: Address,
+    amount: u128,
+    memo: B256,
+}
+
+impl SignedWithdrawal {
+    fn included(&self, receipt: &serde_json::Value) -> Option<SentWithdrawal> {
+        if receipt["status"] != "0x1"
+            || receipt["transactionHash"].as_str()?.parse::<B256>().ok()? != self.hash
+        {
+            return None;
+        }
+        let sender_tags = match withdrawal_requested(receipt) {
+            Some(event) => {
+                if event.sender != self.sender
+                    || event.token != self.token
+                    || event.to != self.recipient
+                    || event.amount != self.amount
+                    || event.memo != self.memo
+                {
+                    return None;
+                }
+                Some(vec![zone::sender_tag(
+                    event.sender,
+                    self.hash,
+                    event.fallbackNonce,
+                )])
+            }
+            None => None,
+        };
+        let block_hash = receipt_block_hash(receipt);
+        if block_hash.is_none() && sender_tags.is_none() {
+            return None;
+        }
+        Some(SentWithdrawal {
+            block_hash,
+            sender: self.sender,
+            transaction_hash: self.hash,
+            sender_tags,
+        })
     }
 }
 
@@ -433,6 +488,40 @@ impl TempoZone {
         self.chain_id
     }
 
+    /// Acknowledge external reconciliation of an expired withdrawal reported
+    /// as [`MppError::PaymentOutcomeUnknown`]. Keep a clone of this Zone when
+    /// configuring the provider to call this method on the same pending state.
+    ///
+    /// Only call after independently confirming the final outcome and stopping
+    /// retries of the original purchase. A missing receipt or elapsed time is
+    /// not proof of failure. This does not reverse a transfer; acknowledging an
+    /// unresolved payment can allow a second withdrawal for the same purchase.
+    ///
+    /// Returns true only when the exact transaction was released. An active
+    /// waiter, redeemable Challenge or known settlement cannot be released.
+    pub fn acknowledge_reconciled_withdrawal(&self, transaction_hash: B256) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let key = pending.iter().find_map(|(key, entry)| {
+            if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) != 0
+                || is_redeemable(&entry.challenge)
+                || entry
+                    .redeemed_late
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+                || *entry
+                    .unresolved_hash
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    != Some(transaction_hash)
+            {
+                return None;
+            }
+            Some(key.clone())
+        });
+        key.is_some_and(|key| pending.remove(&key).is_some())
+    }
+
     /// [`pays`](Self::pays), before the chain the client signs on is known:
     /// on the chain the challenge names, else the Zone's parent chain. Lets
     /// challenge selection keep an offer only this Zone can pay.
@@ -487,6 +576,30 @@ impl TempoZone {
         }
         let other_chain = self.parent_chain_id != Some(chain_id)
             || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id));
+        // A chain change gives the same purchase a different terms key.
+        // Keep reporting a confirmed late settlement throughout its hold so
+        // automatic retries cannot immediately fall through to a direct charge.
+        if other_chain {
+            let scope = self.signer_scope(signer, signing_mode);
+            let recipient = request.recipient_address().ok();
+            let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            for entry in pending.values() {
+                if entry.signer_scope != scope
+                    || Some(entry.recipient) != recipient
+                    || origin
+                        .zip(entry.origin.as_deref())
+                        .is_some_and(|(a, b)| a != b)
+                    || !blocks_after_window(entry)
+                {
+                    continue;
+                }
+                return Err(settlement_pending(
+                    &entry.challenge,
+                    entry.known_sender_tags(),
+                    zone_id,
+                ));
+            }
+        }
         // A withdrawal can't be undone, so an unresolved one for this
         // challenge, origin, or recipient is resumed or fails closed before
         // any chain/mode/zone/expiry check can fall through to a second
@@ -503,12 +616,7 @@ impl TempoZone {
                     || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
                     || entry.sending.load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    // Nothing on this chain reconciles it, and no Credential
-                    // can redeem it any more: fail closed for the hold, then
-                    // let a later purchase pay rather than block it for good.
-                    if !is_redeemable(&entry.challenge) {
-                        entry.hold_after_window();
-                    }
+                    // A different chain cannot establish whether this withdrawal settled.
                     return Err(settlement_pending(
                         &entry.challenge,
                         entry.known_sender_tags(),
@@ -519,6 +627,33 @@ impl TempoZone {
             PendingMatch::Blocked { error, .. } => return Err(error),
         }
         if other_chain {
+            return Ok(false);
+        }
+        if !self.accepts_withdrawal(request, chain_id)? {
+            return Ok(false);
+        }
+        // Paid only to resume a withdrawal, whose spending checks were
+        // skipped: never start one, or pay on Tempo instead.
+        ensure_not_resume_only(challenge)?;
+        // With nothing outstanding, an expired challenge can't be paid: its
+        // server refuses any Credential for it, so a payment on Tempo would
+        // be lost.
+        ensure_unexpired(challenge)?;
+        Ok(settles_before_expiry(challenge, self.settlement_timeout))
+    }
+
+    /// Whether the route can start a new withdrawal, independent of earlier payments.
+    pub(super) fn accepts_withdrawal(
+        &self,
+        request: &ChargeRequest,
+        chain_id: u64,
+    ) -> Result<bool, MppError> {
+        let Some(zone_id) = self.zone_id else {
+            return Ok(false);
+        };
+        if self.parent_chain_id != Some(chain_id)
+            || request.chain_id().is_some_and(|id| id != chain_id)
+        {
             return Ok(false);
         }
         let details = request.tempo_method_details()?;
@@ -535,21 +670,10 @@ impl TempoZone {
         // A Zone withdrawal is a push payment. A memo the server sets is shared
         // by every payer of the route, so it can't bind a withdrawal to this
         // challenge: never pay such a challenge from a Zone, as mppx does.
-        if !supports_push
-            || super::charge::sets_server_memo(request)
-            || !zone::is_accepted(details.zones.as_ref(), zone_id)
-            || details.splits.is_some()
-        {
-            return Ok(false);
-        }
-        // Paid only to resume a withdrawal, whose spending checks were
-        // skipped: never start one, or pay on Tempo instead.
-        ensure_not_resume_only(challenge)?;
-        // With nothing outstanding, an expired challenge can't be paid: its
-        // server refuses any Credential for it, so a payment on Tempo would
-        // be lost.
-        ensure_unexpired(challenge)?;
-        Ok(settles_before_expiry(challenge, self.settlement_timeout))
+        Ok(supports_push
+            && !super::charge::sets_server_memo(request)
+            && zone::is_accepted(details.zones.as_ref(), zone_id)
+            && details.splits.is_none())
     }
 
     /// The Zone, the paying account and its signing key, so a clone used by
@@ -668,7 +792,11 @@ impl TempoZone {
             PendingMatch::Resume { entry, .. } | PendingMatch::ReconcileExpired { entry, .. } => {
                 entry.request.initialized() || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
             }
-            PendingMatch::Blocked { same_terms, .. } => same_terms,
+            // A queued buyer can start a new withdrawal once the active
+            // caller finishes. Authorize that possibility before waiting.
+            PendingMatch::Blocked {
+                same_terms, active, ..
+            } => same_terms && active.is_none(),
         }
     }
 
@@ -730,9 +858,7 @@ impl TempoZone {
             };
         }
         let zone_id = self.zone_id.unwrap_or_default();
-        // Only a withdrawal that reconciliation already resolved (settled
-        // with a late Credential, or past its window with an unknown outcome)
-        // may be evicted once its redemption window and hold end. Unresolved
+        // Only a known late settlement may age out after the hold. Unresolved
         // withdrawals stay until reconciled so retries never pay the merchant
         // a second time.
         pending.retain(|_, entry| {
@@ -753,11 +879,6 @@ impl TempoZone {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_none()
-                && entry
-                    .settled_after_window
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_none()
         });
         let mut entries: Vec<(&String, &Arc<PendingWithdrawal>)> = pending.iter().collect();
         entries.sort_by(|(_, a), (_, b)| a.challenge.id.cmp(&b.challenge.id));
@@ -765,6 +886,22 @@ impl TempoZone {
             let same_terms: Vec<_> = entries
                 .iter()
                 .filter(|(_, entry)| entry.terms.as_deref() == Some(terms.as_str()))
+                // The exact Challenge key was handled above. Concurrent
+                // purchases at distinct verified origins have separate queues.
+                // Never bypass recovery of an idle, expired or late withdrawal.
+                .filter(|(_, entry)| {
+                    let separate = origin
+                        .zip(entry.origin.as_deref())
+                        .is_some_and(|(a, b)| a != b);
+                    !(separate
+                        && entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0
+                        && is_redeemable(&entry.challenge)
+                        && entry
+                            .redeemed_late
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .is_none())
+                })
                 .collect();
             // A redeemable withdrawal for these terms that no payment is
             // waiting on is recovered first: another one that expired or was
@@ -785,7 +922,7 @@ impl TempoZone {
                     };
                 }
             }
-            for (entry_key, entry) in &same_terms {
+            if let Some((entry_key, entry)) = same_terms.first() {
                 // Its Credential was sent after its challenge expired, and its
                 // server may still accept or refuse it. Sending it again for
                 // this challenge could redeem it twice, and a new payment could
@@ -798,24 +935,30 @@ impl TempoZone {
                     .clone();
                 if let Some(sender_tag) = redeemed_late {
                     return PendingMatch::Blocked {
+                        active: None,
                         error: settlement_pending(&entry.challenge, vec![sender_tag], zone_id),
                         same_terms: true,
                     };
                 }
-                // A redeemable one has a payment still waiting on it: another
-                // payment in flight, not one this challenge retries. Sharing
-                // its Credential would leave one of the two unpaid.
-                if is_redeemable(&entry.challenge) {
-                    continue;
-                }
+                // Never start a second withdrawal just because another caller
+                // is already polling the first one.
                 if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                     return PendingMatch::Blocked {
+                        active: Some((*entry).clone()),
                         error: settlement_pending(
                             &entry.challenge,
                             entry.known_sender_tags(),
                             zone_id,
                         ),
                         same_terms: true,
+                    };
+                }
+                // Cancellation can drop the last waiter between the first
+                // pass and this one. A live withdrawal is still redeemable.
+                if is_redeemable(&entry.challenge) {
+                    return PendingMatch::Resume {
+                        key: (*entry_key).clone(),
+                        entry: (*entry).clone(),
                     };
                 }
                 return PendingMatch::ReconcileExpired {
@@ -871,6 +1014,7 @@ impl TempoZone {
             if !is_redeemable(&entry.challenge) {
                 if has_waiters {
                     return PendingMatch::Blocked {
+                        active: Some((*entry).clone()),
                         error: settlement_pending(
                             &entry.challenge,
                             entry.known_sender_tags(),
@@ -885,10 +1029,8 @@ impl TempoZone {
                     same_terms: false,
                 };
             }
-            if has_waiters {
-                continue;
-            }
             return PendingMatch::Blocked {
+                active: has_waiters.then(|| (*entry).clone()),
                 error: settlement_pending(&entry.challenge, entry.known_sender_tags(), zone_id),
                 same_terms: false,
             };
@@ -918,13 +1060,14 @@ impl TempoZone {
             use crate::protocol::methods::tempo::charge::TempoChargeExt;
             request.chain_id()
         };
-        if request.amount_u256()?.is_zero()
-            || self.parent_chain_id != Some(chain_id)
-            || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id))
-        {
+        if request.amount_u256()?.is_zero() {
             return Ok(());
         }
+        let other_chain = self.parent_chain_id != Some(chain_id)
+            || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id));
         let own_key = self.pending_key(challenge, signer, signing_mode);
+        let started = tokio::time::Instant::now();
+        let budget = settlement_timeout(challenge, self.settlement_timeout);
         loop {
             let next = {
                 let mut pending = self
@@ -938,18 +1081,63 @@ impl TempoZone {
                         same_terms,
                     } => {
                         let waiting = Waiting::new(&entry);
-                        Some((key, entry, same_terms, waiting))
+                        Ok((key, entry, same_terms, waiting))
                     }
-                    _ => None,
+                    PendingMatch::Blocked {
+                        active: Some(entry),
+                        error,
+                        ..
+                    } => Err((entry, error)),
+                    _ => return Ok(()),
                 }
             };
-            let Some((key, entry, same_terms, waiting)) = next else {
-                return Ok(());
+            let (key, entry, same_terms, waiting) = match next {
+                Ok(expired) => expired,
+                Err((entry, error)) => {
+                    // Register before checking the count: the last waiter can
+                    // finish or be cancelled as soon as the map lock is released.
+                    let idle = entry.idle.notified();
+                    if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                        let remaining = budget.saturating_sub(started.elapsed());
+                        if remaining.is_zero() || within(remaining, idle).await.is_none() {
+                            return Err(error);
+                        }
+                    }
+                    // Re-read under the map lock. A completed purchase frees the
+                    // scope, but an interrupted one must still be reconciled.
+                    continue;
+                }
             };
             let is_own = key == own_key;
+            let settlement_rpc = if other_chain {
+                let Some(original) = entry.settlement_rpc.as_ref() else {
+                    return Ok(());
+                };
+                original
+            } else {
+                tempo.root()
+            };
+            // A confirmed settlement on the original chain must be reported
+            // before any new purchase, not immediately paid on another chain.
             let result = self
-                .reconcile_expired_entry(&key, &entry, zone_id, is_own, same_terms, tempo)
+                .reconcile_expired_entry(
+                    &key,
+                    &entry,
+                    zone_id,
+                    is_own,
+                    same_terms || other_chain,
+                    settlement_rpc,
+                )
                 .await;
+            *entry
+                .unresolved_hash
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = match &result {
+                Err(MppError::PaymentOutcomeUnknown { transaction_hash }) => {
+                    transaction_hash.parse::<B256>().ok()
+                }
+                _ => None,
+            };
             drop(waiting);
             result?;
         }
@@ -972,38 +1160,54 @@ impl TempoZone {
                 zone_id,
             ));
         };
+        let recovered;
         let sent = match outcome {
             Ok(sent) => sent,
             Err(WithdrawalFailure::Retryable(_) | WithdrawalFailure::Abandoned) => {
                 self.forget(key, withdrawal);
                 return Ok(());
             }
-            Err(failure) => {
-                // Its transaction may have gone through, and no Credential can
-                // redeem it any more: fail closed for the hold, then let a
-                // later purchase pay rather than block it for good.
-                if !is_redeemable(paid) {
-                    withdrawal.hold_after_window();
+            Err(failure @ WithdrawalFailure::OutcomeUnknown(_)) => {
+                // A dropped send response may have preceded inclusion. Only a
+                // receipt for the locally signed hash can resolve that send.
+                let signed = withdrawal
+                    .sent_transaction
+                    .get()
+                    .ok_or_else(|| failure.to_error())?;
+                let hash = signed.hash;
+                let Some(Ok(Some(receipt))) = self
+                    .bounded(
+                        self.rpc_provider
+                            .raw_request::<_, Option<serde_json::Value>>(
+                                "eth_getTransactionReceipt".into(),
+                                [hash],
+                            ),
+                    )
+                    .await
+                else {
+                    return Err(failure.to_error());
+                };
+                if receipt["transactionHash"]
+                    .as_str()
+                    .and_then(|v| v.parse::<B256>().ok())
+                    != Some(hash)
+                {
+                    return Err(failure.to_error());
                 }
-                return Err(failure.to_error());
+                if receipt["status"] == "0x0" {
+                    self.forget(key, withdrawal);
+                    return Ok(());
+                }
+                recovered = signed
+                    .included(&receipt)
+                    .ok_or_else(|| failure.to_error())?;
+                &recovered
             }
         };
-        let settlement = match self
+        // A missing sender tag is not evidence that the payment failed.
+        let settlement = self
             .scan_sent_withdrawal(paid, withdrawal.recipient, zone_id, withdrawal, sent, tempo)
-            .await
-        {
-            Ok(settlement) => settlement,
-            Err(error) => {
-                // Its sender tag can never be read, so no later scan finds its
-                // settlement: past its redemption window, fail closed for the
-                // hold, then let a later purchase pay. A failed read or wait
-                // stays pending for a retry to reconcile.
-                if matches!(error, MppError::PaymentOutcomeUnknown { .. }) && !is_redeemable(paid) {
-                    withdrawal.hold_after_window();
-                }
-                return Err(error);
-            }
-        };
+            .await?;
         let sender_tag = format!("{:#x}", settlement.sender_tag);
         if settlement.bounced {
             self.forget(key, withdrawal);
@@ -1231,6 +1435,7 @@ impl TempoZone {
                         .or_insert_with(|| {
                             inserted = true;
                             Arc::new(PendingWithdrawal {
+                                settlement_rpc: Some(tempo.root().clone()),
                                 challenge: challenge.clone(),
                                 signer_scope: scope.clone(),
                                 recipient: challenge_recipient,
@@ -1240,9 +1445,11 @@ impl TempoZone {
                                 derived: Mutex::default(),
                                 redeemed_late: Mutex::default(),
                                 waiters: Default::default(),
+                                idle: Default::default(),
                                 sending: Default::default(),
                                 sent: Default::default(),
                                 sent_transaction: Default::default(),
+                                unresolved_hash: Default::default(),
                                 settlement_cursor: Mutex::default(),
                                 settled_after_window: Default::default(),
                             })
@@ -1344,7 +1551,7 @@ impl TempoZone {
                     || withdrawal.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0;
                 // Marks the withdrawal as sending before the last abandonment
                 // check, so no payment forgets it once the send may start.
-                let begin_send = |hash: B256| {
+                let begin_send = |signed: SignedWithdrawal| {
                     withdrawal
                         .sending
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1356,7 +1563,7 @@ impl TempoZone {
                     }
                     // Only one request is ever sent per withdrawal: an earlier
                     // one that sent keeps its hash.
-                    let _ = withdrawal.sent_transaction.set(hash);
+                    let _ = withdrawal.sent_transaction.set(signed);
                     withdrawal
                         .sent
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1378,7 +1585,7 @@ impl TempoZone {
                             let transaction_hash = withdrawal
                                 .sent_transaction
                                 .get()
-                                .map(|hash| format!("{hash:#x}"))
+                                .map(|signed| format!("{:#x}", signed.hash))
                                 .unwrap_or_default();
                             own_error = Some(MppError::PaymentOutcomeUnknown {
                                 transaction_hash: transaction_hash.clone(),
@@ -1521,7 +1728,7 @@ impl TempoZone {
         signer: &TempoPrimitiveSigner,
         signing_mode: &TempoSigningMode,
         abandoned: &(dyn Fn() -> bool + Sync),
-        begin_send: &(dyn Fn(B256) -> bool + Sync),
+        begin_send: &(dyn Fn(SignedWithdrawal) -> bool + Sync),
     ) -> Result<SentWithdrawal, (WithdrawalFailure, MppError)> {
         let abandon = || (WithdrawalFailure::Abandoned, abandoned_error());
         // Signing reads the Zone through shared code whose errors may name the
@@ -1688,7 +1895,15 @@ impl TempoZone {
         }
         // The last point a dropped payment can stop the withdrawal: once the
         // send starts, its outcome is kept for a retry to reconcile.
-        if !begin_send(hash) {
+        let withdrawal = SignedWithdrawal {
+            hash,
+            sender: from,
+            token: currency,
+            recipient,
+            amount: amount_u128,
+            memo: B256::from(memo),
+        };
+        if !begin_send(withdrawal) {
             return Err(abandon());
         }
         // A send that never answers may still have been admitted: its outcome
@@ -1732,40 +1947,7 @@ impl TempoZone {
             }
             _ => return Err(unknown()),
         }
-        // The withdrawal succeeded, but its event doesn't describe the
-        // withdrawal signed here: its outcome is unknown, so no flow pays the
-        // challenge another way. A Zone RPC that redacts other contracts' logs
-        // leaves the event out of the receipt: then the sender tag is derived
-        // from the outbox's state at the receipt's block.
-        let sender_tags = match withdrawal_requested(&receipt) {
-            Some(event) => {
-                if !(event.sender == from
-                    && event.token == currency
-                    && event.to == recipient
-                    && event.amount == amount_u128
-                    && event.memo == B256::from(memo))
-                {
-                    return Err(unknown());
-                }
-                Some(vec![zone::sender_tag(
-                    event.sender,
-                    hash,
-                    event.fallbackNonce,
-                )])
-            }
-            None => None,
-        };
-        let block_hash = receipt_block_hash(&receipt);
-        // Without the event, only the block derives the tag.
-        if block_hash.is_none() && sender_tags.is_none() {
-            return Err(unknown());
-        }
-        Ok(SentWithdrawal {
-            block_hash,
-            sender: from,
-            transaction_hash: hash,
-            sender_tags,
-        })
+        withdrawal.included(&receipt).ok_or_else(unknown)
     }
 
     /// Whether the Zone refused the withdrawal `hash` whose send failed with
@@ -1991,12 +2173,25 @@ impl TempoZone {
                 ),
         )
         .await;
-        let moved = match lookup {
-            Some(Ok(Some(receipt))) => included_block(&receipt, sent.transaction_hash),
-            _ => None,
+        let Some(Ok(Some(receipt))) = lookup else {
+            return lock().block_hash != Some(known);
         };
+        let moved = included_block(&receipt, sent.transaction_hash);
+        // The first receipt may have redacted the event. Prefer an exact
+        // sender tag only after matching every field of the signed transfer.
+        let exact = withdrawal
+            .sent_transaction
+            .get()
+            .filter(|signed| signed.hash == sent.transaction_hash)
+            .and_then(|signed| signed.included(&receipt))
+            .and_then(|included| included.sender_tags);
         let mut derived = lock();
         if derived.block_hash != Some(known) {
+            return true;
+        }
+        if let (Some(block), Some(tags)) = (moved, exact) {
+            derived.block_hash = Some(block);
+            derived.sender_tags = Some((block, tags));
             return true;
         }
         match moved {
@@ -2349,10 +2544,14 @@ enum PendingMatch {
         entry: Arc<PendingWithdrawal>,
         same_terms: bool,
     },
-    /// A blocking withdrawal that fails closed immediately. `same_terms`
+    /// A blocking withdrawal. Only an active waiter can signal progress. `same_terms`
     /// when it paid this challenge's terms, so paying the challenge would
     /// resume it rather than start a new withdrawal.
-    Blocked { error: MppError, same_terms: bool },
+    Blocked {
+        error: MppError,
+        same_terms: bool,
+        active: Option<Arc<PendingWithdrawal>>,
+    },
 }
 
 fn is_resume_only() -> bool {
@@ -2400,9 +2599,14 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0
+        if self
+            .0
             .waiters
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 

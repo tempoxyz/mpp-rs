@@ -1603,12 +1603,11 @@ async fn test_serializes_nonces_across_challenges() {
         .with_settlement_timeout(Duration::ZERO);
     let (provider, _) = provider_with_zone(zone).await;
     let first = challenge_with(json!({}), None);
-    // Another payment: a challenge for the same terms would share the
-    // first withdrawal.
+    // Distinct merchants can pay concurrently, but share the account nonce.
     let mut second = first.clone();
     second.id = "other-challenge".into();
     let mut request = second.request.decode_value().unwrap();
-    request["amount"] = json!("2000000");
+    request["recipient"] = json!("0x9999999999999999999999999999999999999999");
     second.request = Base64UrlJson::from_value(&request).unwrap();
     let other = provider.clone();
     let (a, b) = tokio::join!(provider.pay(&first), other.pay(&second));
@@ -2499,6 +2498,7 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
     let signing_mode = TempoSigningMode::Direct;
     let key = zone.pending_key(&expired, &signer, &signing_mode);
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: expired.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: expired
@@ -2513,9 +2513,11 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         // Sent by a payment that never saw its outcome.
         sent: true.into(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2585,6 +2587,7 @@ fn insert_withdrawal_with(
     let signer = TempoPrimitiveSigner::from(payer());
     let signing_mode = TempoSigningMode::Direct;
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2604,8 +2607,10 @@ fn insert_withdrawal_with(
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2793,6 +2798,7 @@ async fn test_unsent_withdrawal_is_not_resumed() {
     let signer = TempoPrimitiveSigner::from(payer());
     let signing_mode = TempoSigningMode::Direct;
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2807,8 +2813,10 @@ async fn test_unsent_withdrawal_is_not_resumed() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2836,6 +2844,7 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
     // A replacement withdrawal stored, and not yet sent, after a retry found a
     // sent one and skipped its spending checks.
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2850,8 +2859,10 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -2896,6 +2907,7 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
     // panicked or was aborted) before storing the outcome.
     let hash = B256::repeat_byte(0x42);
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2910,9 +2922,11 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: std::sync::atomic::AtomicBool::new(true),
-        sent_transaction: std::sync::OnceLock::from(hash),
+        unresolved_hash: Default::default(),
+        sent_transaction: std::sync::OnceLock::from(signed_withdrawal(hash)),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
     });
@@ -2938,8 +2952,69 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
 }
 
 #[tokio::test]
-async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
+async fn overlapping_purchases_wait_for_the_first_withdrawal_to_settle() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (zone_url, _) = spawn_rpc(recording_zone_handler(sent.clone())).await;
+    let (tempo_url, _) = settling_tempo_rpc(
+        sent.clone(),
+        Arc::new(Mutex::new((true, B256::repeat_byte(0x44)))),
+    )
+    .await;
+    let zone = TempoZone::new(zone_url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::from_secs(2));
+    let provider = TempoProvider::new(payer(), tempo_url)
+        .unwrap()
+        .with_zone(zone)
+        .unwrap();
+    let first = challenge_with(json!({}), expires_in(600));
+    let second = same_terms(json!({}), "second-purchase");
+    let (limits, calls) = counting_limits();
+    let provider = crate::client::spend::LimitedProvider::new(provider, limits);
+    let (one, two) = tokio::join!(provider.pay(&first), provider.pay(&second));
+    assert_eq!(one.unwrap().challenge.id, first.id);
+    assert_eq!(two.unwrap().challenge.id, second.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_same_terms_purchases_queue_only_within_a_verified_origin() {
     let (provider, sent, _) = resumable_provider().await;
+    let first = challenge_with(json!({}), expires_in(600));
+    let entry = insert_withdrawal(
+        &provider,
+        &first,
+        "https://api.example.com",
+        B256::repeat_byte(0x77),
+    );
+    let _waiting = Waiting::new(&entry);
+    let other = "https://other.example.com/paid";
+    let second = same_terms(json!({}), "other-purchase");
+    // An unknown origin cannot establish a separate purchase. An exact
+    // Challenge replay from a different origin cannot do so either.
+    for error in [
+        provider.pay(&second).await.unwrap_err(),
+        provider
+            .pay_with_context(&first, context_for(other))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(pending_challenge_id(error), first.id);
+    }
+    assert!(sent.lock().unwrap().is_empty());
+    let error = provider
+        .pay_with_context(&second, context_for(other))
+        .await
+        .unwrap_err();
+    assert_eq!(pending_challenge_id(error), second.id);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(entry.waiters.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
+    let (provider, sent) = quoting_provider(&[5]).await;
     let origin = "https://api.example.com/paid";
     let first = challenge_with(json!({}), expires_in(600));
     let entry = insert_withdrawal(
@@ -2948,18 +3023,36 @@ async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
         "https://api.example.com",
         B256::repeat_byte(0x77),
     );
-    // Another payment is still waiting on it: a concurrent request with the
-    // same terms is a payment of its own.
     let waiting = Waiting::new(&entry);
-    let second = same_terms(json!({}), "zone-challenge-2");
-    let error = provider
-        .pay_with_context(&second, context_for(origin))
-        .await
-        .unwrap_err();
-    assert_eq!(pending_challenge_id(error), second.id);
-    assert_eq!(sent.lock().unwrap().len(), 1);
+    let pull = same_terms(json!({"supportedModes":["pull"]}), "pull-only");
+    let push = same_terms(json!({"supportedModes":["push"]}), "push-only");
+    assert_eq!(provider.payment_fee(&push).await.unwrap(), Some(5));
+    assert_eq!(provider.payment_fee(&pull).await.unwrap(), Some(0));
+    assert!(!provider.resumes_payment(&same_terms(json!({}), "queued")));
+    for second in [
+        same_terms(json!({}), "zone-challenge-2"),
+        same_terms(json!({"amount":"2000"}), "zone-challenge-3"),
+    ] {
+        let error = provider
+            .pay_with_context(&second, context_for(origin))
+            .await
+            .unwrap_err();
+        assert_eq!(pending_challenge_id(error), first.id);
+        assert!(sent.lock().unwrap().is_empty());
+    }
     drop(waiting);
     assert_eq!(entry.waiters.load(Ordering::SeqCst), 0);
+    let zone = provider.zone.as_ref().unwrap();
+    assert!(matches!(
+        zone.find_pending(
+            &same_terms(json!({}), "after-cancel"),
+            Some("https://api.example.com"),
+            &TempoPrimitiveSigner::from(payer()),
+            &TempoSigningMode::Direct
+        ),
+        PendingMatch::Resume { .. }
+    ));
+    assert!(entry.redeemed_late.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -3445,6 +3538,7 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
     // A withdrawal an earlier payment started and whose request has not yet
     // returned, as one whose caller was dropped mid-send would be.
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: earlier.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: earlier
@@ -3459,8 +3553,10 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -3493,6 +3589,7 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
     let signing_mode = TempoSigningMode::Direct;
     let key = zone.pending_key(&challenge, &signer, &signing_mode);
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -3507,8 +3604,10 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: Default::default(),
+        unresolved_hash: Default::default(),
         sent_transaction: Default::default(),
         settlement_cursor: Mutex::default(),
         settled_after_window: Default::default(),
@@ -3756,6 +3855,74 @@ async fn test_sent_unresolved_withdrawal_stays_pending_past_expiry_until_reconci
     );
 }
 
+fn signed_withdrawal(hash: B256) -> SignedWithdrawal {
+    SignedWithdrawal {
+        hash,
+        sender: payer().address(),
+        token: CURRENCY,
+        recipient: MERCHANT,
+        amount: 1_000_000,
+        memo: B256::ZERO,
+    }
+}
+
+#[tokio::test]
+async fn recovered_receipt_uses_the_signed_withdrawals_event_without_block_state() {
+    let (provider, sent, _) = resumable_provider().await;
+    let _ = provider
+        .pay(&challenge_with(json!({}), None))
+        .await
+        .unwrap_err();
+    let raw = sent.lock().unwrap()[0].clone();
+    let mut receipt = zone_receipt(&raw, "0x1", json!([withdrawal_requested_log(&raw)]));
+    receipt.as_object_mut().unwrap().remove("blockHash");
+    let mut signed = signed_withdrawal(tx_hash(&raw));
+    signed.memo = withdrawal_requested(&receipt).unwrap().memo;
+    assert_eq!(
+        signed.included(&receipt).unwrap().sender_tags,
+        Some(vec![sent_sender_tag(&sent)])
+    );
+    signed.amount += 1;
+    assert!(signed.included(&receipt).is_none());
+}
+
+#[tokio::test]
+async fn expired_unknown_send_requires_a_matching_revert_to_retry() {
+    let hash = B256::repeat_byte(42);
+    let returned = Arc::new(Mutex::new(B256::ZERO));
+    let reply = returned.clone();
+    let (url, _) = spawn_rpc(Arc::new(move |method, params| {
+        assert_eq!(method, "eth_getTransactionReceipt");
+        assert_eq!(params[0], json!(hash));
+        Ok(json!({"transactionHash": *reply.lock().unwrap(), "status": "0x0"}))
+    }))
+    .await;
+    let (provider, _) = provider_with_zone(TempoZone::new(url, MODERATO_ZONE_3).unwrap()).await;
+    let expired = challenge_with(json!({}), expired_ago(600));
+    let zone = provider.zone.as_ref().unwrap();
+    let mut entry = insert_withdrawal_with(&provider, &expired, "https://api.example.com", None);
+    let (key, _) = zone.pending.lock().unwrap().drain().next().unwrap();
+    let inner = Arc::get_mut(&mut entry).unwrap();
+    inner.sent_transaction.set(signed_withdrawal(hash)).unwrap();
+    inner.request = OnceCell::new_with(Some(Err(WithdrawalFailure::OutcomeUnknown(format!(
+        "{hash:#x}"
+    )))));
+    zone.pending
+        .lock()
+        .unwrap()
+        .insert(key.clone(), entry.clone());
+    let reconcile =
+        || zone.reconcile_expired_entry(&key, &entry, 3, false, true, &zone.rpc_provider);
+    assert!(matches!(
+        reconcile().await,
+        Err(MppError::PaymentOutcomeUnknown { .. })
+    ));
+    assert!(zone.pending.lock().unwrap().contains_key(&key));
+    *returned.lock().unwrap() = hash;
+    reconcile().await.unwrap();
+    assert!(zone.pending.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn test_expired_unresolved_withdrawal_bounced_reconciles_and_allows_fresh_payment() {
     let (provider, sent, logs) = resumable_provider().await;
@@ -3871,6 +4038,24 @@ async fn test_expired_unresolved_withdrawal_late_settlement_reconciles_without_e
         *entry.redeemed_late.lock().unwrap(),
         Some(format!("{sender_tag:#x}"))
     );
+
+    // A retry on another chain changes the terms, not the fact that the
+    // merchant was paid. It must not fall through to direct payment.
+    let zone = provider.zone.as_ref().unwrap();
+    let other = same_terms(json!({"chainId":4217}), "other-chain");
+    for _ in 0..2 {
+        let error = zone
+            .pays(
+                &other,
+                &other.request.decode().unwrap(),
+                4217,
+                Some("https://api.example.com"),
+                &TempoPrimitiveSigner::from(payer()),
+                &TempoSigningMode::Direct,
+            )
+            .unwrap_err();
+        assert_eq!(pending_challenge_id(error), expired.id);
+    }
 
     // A second same-terms retry still fails closed: the reconciled entry stays,
     // so it can't send a fresh withdrawal for an order already paid.
@@ -4190,7 +4375,7 @@ async fn test_expired_never_sent_withdrawal_blocks_nothing() {
 }
 
 #[tokio::test]
-async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking_after_the_grace() {
+async fn test_unknown_withdrawal_still_blocks_after_the_grace() {
     let sent = Arc::new(Mutex::new(Vec::new()));
     // The block holding the withdrawal added too many to tell which is its.
     let (zone_url, _) =
@@ -4207,8 +4392,7 @@ async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking
     let expired = challenge_with(json!({}), expired_ago(301));
     let entry = insert_withdrawal_with(&provider, &expired, "https://api.example.com", None);
 
-    // Reconciling can never find its settlement, so it fails closed for the
-    // hold.
+    // No confirmed settlement means no timer can release this payment.
     let same = same_terms(json!({}), "zone-challenge-same-unknown");
     let error = provider
         .pay_with_context(&same, context_for(origin))
@@ -4218,19 +4402,15 @@ async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking
         matches!(error, MppError::PaymentOutcomeUnknown { .. }),
         "{error}"
     );
-    assert!(entry.settled_after_window.lock().unwrap().is_some());
+    assert!(entry.settled_after_window.lock().unwrap().is_none());
     assert!(sent.lock().unwrap().is_empty());
-
-    // Once the grace has passed, a later purchase with the same terms pays.
-    *entry.settled_after_window.lock().unwrap() =
-        Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(301));
     let later = same_terms(json!({}), "zone-challenge-same-after-grace");
     provider
         .pay_with_context(&later, context_for(origin))
         .await
         .unwrap_err();
-    assert_eq!(sent.lock().unwrap().len(), 1);
-    assert!(!provider
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(provider
         .zone
         .as_ref()
         .unwrap()
@@ -4239,10 +4419,104 @@ async fn test_expired_withdrawal_whose_sender_tags_cannot_be_read_stops_blocking
         .unwrap()
         .values()
         .any(|current| current.challenge.id == expired.id));
+
+    let zone = provider.zone.as_ref().unwrap().clone();
+    assert!(!zone.acknowledge_reconciled_withdrawal(B256::repeat_byte(1)));
+    let waiting = Waiting::new(&entry);
+    assert!(!zone.acknowledge_reconciled_withdrawal(B256::ZERO));
+    drop(waiting);
+    assert!(zone.acknowledge_reconciled_withdrawal(B256::ZERO));
+    assert!(!zone.acknowledge_reconciled_withdrawal(B256::ZERO));
+    assert!(provider
+        .zone
+        .as_ref()
+        .unwrap()
+        .pending
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(sent.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn test_challenge_on_another_chain_is_blocked_by_an_expired_withdrawal_only_for_the_grace() {
+async fn other_chain_reconciles_bounce_only_on_original_rpc() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let origin = "https://api.example.com";
+    let first = challenge_with(json!({}), expires_in(600));
+    provider
+        .pay_with_context(&first, context_for(origin))
+        .await
+        .unwrap_err();
+    let zone = provider.zone.as_ref().unwrap();
+    let (key, mut entry) = zone.pending.lock().unwrap().drain().next().unwrap();
+    Arc::get_mut(&mut entry).unwrap().challenge.expires = expired_ago(600);
+    zone.pending.lock().unwrap().insert(key, entry);
+    *logs.lock().unwrap() = json!([settlement_log(
+        sent_sender_tag(&sent),
+        false,
+        B256::repeat_byte(0x44)
+    )]);
+    let other = same_terms(json!({"chainId":4217}), "other-chain");
+    let (url, calls) = unused_zone_rpc().await;
+    let rpc = crate::client::tempo::rpc_provider(url.parse().unwrap(), None);
+    zone.reconcile_expired_blocking(
+        &other,
+        &other.request.decode().unwrap(),
+        4217,
+        Some(origin),
+        &TempoPrimitiveSigner::from(payer()),
+        &TempoSigningMode::Direct,
+        &rpc,
+    )
+    .await
+    .unwrap();
+    assert!(zone.pending.lock().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn refreshed_event_resolves_a_redacted_outbox_without_nonce_derivation() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let handler = redacting_zone_handler(sent.clone(), 0, 100, Arc::default());
+    let raw = sent.clone();
+    let (url, _) = spawn_rpc(Arc::new(move |method, params| {
+        if method == "eth_getTransactionReceipt" {
+            let raw = raw.lock().unwrap()[0].clone();
+            return Ok(zone_receipt(
+                &raw,
+                "0x1",
+                json!([withdrawal_requested_log(&raw)]),
+            ));
+        }
+        handler(method, params)
+    }))
+    .await;
+    let logs = Arc::new(Mutex::new(json!([])));
+    let (tempo_url, _) = tempo_rpc(logs.clone()).await;
+    let zone = TempoZone::new(url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::ZERO);
+    let provider = TempoProvider::new(payer(), tempo_url)
+        .unwrap()
+        .with_zone(zone)
+        .unwrap();
+    let first = challenge_with(json!({}), expires_in(600));
+    assert!(matches!(
+        provider.pay(&first).await,
+        Err(MppError::PaymentOutcomeUnknown { .. })
+    ));
+    *logs.lock().unwrap() = json!([settlement_log(
+        sent_sender_tag(&sent),
+        true,
+        B256::repeat_byte(0x44)
+    )]);
+    provider.pay(&first).await.unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_another_chain_cannot_expire_an_unresolved_withdrawal() {
     let (provider, sent, _) = resumable_provider().await;
     let expired = challenge_with(json!({}), expired_ago(301));
     let entry = insert_withdrawal(
@@ -4265,15 +4539,9 @@ async fn test_challenge_on_another_chain_is_blocked_by_an_expired_withdrawal_onl
             &TempoSigningMode::Direct,
         )
     };
-    // Nothing on that chain reconciles it, so it fails closed for the hold.
     assert_eq!(pending_challenge_id(pays().unwrap_err()), expired.id);
-    assert!(entry.settled_after_window.lock().unwrap().is_some());
-
-    // Once the grace has passed, it no longer blocks the other chain.
-    *entry.settled_after_window.lock().unwrap() =
-        Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(301));
-    assert!(!pays().unwrap());
-    assert!(zone.pending.lock().unwrap().is_empty());
+    assert!(entry.settled_after_window.lock().unwrap().is_none());
+    assert!(!zone.pending.lock().unwrap().is_empty());
     assert!(sent.lock().unwrap().is_empty());
 }
 

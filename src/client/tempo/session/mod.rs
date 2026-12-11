@@ -2090,7 +2090,9 @@ impl TempoSessionProvider {
     ///
     /// The first request advertises `tempo/charge`. A supporting server returns
     /// a zero-amount proof challenge, which this provider signs with the same
-    /// root/access-key identity used for the session. The authorized response
+    /// root/access-key identity used for the session. A hostname realm implies
+    /// HTTPS on its default port. For another origin, configure the realm via
+    /// [`Self::with_trusted_tempo_proof_realm`]. The authorized response
     /// carries `Payment-Session-Snapshot`; this provider reconciles it with
     /// TIP-1034 on-chain state, persists it, and activates it in memory.
     /// Importing an unknown channel requires an explicitly configured origin;
@@ -2220,6 +2222,17 @@ impl TempoSessionProvider {
         Ok(challenge.clone())
     }
 
+    fn accepts_bootstrap_realm(&self, requested: &reqwest::Url, realm: &str) -> bool {
+        // An explicit trust entry adds a realm; it doesn't replace the default.
+        // A hostname alone cannot distinguish services on different ports.
+        self.trusted_tempo_proof_realm(requested) == Some(realm)
+            || (requested.scheme() == "https"
+                && requested.port().is_none()
+                && requested
+                    .host_str()
+                    .is_some_and(|host| host.eq_ignore_ascii_case(realm)))
+    }
+
     async fn try_bootstrap_with_headers(
         &self,
         client: &reqwest::Client,
@@ -2277,12 +2290,7 @@ impl TempoSessionProvider {
 
             if reqwest::Url::parse(url).ok().is_none_or(|requested| {
                 requested.origin() != challenge_response.url().origin()
-                    || crate::client::flow::is_cross_realm_proof_with_trust(
-                        &challenge,
-                        &requested,
-                        &headers,
-                        self.trusted_tempo_proof_realm(&requested),
-                    )
+                    || !self.accepts_bootstrap_realm(&requested, &challenge.realm)
             }) {
                 return Err(MppError::InvalidConfig(
                     "refusing to sign a session bootstrap proof for a different HTTP origin or realm".into(),
@@ -2619,12 +2627,7 @@ impl TempoSessionProvider {
         {
             return Ok(true);
         }
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&key)
-            .await
-            .map_err(Self::store_error)?;
+        let (_store_lease, _process_lease) = self.acquire_payment_leases(&key, challenge).await?;
         if self
             .channels
             .lock()
@@ -3066,13 +3069,9 @@ impl TempoSessionProvider {
         self.check_policy(challenge)?;
         self.bind_origin(url)?;
         ensure_redirect_safe_credential_header(challenge)?;
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&key)
-            .await
-            .map_err(Self::store_error)?;
+        let (_store_lease, _process_lease) =
+            self.acquire_management_leases(&key, challenge).await?;
         let _funding = self.acquire_funding_lock(&key, challenge).await?;
         self.top_up_with_lease(
             client,
@@ -3100,7 +3099,7 @@ impl TempoSessionProvider {
             .prepare_top_up(headers, challenge, channel_id_hex, additional_deposit)
             .await?;
         let receipt = self
-            .submit_top_up(client, url, challenge, &prepared)
+            .submit_top_up(client, url, challenge, &prepared, true)
             .await?;
         self.record_top_up(url, &prepared, None).await?;
         Ok(receipt)
@@ -3160,11 +3159,8 @@ impl TempoSessionProvider {
         Ok(receipt)
     }
 
-    /// A top-up that holds the payment lock only while it is recorded, so
-    /// vouchers can be signed while it is read, signed and submitted. Signing
-    /// only reads channel state. It holds the funding lock throughout, so it
-    /// is skipped when another top-up already restored `reserve`, and a
-    /// foreground top-up waiting on it plans against the raised deposit.
+    /// Take only the scope's store and funding leases, in foreground order.
+    /// Waiting on another provider or the POST must not hold the global lock.
     #[allow(clippy::too_many_arguments)]
     async fn top_up_in_background(
         &self,
@@ -3185,25 +3181,40 @@ impl TempoSessionProvider {
         let Some(key) = key else {
             return Ok(());
         };
-        let funding = self.acquire_funding_lock(&key, challenge).await?;
-        let covered = self
-            .channels
-            .lock()
-            .unwrap()
-            .get(&key)
-            .filter(|entry| entry.channel_id.to_string() == channel_id_hex)
-            .is_none_or(|entry| entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve);
-        if covered {
+        let _store_lease =
+            tokio::time::timeout(self.management_timeout, self.channel_store.acquire(&key))
+                .await
+                .map_err(|_| {
+                    MppError::Http("timed out waiting for background top-up lease".into())
+                })?
+                .map_err(Self::store_error)?;
+        // One deadline covers all preparation under the lease, including
+        // store reads and signing. The POST has its own outcome tracking.
+        let Some((_funding, prepared)) = tokio::time::timeout(self.management_timeout, async {
+            let funding = self.acquire_funding_lock(&key, challenge).await?;
+            let Some(mut entry) = self.channels.lock().unwrap().get(&key).cloned() else {
+                return Ok::<_, MppError>(None);
+            };
+            if entry.channel_id.to_string() != channel_id_hex {
+                return Ok(None);
+            }
+            self.merge_stored_channel(&key, &mut entry).await?;
+            if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve {
+                return Ok(None);
+            }
+            let prepared = self
+                .prepare_top_up(headers, challenge, channel_id_hex, additional_deposit)
+                .await?;
+            Ok(Some((funding, prepared)))
+        })
+        .await
+        .map_err(|_| MppError::Http("timed out preparing background top-up".into()))??
+        else {
             return Ok(());
-        }
-        let prepared = self
-            .prepare_top_up(headers, challenge, channel_id_hex, additional_deposit)
-            .await?;
-        self.submit_top_up(client, url, challenge, &prepared)
+        };
+        self.submit_top_up(client, url, challenge, &prepared, false)
             .await?;
         let previous = self.raise_local_deposit(&prepared, channel_id_hex);
-        drop(funding);
-        let _process_lease = self.acquire_payment_lock(challenge).await?;
         self.record_top_up(url, &prepared, previous).await
     }
 
@@ -3357,6 +3368,7 @@ impl TempoSessionProvider {
         url: &str,
         challenge: &PaymentChallenge,
         prepared: &PreparedTopUp,
+        read_error_body: bool,
     ) -> Result<Option<Receipt>, MppError> {
         use reqwest::header::WWW_AUTHENTICATE;
 
@@ -3436,6 +3448,11 @@ impl TempoSessionProvider {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| crate::protocol::core::parse_receipt(value).ok());
         if !status.is_success() {
+            // Background failures have no diagnostic consumer. Release the
+            // channel lease without waiting for a potentially stalled body.
+            if !read_error_body {
+                return Err(MppError::Http(format!("top-up POST returned {status}")));
+            }
             let body = self.management_body(response).await;
             return Err(MppError::Http(format!(
                 "top-up POST returned {status}: {body}"
@@ -3670,13 +3687,9 @@ impl TempoSessionProvider {
         {
             self.bind_origin(url)?;
             ensure_redirect_safe_credential_header(challenge)?;
-            let _process_lease = self.acquire_payment_lock(challenge).await?;
             let (key, _) = self.expected_channel_key(challenge)?;
-            let _store_lease = self
-                .channel_store
-                .acquire(&key)
-                .await
-                .map_err(Self::store_error)?;
+            let (_store_lease, _process_lease) =
+                self.acquire_management_leases(&key, challenge).await?;
             let _funding = self.acquire_funding_lock(&key, challenge).await?;
             // Another request may have funded the channel while this waited.
             let deposit = self
@@ -4126,6 +4139,25 @@ impl TempoSessionProvider {
         Ok(true)
     }
 
+    // Preserve a fresh challenge's full queue window. Top-ups and close can
+    // refresh stale challenges, so give them at least the management timeout.
+    async fn acquire_management_leases(
+        &self,
+        key: &str,
+        challenge: &PaymentChallenge,
+    ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
+        let remaining = challenge
+            .expires_at()
+            .and_then(|expires| Duration::try_from(expires - time::OffsetDateTime::now_utc()).ok())
+            .unwrap_or_default();
+        tokio::time::timeout(
+            self.management_timeout.max(remaining),
+            self.acquire_leases(key),
+        )
+        .await
+        .map_err(|_| MppError::Http("timed out waiting for session management leases".into()))?
+    }
+
     /// Close the payment channel and settle on-chain.
     ///
     /// Sends a close credential to the server, which triggers on-chain settlement.
@@ -4173,13 +4205,10 @@ impl TempoSessionProvider {
             }
         }
 
-        let _process_lease = self.acquire_payment_lock(&challenge).await?;
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&expected_key)
-            .await
-            .map_err(Self::store_error)?;
+        let (_store_lease, _process_lease) = self
+            .acquire_management_leases(&expected_key, &challenge)
+            .await?;
         let entry = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -4258,13 +4287,10 @@ impl TempoSessionProvider {
         let Some(challenge) = self.last_challenge.lock().unwrap().clone() else {
             return Ok(None);
         };
-        let _process_lease = self.acquire_payment_lock(&challenge).await?;
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let _store_lease = self
-            .channel_store
-            .acquire(&expected_key)
-            .await
-            .map_err(Self::store_error)?;
+        let (_store_lease, _process_lease) = self
+            .acquire_management_leases(&expected_key, &challenge)
+            .await?;
         let entry = self
             .channels
             .lock()
@@ -4375,13 +4401,8 @@ impl TempoSessionProvider {
     ) -> Result<PaymentCredential, MppError> {
         challenge.validate_for_session(crate::protocol::methods::tempo::METHOD_NAME)?;
         self.check_policy(challenge)?;
-        let process_lease = self.acquire_payment_lock(challenge).await?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let store_lease = self
-            .channel_store
-            .acquire(&key)
-            .await
-            .map_err(Self::store_error)?;
+        let (store_lease, process_lease) = self.acquire_payment_leases(&key, challenge).await?;
         let credential = self.payment_credential_inner(challenge, top_up).await?;
         self.pending_payment_leases.lock().unwrap().insert(
             challenge.id.clone(),
@@ -4394,6 +4415,61 @@ impl TempoSessionProvider {
             },
         );
         Ok(credential)
+    }
+
+    /// Wait for a busy scope outside the process queue, and never reserve a
+    /// scope while queued behind a different payment.
+    async fn acquire_leases(
+        &self,
+        key: &str,
+    ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
+        let mut handoff = Duration::from_millis(10);
+        loop {
+            let started = tokio::time::Instant::now();
+            let store = self
+                .channel_store
+                .acquire(key)
+                .await
+                .map_err(Self::store_error)?;
+            if let Ok(process) = self.payment_lock.clone().try_lock_owned() {
+                return Ok((store, process));
+            }
+            drop(store);
+            // A remote or SQLite store can take more than one polling interval
+            // even when idle. Allow for the latency just observed, and back off
+            // after missed handoffs instead of losing every turn to a slow read.
+            handoff = handoff
+                .max(
+                    started
+                        .elapsed()
+                        .saturating_mul(2)
+                        .min(Duration::from_millis(100)),
+                )
+                .min(self.management_timeout);
+            let process = self.payment_lock.clone().lock_owned().await;
+            if let Ok(store) = tokio::time::timeout(handoff, self.channel_store.acquire(key)).await
+            {
+                return Ok((store.map_err(Self::store_error)?, process));
+            }
+            handoff = handoff.saturating_mul(2);
+        }
+    }
+
+    async fn acquire_payment_leases(
+        &self,
+        key: &str,
+        challenge: &PaymentChallenge,
+    ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
+        let leases = self.acquire_leases(key);
+        let Some(expires) = challenge.expires_at() else {
+            return leases.await;
+        };
+        let remaining = (expires - time::OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or_default();
+        tokio::time::timeout(remaining, leases)
+            .await
+            .map_err(|_| MppError::PaymentExpired(challenge.expires.clone()))?
     }
 
     /// Waits for the payment lock, but not past the challenge's expiry: an
@@ -8239,17 +8315,28 @@ mod tests {
                 StatusCode::OK.into_response()
             })
             .await;
-            provider
-                .top_up_with_headers_for_challenge(
-                    &reqwest::Client::new(),
-                    &url,
-                    reqwest::header::HeaderMap::new(),
-                    &challenge,
-                    &channel_id.to_string(),
-                    1_000,
-                )
+            // A cached challenge can expire before the management request.
+            // Contend the lease so even a memory store needs more than one poll.
+            challenge.expires = Some("2020-01-01T00:00:00Z".into());
+            provider.bind_origin(&url).unwrap();
+            let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+            let held = provider.channel_store.acquire(&key).await.unwrap();
+            let client = reqwest::Client::new();
+            let channel = channel_id.to_string();
+            let top_up = provider.top_up_with_headers_for_challenge(
+                &client,
+                &url,
+                reqwest::header::HeaderMap::new(),
+                &challenge,
+                &channel,
+                1_000,
+            );
+            tokio::pin!(top_up);
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut top_up)
                 .await
-                .unwrap();
+                .is_err());
+            drop(held);
+            top_up.await.unwrap();
             let posted = posted.lock().unwrap();
             assert_eq!(posted.len(), 2);
             assert_eq!(posted[0].0, "test-id");
@@ -8526,13 +8613,26 @@ mod tests {
 
     #[tokio::test]
     async fn top_up_error_body_read_is_bounded_by_the_management_deadline() {
+        stalled_top_up_error_body(false).await;
+    }
+
+    #[tokio::test]
+    async fn background_top_up_skips_stalled_error_body() {
+        stalled_top_up_error_body(true).await;
+    }
+
+    async fn stalled_top_up_error_body(background: bool) {
         use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
         use tokio::io::AsyncWriteExt;
 
         let payee = Address::repeat_byte(0x11);
         let currency = Address::repeat_byte(0x22);
         let mut provider = make_test_provider();
-        provider.management_timeout = std::time::Duration::from_millis(200);
+        provider.management_timeout = if background {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(200)
+        };
         let channel_id = seed_precompile_channel(&provider, payee, currency, 1_000, 10_000);
         let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
         mock_rpc(
@@ -8552,17 +8652,23 @@ mod tests {
             drop(socket);
         });
 
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            provider.top_up_with_headers_for_challenge(
-                &reqwest::Client::new(),
-                &url,
-                reqwest::header::HeaderMap::new(),
-                &challenge,
-                &channel_id.to_string(),
-                1_000,
-            ),
-        )
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let client = reqwest::Client::new();
+            let headers = reqwest::header::HeaderMap::new();
+            let id = channel_id.to_string();
+            if background {
+                provider
+                    .top_up_in_background(&client, &url, headers, &challenge, &id, 1_000, 10_000)
+                    .await
+            } else {
+                provider
+                    .top_up_with_headers_for_challenge(
+                        &client, &url, headers, &challenge, &id, 1_000,
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        })
         .await
         .expect("the error body read must end within the deadline")
         .unwrap_err();
@@ -8698,6 +8804,233 @@ mod tests {
         assert_eq!(posted[0].1["action"], "topUp");
         let deposit = provider.channels().values().next().unwrap().deposit;
         assert!((1_500..=2_000).contains(&deposit), "{deposit}");
+    }
+
+    #[tokio::test]
+    async fn slow_free_store_keeps_its_turn_on_handoff() {
+        use crate::client::tempo::session::store::ChannelStoreResult;
+        struct SlowStore(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl ChannelStore for SlowStore {
+            async fn acquire(&self, _: &str) -> ChannelStoreResult<Box<dyn ChannelStoreLease>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(Box::new(()))
+            }
+            async fn get(&self, _: &str) -> ChannelStoreResult<Option<StoredChannelEntry>> {
+                Ok(None)
+            }
+            async fn set(&self, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn set_at(&self, _: &str, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn find_channel(&self, _: B256) -> ChannelStoreResult<Option<String>> {
+                Ok(None)
+            }
+            async fn delete(&self, _: &str) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+        }
+        let store = Arc::new(SlowStore(Default::default()));
+        let provider = make_test_provider().with_channel_store(store.clone());
+        let held = provider.payment_lock.lock().await;
+        let first = provider.acquire_leases("first");
+        tokio::pin!(first);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut first)
+            .await
+            .is_err());
+        drop(held);
+        drop(first.await.unwrap());
+        assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn queued_payment_keeps_its_turn_when_scope_is_free() {
+        let provider = make_test_provider();
+        let held = provider.payment_lock.lock().await;
+        let first = provider.acquire_leases("first");
+        tokio::pin!(first);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut first)
+            .await
+            .is_err());
+        drop(held);
+        // A later request must not overtake the waiter on the handoff poll.
+        let later = provider.acquire_leases("later");
+        tokio::pin!(later);
+        tokio::select! {
+            biased;
+            lease = &mut first => drop(lease.unwrap()),
+            _ = &mut later => panic!("later payment overtook the queued payment"),
+        }
+        drop(later.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn queued_payments_on_distinct_scopes_both_progress() {
+        let provider = make_test_provider();
+        let process = provider.payment_lock.lock().await;
+        let provider = &provider;
+        let acquire = |key| async move {
+            drop(provider.acquire_leases(key).await.unwrap());
+        };
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(process);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(acquire("first"), acquire("second"), release);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_payment_does_not_reserve_an_idle_store_scope() {
+        let provider = make_test_provider();
+        let process = provider.payment_lock.lock().await;
+        let payment = provider.acquire_leases("idle");
+        tokio::pin!(payment);
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, &mut payment).await.is_err());
+        let other = tokio::time::timeout(wait, provider.channel_store.acquire("idle"))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(process);
+        assert!(tokio::time::timeout(wait, &mut payment).await.is_err());
+        assert!(provider.payment_lock.try_lock().is_ok());
+        drop(other);
+        assert!(tokio::time::timeout(wait, payment).await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn stalled_background_read_releases_the_channel_lease() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = TempoSessionProvider::new(
+            PrivateKeySigner::random(),
+            format!("http://{}", listener.local_addr().unwrap()),
+        )
+        .unwrap()
+        .with_top_up_amount(1_000);
+        provider.rpc_chain_id.set(42431).unwrap();
+        assert_background_timeout_releases_lease(provider).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_store_read_releases_the_background_lease() {
+        use crate::client::tempo::session::store::ChannelStoreResult;
+
+        struct StalledRead(MemoryChannelStore);
+        #[async_trait::async_trait]
+        impl ChannelStore for StalledRead {
+            async fn acquire(&self, key: &str) -> ChannelStoreResult<Box<dyn ChannelStoreLease>> {
+                self.0.acquire(key).await
+            }
+            async fn get(&self, _: &str) -> ChannelStoreResult<Option<StoredChannelEntry>> {
+                std::future::pending().await
+            }
+            async fn set(&self, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn set_at(&self, _: &str, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn find_channel(&self, _: B256) -> ChannelStoreResult<Option<String>> {
+                Ok(None)
+            }
+            async fn delete(&self, _: &str) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+        }
+        let provider = make_test_provider()
+            .with_top_up_amount(1_000)
+            .with_channel_store(Arc::new(StalledRead(MemoryChannelStore::default())));
+        assert_background_timeout_releases_lease(provider).await;
+    }
+
+    async fn assert_background_timeout_releases_lease(mut provider: TempoSessionProvider) {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+        provider.management_timeout = Duration::from_millis(200);
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
+        let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.top_up_in_background(
+                &reqwest::Client::new(),
+                "https://api.example.com",
+                reqwest::header::HeaderMap::new(),
+                &challenge,
+                &id.to_string(),
+                1_000,
+                500,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(error, MppError::Http(message) if message.contains("timed out preparing"))
+        );
+        let _lease =
+            tokio::time::timeout(Duration::from_secs(1), provider.channel_store.acquire(&key))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(provider.uncertain_top_ups.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_top_up_rechecks_a_shared_stores_reserve_under_lease() {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let provider = make_test_provider().with_top_up_amount(1_000);
+        let id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
+        let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+        let lease = provider.channel_store.acquire(&key).await.unwrap();
+        let client = reqwest::Client::new();
+        let channel_id = id.to_string();
+        let background = provider.top_up_in_background(
+            &client,
+            "https://api.example.com",
+            reqwest::header::HeaderMap::new(),
+            &challenge,
+            &channel_id,
+            1_000,
+            500,
+        );
+        tokio::pin!(background);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut background)
+                .await
+                .is_err()
+        );
+        // A foreground request queued on the same lease must leave other
+        // channels free to take the process lock as well.
+        {
+            let foreground = provider.payment_credential(&challenge, None);
+            tokio::pin!(foreground);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut foreground)
+                    .await
+                    .is_err()
+            );
+            assert!(provider.payment_lock.try_lock().is_ok());
+        }
+        let mut entry = provider.channels.lock().unwrap().get(&key).unwrap().clone();
+        entry.deposit = 2_000;
+        provider.persist_channel(&entry).await.unwrap();
+        drop(lease);
+        tokio::time::timeout(std::time::Duration::from_secs(2), background)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -9318,6 +9651,64 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn management_lease_preserves_a_fresh_challenges_queue_window() {
+        let mut provider = make_test_provider();
+        provider.management_timeout = Duration::from_millis(10);
+        let challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        )
+        .with_expires(
+            (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        );
+        let held = provider.payment_lock.lock().await;
+        let leases = provider.acquire_management_leases("scope", &challenge);
+        tokio::pin!(leases);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut leases)
+            .await
+            .is_err());
+        drop(held);
+        drop(leases.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_leases_after_cached_challenge_expiry() {
+        struct Unused;
+        impl ManagementTransport for Unused {
+            fn send<'a>(
+                &'a self,
+                _: &'a PaymentChallenge,
+                _: &'a PaymentCredential,
+            ) -> crate::client::ManagementFuture<'a> {
+                panic!("no channel is open for this challenge")
+            }
+        }
+
+        let provider = make_test_provider().with_allow_custom_escrow(true);
+        let mut challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        );
+        challenge.expires = Some("2020-01-01T00:00:00Z".into());
+        let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+        *provider.last_challenge.lock().unwrap() = Some(challenge);
+        let store = provider.channel_store.acquire(&key).await.unwrap();
+        let process = provider.payment_lock.clone().lock_owned().await;
+        let close = provider.close_with(&Unused);
+        tokio::pin!(close);
+        let wait = std::time::Duration::from_millis(25);
+        assert!(tokio::time::timeout(wait, &mut close).await.is_err());
+        drop(store);
+        assert!(tokio::time::timeout(wait, &mut close).await.is_err());
+        drop(process);
+        assert!(close.await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -11815,6 +12206,21 @@ mod tests {
         assert_eq!(head_calls.load(Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn bootstrap_trusts_additional_realm_without_replacing_https_hostname() {
+        let url = reqwest::Url::parse("https://service.test:443/data").unwrap();
+        let provider =
+            make_test_provider().with_trusted_tempo_proof_realm(url.clone(), "additional");
+        assert!(provider.accepts_bootstrap_realm(&url, "SERVICE.test"));
+        assert!(provider.accepts_bootstrap_realm(&url, "additional"));
+        assert!(!provider.accepts_bootstrap_realm(&url, "other"));
+        for other in ["https://service.test:8443", "http://service.test"] {
+            let other = reqwest::Url::parse(other).unwrap();
+            assert!(!provider.accepts_bootstrap_realm(&other, "service.test"));
+            assert!(!provider.accepts_bootstrap_realm(&other, "additional"));
+        }
+    }
+
     #[cfg(feature = "axum")]
     #[tokio::test]
     async fn bootstrap_authenticates_with_wallet_bound_p256_proof() {
@@ -11923,6 +12329,16 @@ mod tests {
                 key_authorization: None,
                 version: KeychainVersion::V2,
             });
+        let url = format!("http://{address}/v1/responses");
+        let other = format!("http://127.0.0.1:{}/", address.port() ^ 1);
+        let provider = provider.with_trusted_tempo_proof_realm(other.parse().unwrap(), "127.0.0.1");
+        provider
+            .bootstrap(&reqwest::Client::new(), &url)
+            .await
+            .unwrap();
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+        assert!(!proof_valid.load(Ordering::SeqCst));
+        let provider = provider.with_trusted_tempo_proof_realm(url.parse().unwrap(), "127.0.0.1");
         let result = provider
             .bootstrap(
                 &reqwest::Client::new(),
@@ -12011,6 +12427,7 @@ mod tests {
                     tokio::spawn(async move { axum::serve(source, app).await.unwrap() });
                 let url = format!("http://{address}/bootstrap");
                 let provider = make_test_provider()
+                    .with_trusted_tempo_proof_realm(url.parse().unwrap(), "127.0.0.1")
                     .with_origin(&url.parse().unwrap())
                     .unwrap();
                 let result = provider

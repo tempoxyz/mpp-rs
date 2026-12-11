@@ -933,6 +933,13 @@ impl PaymentProvider for TempoProvider {
             &self.signer,
             &self.signing_mode,
         ) {
+            // A pending payment can block even a pull-only charge. Once it
+            // clears, a direct charge still cannot incur a withdrawal fee.
+            Err(MppError::ZoneSettlementPending { .. })
+                if !zone.accepts_withdrawal(&request, chain_id)? =>
+            {
+                Ok(Some(0))
+            }
             // Quoted without the request's origin, so a pending withdrawal
             // for another origin blocks here though it may not when paid:
             // quote the fee then too, which can only count more than the
