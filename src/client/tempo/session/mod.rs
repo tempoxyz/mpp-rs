@@ -4394,7 +4394,9 @@ impl TempoSessionProvider {
         &self,
         key: &str,
     ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
+        let mut handoff = Duration::from_millis(10);
         loop {
+            let started = tokio::time::Instant::now();
             let store = self
                 .channel_store
                 .acquire(key)
@@ -4404,16 +4406,23 @@ impl TempoSessionProvider {
                 return Ok((store, process));
             }
             drop(store);
-            // Keep FIFO ownership on handoff. Recheck the previously free
-            // scope under a short bound: if another provider took it meanwhile,
-            // release the process lock and wait on the scope alone again.
+            // A remote or SQLite store can take more than one polling interval
+            // even when idle. Allow for the latency just observed, and back off
+            // after missed handoffs instead of losing every turn to a slow read.
+            handoff = handoff
+                .max(
+                    started
+                        .elapsed()
+                        .saturating_mul(2)
+                        .min(Duration::from_millis(100)),
+                )
+                .min(self.management_timeout);
             let process = self.payment_lock.clone().lock_owned().await;
-            if let Ok(store) =
-                tokio::time::timeout(Duration::from_millis(10), self.channel_store.acquire(key))
-                    .await
+            if let Ok(store) = tokio::time::timeout(handoff, self.channel_store.acquire(key)).await
             {
                 return Ok((store.map_err(Self::store_error)?, process));
             }
+            handoff = handoff.saturating_mul(2);
         }
     }
 
@@ -8747,6 +8756,46 @@ mod tests {
         assert_eq!(posted[0].1["action"], "topUp");
         let deposit = provider.channels().values().next().unwrap().deposit;
         assert!((1_500..=2_000).contains(&deposit), "{deposit}");
+    }
+
+    #[tokio::test]
+    async fn slow_free_store_keeps_its_turn_on_handoff() {
+        use crate::client::tempo::session::store::ChannelStoreResult;
+        struct SlowStore(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl ChannelStore for SlowStore {
+            async fn acquire(&self, _: &str) -> ChannelStoreResult<Box<dyn ChannelStoreLease>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(Box::new(()))
+            }
+            async fn get(&self, _: &str) -> ChannelStoreResult<Option<StoredChannelEntry>> {
+                Ok(None)
+            }
+            async fn set(&self, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn set_at(&self, _: &str, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn find_channel(&self, _: B256) -> ChannelStoreResult<Option<String>> {
+                Ok(None)
+            }
+            async fn delete(&self, _: &str) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+        }
+        let store = Arc::new(SlowStore(Default::default()));
+        let provider = make_test_provider().with_channel_store(store.clone());
+        let held = provider.payment_lock.lock().await;
+        let first = provider.acquire_leases("first");
+        tokio::pin!(first);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut first)
+            .await
+            .is_err());
+        drop(held);
+        drop(first.await.unwrap());
+        assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
