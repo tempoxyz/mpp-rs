@@ -3071,7 +3071,8 @@ impl TempoSessionProvider {
         self.bind_origin(url)?;
         ensure_redirect_safe_credential_header(challenge)?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let (_store_lease, _process_lease) = self.acquire_management_leases(&key).await?;
+        let (_store_lease, _process_lease) =
+            self.acquire_management_leases(&key, challenge).await?;
         let _funding = self.acquire_funding_lock(&key, challenge).await?;
         self.top_up_with_lease(
             client,
@@ -3672,7 +3673,8 @@ impl TempoSessionProvider {
             self.bind_origin(url)?;
             ensure_redirect_safe_credential_header(challenge)?;
             let (key, _) = self.expected_channel_key(challenge)?;
-            let (_store_lease, _process_lease) = self.acquire_management_leases(&key).await?;
+            let (_store_lease, _process_lease) =
+                self.acquire_management_leases(&key, challenge).await?;
             let _funding = self.acquire_funding_lock(&key, challenge).await?;
             // Another request may have funded the channel while this waited.
             let deposit = self
@@ -4122,15 +4124,23 @@ impl TempoSessionProvider {
         Ok(true)
     }
 
-    // Top-ups and close can refresh a stale challenge. Bound both locks by the management
-    // timeout, not the expiry of the purchase that opened the channel.
+    // Preserve a fresh challenge's full queue window. Top-ups and close can
+    // refresh stale challenges, so give them at least the management timeout.
     async fn acquire_management_leases(
         &self,
         key: &str,
+        challenge: &PaymentChallenge,
     ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
-        tokio::time::timeout(self.management_timeout, self.acquire_leases(key))
-            .await
-            .map_err(|_| MppError::Http("timed out waiting for session management leases".into()))?
+        let remaining = challenge
+            .expires_at()
+            .and_then(|expires| Duration::try_from(expires - time::OffsetDateTime::now_utc()).ok())
+            .unwrap_or_default();
+        tokio::time::timeout(
+            self.management_timeout.max(remaining),
+            self.acquire_leases(key),
+        )
+        .await
+        .map_err(|_| MppError::Http("timed out waiting for session management leases".into()))?
     }
 
     /// Close the payment channel and settle on-chain.
@@ -4181,7 +4191,9 @@ impl TempoSessionProvider {
         }
 
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let (_store_lease, _process_lease) = self.acquire_management_leases(&expected_key).await?;
+        let (_store_lease, _process_lease) = self
+            .acquire_management_leases(&expected_key, &challenge)
+            .await?;
         let entry = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -4261,7 +4273,9 @@ impl TempoSessionProvider {
             return Ok(None);
         };
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let (_store_lease, _process_lease) = self.acquire_management_leases(&expected_key).await?;
+        let (_store_lease, _process_lease) = self
+            .acquire_management_leases(&expected_key, &challenge)
+            .await?;
         let entry = self
             .channels
             .lock()
@@ -9524,6 +9538,30 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn management_lease_preserves_a_fresh_challenges_queue_window() {
+        let mut provider = make_test_provider();
+        provider.management_timeout = Duration::from_millis(10);
+        let challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        )
+        .with_expires(
+            (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        );
+        let held = provider.payment_lock.lock().await;
+        let leases = provider.acquire_management_leases("scope", &challenge);
+        tokio::pin!(leases);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut leases)
+            .await
+            .is_err());
+        drop(held);
+        drop(leases.await.unwrap());
     }
 
     #[tokio::test]
