@@ -2222,6 +2222,17 @@ impl TempoSessionProvider {
         Ok(challenge.clone())
     }
 
+    fn accepts_bootstrap_realm(&self, requested: &reqwest::Url, realm: &str) -> bool {
+        // An explicit trust entry adds a realm; it doesn't replace the default.
+        // A hostname alone cannot distinguish services on different ports.
+        self.trusted_tempo_proof_realm(requested) == Some(realm)
+            || (requested.scheme() == "https"
+                && requested.port().is_none()
+                && requested
+                    .host_str()
+                    .is_some_and(|host| host.eq_ignore_ascii_case(realm)))
+    }
+
     async fn try_bootstrap_with_headers(
         &self,
         client: &reqwest::Client,
@@ -2278,20 +2289,8 @@ impl TempoSessionProvider {
             };
 
             if reqwest::Url::parse(url).ok().is_none_or(|requested| {
-                // A hostname alone cannot distinguish services on different ports.
-                // Bind to the destination URL, never a forwarded Host header.
-                let trusted = self.trusted_tempo_proof_realm(&requested);
-                let matches = match trusted {
-                    Some(realm) => realm == challenge.realm,
-                    None => {
-                        requested.scheme() == "https"
-                            && requested.port().is_none()
-                            && requested
-                                .host_str()
-                                .is_some_and(|host| host.eq_ignore_ascii_case(&challenge.realm))
-                    }
-                };
-                requested.origin() != challenge_response.url().origin() || !matches
+                requested.origin() != challenge_response.url().origin()
+                    || !self.accepts_bootstrap_realm(&requested, &challenge.realm)
             }) {
                 return Err(MppError::InvalidConfig(
                     "refusing to sign a session bootstrap proof for a different HTTP origin or realm".into(),
@@ -3200,9 +3199,14 @@ impl TempoSessionProvider {
         if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve {
             return Ok(());
         }
-        let prepared = self
-            .prepare_top_up(headers, challenge, channel_id_hex, additional_deposit)
-            .await?;
+        // Bound the on-chain reads while holding the lease. No payment has
+        // been submitted yet; the POST has its own outcome tracking.
+        let prepared = tokio::time::timeout(
+            self.management_timeout,
+            self.prepare_top_up(headers, challenge, channel_id_hex, additional_deposit),
+        )
+        .await
+        .map_err(|_| MppError::Http("timed out preparing background top-up".into()))??;
         self.submit_top_up(client, url, challenge, &prepared)
             .await?;
         let previous = self.raise_local_deposit(&prepared, channel_id_hex);
@@ -8872,6 +8876,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_background_read_releases_the_channel_lease() {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = TempoSessionProvider::new(
+            PrivateKeySigner::random(),
+            &format!("http://{}", listener.local_addr().unwrap()),
+        )
+        .unwrap()
+        .with_top_up_amount(1_000);
+        provider.rpc_chain_id.set(42431).unwrap();
+        provider.management_timeout = Duration::from_millis(200);
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
+        let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.top_up_in_background(
+                &reqwest::Client::new(),
+                "https://api.example.com",
+                reqwest::header::HeaderMap::new(),
+                &challenge,
+                &id.to_string(),
+                1_000,
+                500,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(error, MppError::Http(message) if message.contains("timed out preparing"))
+        );
+        let _lease =
+            tokio::time::timeout(Duration::from_secs(1), provider.channel_store.acquire(&key))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(provider.uncertain_top_ups.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn background_top_up_rechecks_a_shared_stores_reserve_under_lease() {
         use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
         let payee = Address::repeat_byte(0x11);
@@ -12091,6 +12138,21 @@ mod tests {
         assert_eq!(result.id, "test-id");
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
         assert_eq!(head_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn bootstrap_trusts_additional_realm_without_replacing_https_hostname() {
+        let url = reqwest::Url::parse("https://service.test:443/data").unwrap();
+        let provider =
+            make_test_provider().with_trusted_tempo_proof_realm(url.clone(), "additional");
+        assert!(provider.accepts_bootstrap_realm(&url, "SERVICE.test"));
+        assert!(provider.accepts_bootstrap_realm(&url, "additional"));
+        assert!(!provider.accepts_bootstrap_realm(&url, "other"));
+        for other in ["https://service.test:8443", "http://service.test"] {
+            let other = reqwest::Url::parse(other).unwrap();
+            assert!(!provider.accepts_bootstrap_realm(&other, "service.test"));
+            assert!(!provider.accepts_bootstrap_realm(&other, "additional"));
+        }
     }
 
     #[cfg(feature = "axum")]
