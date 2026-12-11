@@ -4119,6 +4119,25 @@ impl TempoSessionProvider {
         Ok(true)
     }
 
+    // Closing can refresh a stale challenge. Bound both locks by the management
+    // timeout, not the expiry of the purchase that opened the channel.
+    async fn acquire_close_leases(
+        &self,
+        key: &str,
+    ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
+        tokio::time::timeout(self.management_timeout, async {
+            let store = self
+                .channel_store
+                .acquire(key)
+                .await
+                .map_err(Self::store_error)?;
+            let process = self.payment_lock.clone().lock_owned().await;
+            Ok((store, process))
+        })
+        .await
+        .map_err(|_| MppError::Http("timed out waiting to close session channel".into()))?
+    }
+
     /// Close the payment channel and settle on-chain.
     ///
     /// Sends a close credential to the server, which triggers on-chain settlement.
@@ -4167,8 +4186,7 @@ impl TempoSessionProvider {
         }
 
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let _store_lease = self.acquire_store_lease(&expected_key, &challenge).await?;
-        let _process_lease = self.acquire_payment_lock(&challenge).await?;
+        let (_store_lease, _process_lease) = self.acquire_close_leases(&expected_key).await?;
         let entry = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -4248,8 +4266,7 @@ impl TempoSessionProvider {
             return Ok(None);
         };
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let _store_lease = self.acquire_store_lease(&expected_key, &challenge).await?;
-        let _process_lease = self.acquire_payment_lock(&challenge).await?;
+        let (_store_lease, _process_lease) = self.acquire_close_leases(&expected_key).await?;
         let entry = self
             .channels
             .lock()
@@ -9369,6 +9386,40 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_leases_after_cached_challenge_expiry() {
+        struct Unused;
+        impl ManagementTransport for Unused {
+            fn send<'a>(
+                &'a self,
+                _: &'a PaymentChallenge,
+                _: &'a PaymentCredential,
+            ) -> crate::client::ManagementFuture<'a> {
+                panic!("no channel is open for this challenge")
+            }
+        }
+
+        let provider = make_test_provider().with_allow_custom_escrow(true);
+        let mut challenge = make_scoped_challenge(
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        );
+        challenge.expires = Some("2020-01-01T00:00:00Z".into());
+        let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+        *provider.last_challenge.lock().unwrap() = Some(challenge);
+        let store = provider.channel_store.acquire(&key).await.unwrap();
+        let process = provider.payment_lock.clone().lock_owned().await;
+        let close = provider.close_with(&Unused);
+        tokio::pin!(close);
+        let wait = std::time::Duration::from_millis(25);
+        assert!(tokio::time::timeout(wait, &mut close).await.is_err());
+        drop(store);
+        assert!(tokio::time::timeout(wait, &mut close).await.is_err());
+        drop(process);
+        assert!(close.await.unwrap().is_none());
     }
 
     #[tokio::test]
