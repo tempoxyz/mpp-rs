@@ -9,7 +9,7 @@ use tempo_alloy::TempoNetwork;
 
 use crate::protocol::traits::VerificationError;
 
-use super::super::{network::TempoNetwork as KnownTempoNetwork, CHAIN_ID, PATH_USD};
+use super::super::{network::TempoNetwork as KnownTempoNetwork, CHAIN_ID, OUSD, PATH_USD};
 use super::simulate::{FeePayerSimulation, SPONSORED_SIMULATION_GAS_BUFFER};
 use super::ChargeMethod;
 
@@ -90,10 +90,11 @@ impl FeePayerPolicy {
 
     /// Return the default sponsor fee-token allowlist for a transaction chain.
     ///
-    /// pathUSD, then the chain's default currency when known (mainnet:
-    /// pathUSD and USDC.e; Moderato and unknown chains: pathUSD), matching
-    /// mppx. The allowlist is independent of the charge currency, so charges
-    /// in other tokens (for example OUSD) are sponsored with one of these.
+    /// On known Tempo networks: OUSD, then the network's default currency,
+    /// then pathUSD (mainnet: OUSD, USDC.e and pathUSD; Moderato: OUSD and
+    /// pathUSD). Unknown chains allow pathUSD only. The allowlist is
+    /// independent of the charge currency, and a local fee payer pays gas in
+    /// the first of these it holds.
     pub fn default_allowed_fee_tokens(chain_id: u64) -> Vec<Address> {
         default_fee_payer_allowed_fee_tokens(chain_id)
     }
@@ -121,13 +122,14 @@ impl FeePayerPolicy {
 }
 
 fn default_fee_payer_allowed_fee_tokens(chain_id: u64) -> Vec<Address> {
-    let mut tokens = vec![PATH_USD
-        .parse::<Address>()
-        .expect("pathUSD is a valid address")];
-    if let Some(network) = KnownTempoNetwork::from_chain_id(chain_id) {
-        let token = network
-            .default_currency()
-            .parse()
+    let candidates: &[&str] = match KnownTempoNetwork::from_chain_id(chain_id) {
+        Some(network) => &[OUSD, network.default_currency(), PATH_USD],
+        None => &[PATH_USD],
+    };
+    let mut tokens = Vec::with_capacity(candidates.len());
+    for token in candidates {
+        let token = token
+            .parse::<Address>()
             .expect("default Tempo fee token is a valid address");
         if !tokens.contains(&token) {
             tokens.push(token);

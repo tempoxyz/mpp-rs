@@ -609,6 +609,19 @@ fn test_policy_moderato_default_raises_priority_fee() {
         31337,
         DEFAULT_CURRENCY_TESTNET.parse::<Address>().unwrap()
     ));
+    // OUSD pays gas first, then USDC.e on mainnet, then pathUSD.
+    assert_eq!(
+        FeePayerPolicy::default_allowed_fee_tokens(CHAIN_ID),
+        vec![token(OUSD), token(USDC), token(PATH_USD)]
+    );
+    assert_eq!(
+        FeePayerPolicy::default_allowed_fee_tokens(MODERATO_CHAIN_ID),
+        vec![token(OUSD), token(PATH_USD)]
+    );
+    assert_eq!(
+        FeePayerPolicy::default_allowed_fee_tokens(31337),
+        vec![token(PATH_USD)]
+    );
 }
 
 #[tokio::test]
@@ -762,7 +775,7 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
 
     let fee_payer = Address::repeat_byte(0xfe);
 
-    // Mainnet defaults [pathUSD, USDC.e]: pathUSD empty, USDC.e funded.
+    // Mainnet defaults [OUSD, USDC.e, pathUSD]: OUSD empty, USDC.e funded.
     let asserter = Asserter::new();
     push_balance(&asserter, 0);
     push_balance(&asserter, 5);
@@ -774,7 +787,20 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
     assert_eq!(fee_token, token(USDC));
     assert!(asserter.read_q().is_empty());
 
-    // Both funded: the first allowlisted token wins after one lookup.
+    // Only pathUSD funded: it is tried last.
+    let asserter = Asserter::new();
+    push_balance(&asserter, 0);
+    push_balance(&asserter, 0);
+    push_balance(&asserter, 5);
+    let method = fee_token_method(asserter.clone());
+    let fee_token = method
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
+        .await
+        .unwrap();
+    assert_eq!(fee_token, token(PATH_USD));
+    assert!(asserter.read_q().is_empty());
+
+    // All funded: OUSD wins after one lookup.
     let asserter = Asserter::new();
     push_balance(&asserter, 7);
     let method = fee_token_method(asserter.clone());
@@ -782,7 +808,7 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
         .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
         .await
         .unwrap();
-    assert_eq!(fee_token, token(PATH_USD));
+    assert_eq!(fee_token, token(OUSD));
     assert!(asserter.read_q().is_empty());
 }
 
@@ -795,13 +821,14 @@ async fn test_resolve_fee_token_falls_back_to_first_allowed_when_none_funded() {
     let asserter = Asserter::new();
     push_balance(&asserter, 0);
     push_balance(&asserter, 0);
+    push_balance(&asserter, 0);
     let method = fee_token_method(asserter);
     assert_eq!(
         method
             .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
             .await
             .unwrap(),
-        token(PATH_USD)
+        token(OUSD)
     );
 
     // Failed balance lookups count as unfunded.
@@ -813,7 +840,7 @@ async fn test_resolve_fee_token_falls_back_to_first_allowed_when_none_funded() {
             .resolve_fee_payer_fee_token(MODERATO_CHAIN_ID, fee_payer)
             .await
             .unwrap(),
-        token(PATH_USD)
+        token(OUSD)
     );
 }
 
@@ -866,15 +893,16 @@ async fn test_resolve_fee_token_respects_explicit_allowlist() {
 #[tokio::test]
 async fn test_configured_fee_token_outside_allowlist_is_rejected() {
     let (method, client_signer, _) = make_cosign_method(None);
-    let method = method.with_fee_payer_fee_token(token(OUSD));
+    let outside = Address::repeat_byte(0x99);
+    let method = method.with_fee_payer_fee_token(outside);
     let encoded = sign_and_encode_0x78(make_fee_payer_tx(60), &client_signer);
 
-    // OUSD is never a default fee token, so co-signing refuses it...
+    // A token outside the default allowlist is refused when co-signing...
     let err = method
         .cosign_fee_payer_transaction(
             &encoded,
             method.fee_payer_signer.as_deref().unwrap(),
-            token(OUSD),
+            outside,
         )
         .await
         .unwrap_err();
@@ -1016,17 +1044,20 @@ async fn assert_sponsored_ousd_charge_succeeds(
 
 #[tokio::test]
 async fn test_sponsored_ousd_charge_on_mainnet_pays_gas_in_funded_allowlisted_token() {
-    // pathUSD unfunded, USDC.e funded.
+    // OUSD unfunded, USDC.e funded.
     assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[0, 42], token(USDC)).await;
-    // pathUSD funded: first allowlisted token wins.
-    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[42], token(PATH_USD)).await;
+    // OUSD funded: first allowlisted token wins.
+    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[42], token(OUSD)).await;
+    // Only pathUSD funded.
+    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[0, 0, 42], token(PATH_USD)).await;
 }
 
 #[tokio::test]
-async fn test_sponsored_ousd_charge_on_moderato_pays_gas_in_path_usd() {
-    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[42], token(PATH_USD)).await;
+async fn test_sponsored_ousd_charge_on_moderato_pays_gas_in_ousd_first() {
+    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[42], token(OUSD)).await;
+    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[0, 42], token(PATH_USD)).await;
     // Nothing funded: fall back to the first allowlisted token.
-    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[0], token(PATH_USD)).await;
+    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[0, 0], token(OUSD)).await;
 }
 
 /// Sponsored transactions need at least 15 seconds of validity left, counted

@@ -112,8 +112,8 @@ fn encode_transfer(
 /// MACH is recipient-restricted and cannot pay fees, so a charge the payer
 /// funds with the chain's canonical machine token (`machine_token`: a MACH
 /// charge or a MACH swapper route) pays gas in the first supported stablecoin
-/// (pathUSD, then the network's default currency) the payer holds, falling
-/// back to pathUSD. A sponsored charge's fee token is chosen by the fee payer,
+/// (OUSD, then the network's default currency, then pathUSD) the payer holds,
+/// falling back to the first of them. A sponsored charge's fee token is chosen by the fee payer,
 /// so it is left as the currency.
 async fn resolve_fee_token(
     explicit: Option<Address>,
@@ -130,10 +130,12 @@ async fn resolve_fee_token(
     if fee_payer || !machine_token {
         return currency;
     }
-    let mut candidates: Vec<Address> = Vec::with_capacity(2);
+    let mut candidates: Vec<Address> = Vec::with_capacity(3);
+    let network = TempoChain::from_chain_id(chain_id);
     let defaults = [
+        network.map(|_| crate::protocol::methods::tempo::OUSD),
+        network.map(TempoChain::default_currency),
         Some(crate::protocol::methods::tempo::PATH_USD),
-        TempoChain::from_chain_id(chain_id).map(TempoChain::default_currency),
     ];
     for token in defaults.into_iter().flatten() {
         if let Ok(token) = token.parse::<Address>() {
@@ -1524,11 +1526,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mach_charge_falls_back_to_path_usd_gas() {
+    async fn test_mach_charge_pays_gas_in_ousd_first() {
+        use crate::protocol::methods::tempo::machine_token::MACH;
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(5));
+        let provider = mocked_provider(asserter);
+        let ousd: Address = crate::protocol::methods::tempo::OUSD.parse().unwrap();
+
+        let token = resolve_fee_token(
+            None,
+            MACH,
+            true,
+            false,
+            CHAIN_ID,
+            &provider,
+            Address::repeat_byte(1),
+        )
+        .await;
+
+        assert_eq!(token, ousd);
+    }
+
+    #[tokio::test]
+    async fn test_mach_charge_pays_gas_in_path_usd_last() {
         use crate::protocol::methods::tempo::machine_token::MACH;
         let asserter = alloy::providers::mock::Asserter::new();
         asserter.push_success(&balance(0));
         asserter.push_success(&balance(0));
+        asserter.push_success(&balance(5));
         let provider = mocked_provider(asserter);
         let path_usd: Address = crate::protocol::methods::tempo::PATH_USD.parse().unwrap();
 
@@ -1544,6 +1569,30 @@ mod tests {
         .await;
 
         assert_eq!(token, path_usd);
+    }
+
+    #[tokio::test]
+    async fn test_mach_charge_falls_back_to_ousd_gas() {
+        use crate::protocol::methods::tempo::machine_token::MACH;
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(0));
+        asserter.push_success(&balance(0));
+        asserter.push_success(&balance(0));
+        let provider = mocked_provider(asserter);
+        let ousd: Address = crate::protocol::methods::tempo::OUSD.parse().unwrap();
+
+        let token = resolve_fee_token(
+            None,
+            MACH,
+            true,
+            false,
+            CHAIN_ID,
+            &provider,
+            Address::repeat_byte(1),
+        )
+        .await;
+
+        assert_eq!(token, ousd);
     }
 
     #[test]
