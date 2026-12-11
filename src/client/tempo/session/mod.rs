@@ -3188,25 +3188,30 @@ impl TempoSessionProvider {
                     MppError::Http("timed out waiting for background top-up lease".into())
                 })?
                 .map_err(Self::store_error)?;
-        let _funding = self.acquire_funding_lock(&key, challenge).await?;
-        let Some(mut entry) = self.channels.lock().unwrap().get(&key).cloned() else {
+        // One deadline covers all preparation under the lease, including
+        // store reads and signing. The POST has its own outcome tracking.
+        let Some((_funding, prepared)) = tokio::time::timeout(self.management_timeout, async {
+            let funding = self.acquire_funding_lock(&key, challenge).await?;
+            let Some(mut entry) = self.channels.lock().unwrap().get(&key).cloned() else {
+                return Ok::<_, MppError>(None);
+            };
+            if entry.channel_id.to_string() != channel_id_hex {
+                return Ok(None);
+            }
+            self.merge_stored_channel(&key, &mut entry).await?;
+            if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve {
+                return Ok(None);
+            }
+            let prepared = self
+                .prepare_top_up(headers, challenge, channel_id_hex, additional_deposit)
+                .await?;
+            Ok(Some((funding, prepared)))
+        })
+        .await
+        .map_err(|_| MppError::Http("timed out preparing background top-up".into()))??
+        else {
             return Ok(());
         };
-        if entry.channel_id.to_string() != channel_id_hex {
-            return Ok(());
-        }
-        self.merge_stored_channel(&key, &mut entry).await?;
-        if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve {
-            return Ok(());
-        }
-        // Bound the on-chain reads while holding the lease. No payment has
-        // been submitted yet; the POST has its own outcome tracking.
-        let prepared = tokio::time::timeout(
-            self.management_timeout,
-            self.prepare_top_up(headers, challenge, channel_id_hex, additional_deposit),
-        )
-        .await
-        .map_err(|_| MppError::Http("timed out preparing background top-up".into()))??;
         self.submit_top_up(client, url, challenge, &prepared, false)
             .await?;
         let previous = self.raise_local_deposit(&prepared, channel_id_hex);
@@ -8902,15 +8907,51 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_background_read_releases_the_channel_lease() {
-        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut provider = TempoSessionProvider::new(
+        let provider = TempoSessionProvider::new(
             PrivateKeySigner::random(),
             format!("http://{}", listener.local_addr().unwrap()),
         )
         .unwrap()
         .with_top_up_amount(1_000);
         provider.rpc_chain_id.set(42431).unwrap();
+        assert_background_timeout_releases_lease(provider).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_store_read_releases_the_background_lease() {
+        use crate::client::tempo::session::store::ChannelStoreResult;
+
+        struct StalledRead(MemoryChannelStore);
+        #[async_trait::async_trait]
+        impl ChannelStore for StalledRead {
+            async fn acquire(&self, key: &str) -> ChannelStoreResult<Box<dyn ChannelStoreLease>> {
+                self.0.acquire(key).await
+            }
+            async fn get(&self, _: &str) -> ChannelStoreResult<Option<StoredChannelEntry>> {
+                std::future::pending().await
+            }
+            async fn set(&self, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn set_at(&self, _: &str, _: &StoredChannelEntry) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+            async fn find_channel(&self, _: B256) -> ChannelStoreResult<Option<String>> {
+                Ok(None)
+            }
+            async fn delete(&self, _: &str) -> ChannelStoreResult<()> {
+                unreachable!()
+            }
+        }
+        let provider = make_test_provider()
+            .with_top_up_amount(1_000)
+            .with_channel_store(Arc::new(StalledRead(MemoryChannelStore::default())));
+        assert_background_timeout_releases_lease(provider).await;
+    }
+
+    async fn assert_background_timeout_releases_lease(mut provider: TempoSessionProvider) {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
         provider.management_timeout = Duration::from_millis(200);
         let payee = Address::repeat_byte(0x11);
         let currency = Address::repeat_byte(0x22);
