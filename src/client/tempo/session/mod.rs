@@ -3071,7 +3071,7 @@ impl TempoSessionProvider {
         self.bind_origin(url)?;
         ensure_redirect_safe_credential_header(challenge)?;
         let (key, _) = self.expected_channel_key(challenge)?;
-        let (_store_lease, _process_lease) = self.acquire_payment_leases(&key, challenge).await?;
+        let (_store_lease, _process_lease) = self.acquire_management_leases(&key).await?;
         let _funding = self.acquire_funding_lock(&key, challenge).await?;
         self.top_up_with_lease(
             client,
@@ -3181,7 +3181,13 @@ impl TempoSessionProvider {
         let Some(key) = key else {
             return Ok(());
         };
-        let _store_lease = self.acquire_store_lease(&key, challenge).await?;
+        let _store_lease =
+            tokio::time::timeout(self.management_timeout, self.channel_store.acquire(&key))
+                .await
+                .map_err(|_| {
+                    MppError::Http("timed out waiting for background top-up lease".into())
+                })?
+                .map_err(Self::store_error)?;
         let _funding = self.acquire_funding_lock(&key, challenge).await?;
         let Some(mut entry) = self.channels.lock().unwrap().get(&key).cloned() else {
             return Ok(());
@@ -3666,8 +3672,7 @@ impl TempoSessionProvider {
             self.bind_origin(url)?;
             ensure_redirect_safe_credential_header(challenge)?;
             let (key, _) = self.expected_channel_key(challenge)?;
-            let (_store_lease, _process_lease) =
-                self.acquire_payment_leases(&key, challenge).await?;
+            let (_store_lease, _process_lease) = self.acquire_management_leases(&key).await?;
             let _funding = self.acquire_funding_lock(&key, challenge).await?;
             // Another request may have funded the channel while this waited.
             let deposit = self
@@ -4117,15 +4122,15 @@ impl TempoSessionProvider {
         Ok(true)
     }
 
-    // Closing can refresh a stale challenge. Bound both locks by the management
+    // Top-ups and close can refresh a stale challenge. Bound both locks by the management
     // timeout, not the expiry of the purchase that opened the channel.
-    async fn acquire_close_leases(
+    async fn acquire_management_leases(
         &self,
         key: &str,
     ) -> Result<(Box<dyn ChannelStoreLease>, tokio::sync::OwnedMutexGuard<()>), MppError> {
         tokio::time::timeout(self.management_timeout, self.acquire_leases(key))
             .await
-            .map_err(|_| MppError::Http("timed out waiting to close session channel".into()))?
+            .map_err(|_| MppError::Http("timed out waiting for session management leases".into()))?
     }
 
     /// Close the payment channel and settle on-chain.
@@ -4176,7 +4181,7 @@ impl TempoSessionProvider {
         }
 
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let (_store_lease, _process_lease) = self.acquire_close_leases(&expected_key).await?;
+        let (_store_lease, _process_lease) = self.acquire_management_leases(&expected_key).await?;
         let entry = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -4256,7 +4261,7 @@ impl TempoSessionProvider {
             return Ok(None);
         };
         let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let (_store_lease, _process_lease) = self.acquire_close_leases(&expected_key).await?;
+        let (_store_lease, _process_lease) = self.acquire_management_leases(&expected_key).await?;
         let entry = self
             .channels
             .lock()
@@ -4427,24 +4432,6 @@ impl TempoSessionProvider {
         tokio::time::timeout(remaining, leases)
             .await
             .map_err(|_| MppError::PaymentExpired(challenge.expires.clone()))?
-    }
-
-    async fn acquire_store_lease(
-        &self,
-        key: &str,
-        challenge: &PaymentChallenge,
-    ) -> Result<Box<dyn ChannelStoreLease>, MppError> {
-        let lease = self.channel_store.acquire(key);
-        let Some(expires) = challenge.expires_at() else {
-            return lease.await.map_err(Self::store_error);
-        };
-        let remaining = (expires - time::OffsetDateTime::now_utc())
-            .try_into()
-            .unwrap_or_default();
-        tokio::time::timeout(remaining, lease)
-            .await
-            .map_err(|_| MppError::PaymentExpired(challenge.expires.clone()))?
-            .map_err(Self::store_error)
     }
 
     /// Waits for the payment lock, but not past the challenge's expiry: an
@@ -8290,17 +8277,28 @@ mod tests {
                 StatusCode::OK.into_response()
             })
             .await;
-            provider
-                .top_up_with_headers_for_challenge(
-                    &reqwest::Client::new(),
-                    &url,
-                    reqwest::header::HeaderMap::new(),
-                    &challenge,
-                    &channel_id.to_string(),
-                    1_000,
-                )
+            // A cached challenge can expire before the management request.
+            // Contend the lease so even a memory store needs more than one poll.
+            challenge.expires = Some("2020-01-01T00:00:00Z".into());
+            provider.bind_origin(&url).unwrap();
+            let (key, _) = provider.expected_channel_key(&challenge).unwrap();
+            let held = provider.channel_store.acquire(&key).await.unwrap();
+            let client = reqwest::Client::new();
+            let channel = channel_id.to_string();
+            let top_up = provider.top_up_with_headers_for_challenge(
+                &client,
+                &url,
+                reqwest::header::HeaderMap::new(),
+                &challenge,
+                &channel,
+                1_000,
+            );
+            tokio::pin!(top_up);
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut top_up)
                 .await
-                .unwrap();
+                .is_err());
+            drop(held);
+            top_up.await.unwrap();
             let posted = posted.lock().unwrap();
             assert_eq!(posted.len(), 2);
             assert_eq!(posted[0].0, "test-id");
