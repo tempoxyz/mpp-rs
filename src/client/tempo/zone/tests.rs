@@ -2498,6 +2498,7 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
     let signing_mode = TempoSigningMode::Direct;
     let key = zone.pending_key(&expired, &signer, &signing_mode);
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: expired.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: expired
@@ -2585,6 +2586,7 @@ fn insert_withdrawal_with(
     let signer = TempoPrimitiveSigner::from(payer());
     let signing_mode = TempoSigningMode::Direct;
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2794,6 +2796,7 @@ async fn test_unsent_withdrawal_is_not_resumed() {
     let signer = TempoPrimitiveSigner::from(payer());
     let signing_mode = TempoSigningMode::Direct;
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2838,6 +2841,7 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
     // A replacement withdrawal stored, and not yet sent, after a retry found a
     // sent one and skipped its spending checks.
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2899,6 +2903,7 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
     // panicked or was aborted) before storing the outcome.
     let hash = B256::repeat_byte(0x42);
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -2966,6 +2971,17 @@ async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
     }
     drop(waiting);
     assert_eq!(entry.waiters.load(Ordering::SeqCst), 0);
+    let zone = provider.zone.as_ref().unwrap();
+    assert!(matches!(
+        zone.find_pending(
+            &same_terms(json!({}), "after-cancel"),
+            Some("https://api.example.com"),
+            &TempoPrimitiveSigner::from(payer()),
+            &TempoSigningMode::Direct
+        ),
+        PendingMatch::Resume { .. }
+    ));
+    assert!(entry.redeemed_late.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -3451,6 +3467,7 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
     // A withdrawal an earlier payment started and whose request has not yet
     // returned, as one whose caller was dropped mid-send would be.
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: earlier.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: earlier
@@ -3500,6 +3517,7 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
     let signing_mode = TempoSigningMode::Direct;
     let key = zone.pending_key(&challenge, &signer, &signing_mode);
     let entry = Arc::new(PendingWithdrawal {
+        settlement_rpc: None,
         challenge: challenge.clone(),
         signer_scope: zone.signer_scope(&signer, &signing_mode),
         recipient: challenge
@@ -4327,6 +4345,83 @@ async fn test_unknown_withdrawal_still_blocks_after_the_grace() {
         .unwrap()
         .is_empty());
     assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn other_chain_reconciles_bounce_only_on_original_rpc() {
+    let (provider, sent, logs) = resumable_provider().await;
+    let origin = "https://api.example.com";
+    let first = challenge_with(json!({}), expires_in(600));
+    provider
+        .pay_with_context(&first, context_for(origin))
+        .await
+        .unwrap_err();
+    let zone = provider.zone.as_ref().unwrap();
+    let (key, mut entry) = zone.pending.lock().unwrap().drain().next().unwrap();
+    Arc::get_mut(&mut entry).unwrap().challenge.expires = expired_ago(600);
+    zone.pending.lock().unwrap().insert(key, entry);
+    *logs.lock().unwrap() = json!([settlement_log(
+        sent_sender_tag(&sent),
+        false,
+        B256::repeat_byte(0x44)
+    )]);
+    let other = same_terms(json!({"chainId":4217}), "other-chain");
+    let (url, calls) = unused_zone_rpc().await;
+    let rpc = crate::client::tempo::rpc_provider(url.parse().unwrap(), None);
+    zone.reconcile_expired_blocking(
+        &other,
+        &other.request.decode().unwrap(),
+        4217,
+        Some(origin),
+        &TempoPrimitiveSigner::from(payer()),
+        &TempoSigningMode::Direct,
+        &rpc,
+    )
+    .await
+    .unwrap();
+    assert!(zone.pending.lock().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn refreshed_event_resolves_a_redacted_outbox_without_nonce_derivation() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let handler = redacting_zone_handler(sent.clone(), 0, 100, Arc::default());
+    let raw = sent.clone();
+    let (url, _) = spawn_rpc(Arc::new(move |method, params| {
+        if method == "eth_getTransactionReceipt" {
+            let raw = raw.lock().unwrap()[0].clone();
+            return Ok(zone_receipt(
+                &raw,
+                "0x1",
+                json!([withdrawal_requested_log(&raw)]),
+            ));
+        }
+        handler(method, params)
+    }))
+    .await;
+    let logs = Arc::new(Mutex::new(json!([])));
+    let (tempo_url, _) = tempo_rpc(logs.clone()).await;
+    let zone = TempoZone::new(url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::ZERO);
+    let provider = TempoProvider::new(payer(), tempo_url)
+        .unwrap()
+        .with_zone(zone)
+        .unwrap();
+    let first = challenge_with(json!({}), expires_in(600));
+    assert!(matches!(
+        provider.pay(&first).await,
+        Err(MppError::PaymentOutcomeUnknown { .. })
+    ));
+    *logs.lock().unwrap() = json!([settlement_log(
+        sent_sender_tag(&sent),
+        true,
+        B256::repeat_byte(0x44)
+    )]);
+    provider.pay(&first).await.unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

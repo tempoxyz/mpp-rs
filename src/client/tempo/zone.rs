@@ -148,6 +148,9 @@ pub(crate) struct ZoneCaps {
 /// a Credential. Every payment of its Challenge, and of a later Challenge for
 /// the same terms, shares it.
 struct PendingWithdrawal {
+    /// Settlement RPC selected when the withdrawal was started. A later
+    /// Challenge can name a different chain, which cannot prove a bounce.
+    settlement_rpc: Option<alloy::providers::RootProvider<TempoNetwork>>,
     /// The Challenge the withdrawal pays, bound to it by its memo.
     challenge: PaymentChallenge,
     /// Scope identifying the Zone, paying account and signing key.
@@ -887,6 +890,14 @@ impl TempoZone {
                         same_terms: true,
                     };
                 }
+                // Cancellation can drop the last waiter between the first
+                // pass and this one. A live withdrawal is still redeemable.
+                if is_redeemable(&entry.challenge) {
+                    return PendingMatch::Resume {
+                        key: (*entry_key).clone(),
+                        entry: (*entry).clone(),
+                    };
+                }
                 return PendingMatch::ReconcileExpired {
                     key: (*entry_key).clone(),
                     entry: (*entry).clone(),
@@ -984,12 +995,11 @@ impl TempoZone {
             use crate::protocol::methods::tempo::charge::TempoChargeExt;
             request.chain_id()
         };
-        if request.amount_u256()?.is_zero()
-            || self.parent_chain_id != Some(chain_id)
-            || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id))
-        {
+        if request.amount_u256()?.is_zero() {
             return Ok(());
         }
+        let other_chain = self.parent_chain_id != Some(chain_id)
+            || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id));
         let own_key = self.pending_key(challenge, signer, signing_mode);
         loop {
             let next = {
@@ -1013,8 +1023,25 @@ impl TempoZone {
                 return Ok(());
             };
             let is_own = key == own_key;
+            let settlement_rpc = if other_chain {
+                let Some(original) = entry.settlement_rpc.as_ref() else {
+                    return Ok(());
+                };
+                original
+            } else {
+                tempo.root()
+            };
+            // A confirmed settlement on the original chain must be reported
+            // before any new purchase, not immediately paid on another chain.
             let result = self
-                .reconcile_expired_entry(&key, &entry, zone_id, is_own, same_terms, tempo)
+                .reconcile_expired_entry(
+                    &key,
+                    &entry,
+                    zone_id,
+                    is_own,
+                    same_terms || other_chain,
+                    settlement_rpc,
+                )
                 .await;
             *entry
                 .unresolved_hash
@@ -1322,6 +1349,7 @@ impl TempoZone {
                         .or_insert_with(|| {
                             inserted = true;
                             Arc::new(PendingWithdrawal {
+                                settlement_rpc: Some(tempo.root().clone()),
                                 challenge: challenge.clone(),
                                 signer_scope: scope.clone(),
                                 recipient: challenge_recipient,
@@ -2058,12 +2086,25 @@ impl TempoZone {
                 ),
         )
         .await;
-        let moved = match lookup {
-            Some(Ok(Some(receipt))) => included_block(&receipt, sent.transaction_hash),
-            _ => None,
+        let Some(Ok(Some(receipt))) = lookup else {
+            return lock().block_hash != Some(known);
         };
+        let moved = included_block(&receipt, sent.transaction_hash);
+        // The first receipt may have redacted the event. Prefer an exact
+        // sender tag only after matching every field of the signed transfer.
+        let exact = withdrawal
+            .sent_transaction
+            .get()
+            .filter(|signed| signed.hash == sent.transaction_hash)
+            .and_then(|signed| signed.included(&receipt))
+            .and_then(|included| included.sender_tags);
         let mut derived = lock();
         if derived.block_hash != Some(known) {
+            return true;
+        }
+        if let (Some(block), Some(tags)) = (moved, exact) {
+            derived.block_hash = Some(block);
+            derived.sender_tags = Some((block, tags));
             return true;
         }
         match moved {
