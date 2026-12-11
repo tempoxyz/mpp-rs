@@ -3099,7 +3099,7 @@ impl TempoSessionProvider {
             .prepare_top_up(headers, challenge, channel_id_hex, additional_deposit)
             .await?;
         let receipt = self
-            .submit_top_up(client, url, challenge, &prepared)
+            .submit_top_up(client, url, challenge, &prepared, true)
             .await?;
         self.record_top_up(url, &prepared, None).await?;
         Ok(receipt)
@@ -3207,7 +3207,7 @@ impl TempoSessionProvider {
         )
         .await
         .map_err(|_| MppError::Http("timed out preparing background top-up".into()))??;
-        self.submit_top_up(client, url, challenge, &prepared)
+        self.submit_top_up(client, url, challenge, &prepared, false)
             .await?;
         let previous = self.raise_local_deposit(&prepared, channel_id_hex);
         self.record_top_up(url, &prepared, previous).await
@@ -3363,6 +3363,7 @@ impl TempoSessionProvider {
         url: &str,
         challenge: &PaymentChallenge,
         prepared: &PreparedTopUp,
+        read_error_body: bool,
     ) -> Result<Option<Receipt>, MppError> {
         use reqwest::header::WWW_AUTHENTICATE;
 
@@ -3442,6 +3443,11 @@ impl TempoSessionProvider {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| crate::protocol::core::parse_receipt(value).ok());
         if !status.is_success() {
+            // Background failures have no diagnostic consumer. Release the
+            // channel lease without waiting for a potentially stalled body.
+            if !read_error_body {
+                return Err(MppError::Http(format!("top-up POST returned {status}")));
+            }
             let body = self.management_body(response).await;
             return Err(MppError::Http(format!(
                 "top-up POST returned {status}: {body}"
@@ -8602,13 +8608,26 @@ mod tests {
 
     #[tokio::test]
     async fn top_up_error_body_read_is_bounded_by_the_management_deadline() {
+        stalled_top_up_error_body(false).await;
+    }
+
+    #[tokio::test]
+    async fn background_top_up_skips_stalled_error_body() {
+        stalled_top_up_error_body(true).await;
+    }
+
+    async fn stalled_top_up_error_body(background: bool) {
         use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
         use tokio::io::AsyncWriteExt;
 
         let payee = Address::repeat_byte(0x11);
         let currency = Address::repeat_byte(0x22);
         let mut provider = make_test_provider();
-        provider.management_timeout = std::time::Duration::from_millis(200);
+        provider.management_timeout = if background {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(200)
+        };
         let channel_id = seed_precompile_channel(&provider, payee, currency, 1_000, 10_000);
         let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
         mock_rpc(
@@ -8628,17 +8647,23 @@ mod tests {
             drop(socket);
         });
 
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            provider.top_up_with_headers_for_challenge(
-                &reqwest::Client::new(),
-                &url,
-                reqwest::header::HeaderMap::new(),
-                &challenge,
-                &channel_id.to_string(),
-                1_000,
-            ),
-        )
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let client = reqwest::Client::new();
+            let headers = reqwest::header::HeaderMap::new();
+            let id = channel_id.to_string();
+            if background {
+                provider
+                    .top_up_in_background(&client, &url, headers, &challenge, &id, 1_000, 10_000)
+                    .await
+            } else {
+                provider
+                    .top_up_with_headers_for_challenge(
+                        &client, &url, headers, &challenge, &id, 1_000,
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        })
         .await
         .expect("the error body read must end within the deadline")
         .unwrap_err();
