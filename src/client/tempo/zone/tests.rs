@@ -2513,6 +2513,7 @@ async fn test_withdrawal_past_its_redemption_window_is_never_paid_again() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         // Sent by a payment that never saw its outcome.
         sent: true.into(),
@@ -2606,6 +2607,7 @@ fn insert_withdrawal_with(
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
         unresolved_hash: Default::default(),
@@ -2811,6 +2813,7 @@ async fn test_unsent_withdrawal_is_not_resumed() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
         unresolved_hash: Default::default(),
@@ -2856,6 +2859,7 @@ async fn test_resume_only_payment_never_joins_an_unsent_withdrawal() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
         unresolved_hash: Default::default(),
@@ -2918,6 +2922,7 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: std::sync::atomic::AtomicBool::new(true),
         unresolved_hash: Default::default(),
@@ -2944,6 +2949,30 @@ async fn test_sent_withdrawal_without_an_outcome_is_never_sent_again() {
         }
     }
     assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn overlapping_purchases_wait_for_the_first_withdrawal_to_settle() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (zone_url, _) = spawn_rpc(recording_zone_handler(sent.clone())).await;
+    let (tempo_url, _) = settling_tempo_rpc(
+        sent.clone(),
+        Arc::new(Mutex::new((true, B256::repeat_byte(0x44)))),
+    )
+    .await;
+    let zone = TempoZone::new(zone_url, MODERATO_ZONE_3)
+        .unwrap()
+        .with_settlement_timeout(Duration::from_secs(2));
+    let provider = TempoProvider::new(payer(), tempo_url)
+        .unwrap()
+        .with_zone(zone)
+        .unwrap();
+    let first = challenge_with(json!({}), expires_in(600));
+    let second = same_terms(json!({}), "second-purchase");
+    let (one, two) = tokio::join!(provider.pay(&first), provider.pay(&second));
+    assert_eq!(one.unwrap().challenge.id, first.id);
+    assert_eq!(two.unwrap().challenge.id, second.id);
+    assert_eq!(sent.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -3482,6 +3511,7 @@ async fn test_payment_under_another_origin_keeps_an_earlier_withdrawal() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: Default::default(),
         sent: Default::default(),
         unresolved_hash: Default::default(),
@@ -3532,6 +3562,7 @@ async fn test_withdrawal_being_sent_is_never_forgotten_as_abandoned() {
         derived: Mutex::default(),
         redeemed_late: Mutex::default(),
         waiters: Default::default(),
+        idle: Default::default(),
         sending: std::sync::atomic::AtomicBool::new(true),
         sent: Default::default(),
         unresolved_hash: Default::default(),
@@ -3965,6 +3996,24 @@ async fn test_expired_unresolved_withdrawal_late_settlement_reconciles_without_e
         *entry.redeemed_late.lock().unwrap(),
         Some(format!("{sender_tag:#x}"))
     );
+
+    // A retry on another chain changes the terms, not the fact that the
+    // merchant was paid. It must not fall through to direct payment.
+    let zone = provider.zone.as_ref().unwrap();
+    let other = same_terms(json!({"chainId":4217}), "other-chain");
+    for _ in 0..2 {
+        let error = zone
+            .pays(
+                &other,
+                &other.request.decode().unwrap(),
+                4217,
+                Some("https://api.example.com"),
+                &TempoPrimitiveSigner::from(payer()),
+                &TempoSigningMode::Direct,
+            )
+            .unwrap_err();
+        assert_eq!(pending_challenge_id(error), expired.id);
+    }
 
     // A second same-terms retry still fails closed: the reconciled entry stays,
     // so it can't send a fresh withdrawal for an order already paid.

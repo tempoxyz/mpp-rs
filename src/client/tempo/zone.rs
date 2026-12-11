@@ -177,6 +177,7 @@ struct PendingWithdrawal {
     redeemed_late: Mutex<Option<String>>,
     /// Payments waiting on this withdrawal for a Credential right now.
     waiters: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
     /// Set before its transaction is sent: from then on its outcome is kept
     /// for a retry to reconcile, so it is never forgotten as abandoned.
     sending: std::sync::atomic::AtomicBool,
@@ -575,6 +576,30 @@ impl TempoZone {
         }
         let other_chain = self.parent_chain_id != Some(chain_id)
             || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id));
+        // A chain change gives the same purchase a different terms key.
+        // Keep reporting a confirmed late settlement throughout its hold so
+        // automatic retries cannot immediately fall through to a direct charge.
+        if other_chain {
+            let scope = self.signer_scope(signer, signing_mode);
+            let recipient = request.recipient_address().ok();
+            let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            for entry in pending.values() {
+                if entry.signer_scope != scope
+                    || Some(entry.recipient) != recipient
+                    || origin
+                        .zip(entry.origin.as_deref())
+                        .is_some_and(|(a, b)| a != b)
+                    || !blocks_after_window(entry)
+                {
+                    continue;
+                }
+                return Err(settlement_pending(
+                    &entry.challenge,
+                    entry.known_sender_tags(),
+                    zone_id,
+                ));
+            }
+        }
         // A withdrawal can't be undone, so an unresolved one for this
         // challenge, origin, or recipient is resumed or fails closed before
         // any chain/mode/zone/expiry check can fall through to a second
@@ -874,6 +899,7 @@ impl TempoZone {
                     .clone();
                 if let Some(sender_tag) = redeemed_late {
                     return PendingMatch::Blocked {
+                        active: None,
                         error: settlement_pending(&entry.challenge, vec![sender_tag], zone_id),
                         same_terms: true,
                     };
@@ -882,6 +908,7 @@ impl TempoZone {
                 // is already polling the first one.
                 if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                     return PendingMatch::Blocked {
+                        active: Some((*entry).clone()),
                         error: settlement_pending(
                             &entry.challenge,
                             entry.known_sender_tags(),
@@ -951,6 +978,7 @@ impl TempoZone {
             if !is_redeemable(&entry.challenge) {
                 if has_waiters {
                     return PendingMatch::Blocked {
+                        active: Some((*entry).clone()),
                         error: settlement_pending(
                             &entry.challenge,
                             entry.known_sender_tags(),
@@ -966,6 +994,7 @@ impl TempoZone {
                 };
             }
             return PendingMatch::Blocked {
+                active: has_waiters.then(|| (*entry).clone()),
                 error: settlement_pending(&entry.challenge, entry.known_sender_tags(), zone_id),
                 same_terms: false,
             };
@@ -1001,6 +1030,8 @@ impl TempoZone {
         let other_chain = self.parent_chain_id != Some(chain_id)
             || challenge_chain_id.is_some_and(|id| self.parent_chain_id != Some(id));
         let own_key = self.pending_key(challenge, signer, signing_mode);
+        let started = tokio::time::Instant::now();
+        let budget = settlement_timeout(challenge, self.settlement_timeout);
         loop {
             let next = {
                 let mut pending = self
@@ -1014,13 +1045,32 @@ impl TempoZone {
                         same_terms,
                     } => {
                         let waiting = Waiting::new(&entry);
-                        Some((key, entry, same_terms, waiting))
+                        Ok((key, entry, same_terms, waiting))
                     }
-                    _ => None,
+                    PendingMatch::Blocked {
+                        active: Some(entry),
+                        error,
+                        ..
+                    } => Err((entry, error)),
+                    _ => return Ok(()),
                 }
             };
-            let Some((key, entry, same_terms, waiting)) = next else {
-                return Ok(());
+            let (key, entry, same_terms, waiting) = match next {
+                Ok(expired) => expired,
+                Err((entry, error)) => {
+                    // Register before checking the count: the last waiter can
+                    // finish or be cancelled as soon as the map lock is released.
+                    let idle = entry.idle.notified();
+                    if entry.waiters.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                        let remaining = budget.saturating_sub(started.elapsed());
+                        if remaining.is_zero() || within(remaining, idle).await.is_none() {
+                            return Err(error);
+                        }
+                    }
+                    // Re-read under the map lock. A completed purchase frees the
+                    // scope, but an interrupted one must still be reconciled.
+                    continue;
+                }
             };
             let is_own = key == own_key;
             let settlement_rpc = if other_chain {
@@ -1359,6 +1409,7 @@ impl TempoZone {
                                 derived: Mutex::default(),
                                 redeemed_late: Mutex::default(),
                                 waiters: Default::default(),
+                                idle: Default::default(),
                                 sending: Default::default(),
                                 sent: Default::default(),
                                 sent_transaction: Default::default(),
@@ -2457,10 +2508,14 @@ enum PendingMatch {
         entry: Arc<PendingWithdrawal>,
         same_terms: bool,
     },
-    /// A blocking withdrawal that fails closed immediately. `same_terms`
+    /// A blocking withdrawal. Only an active waiter can signal progress. `same_terms`
     /// when it paid this challenge's terms, so paying the challenge would
     /// resume it rather than start a new withdrawal.
-    Blocked { error: MppError, same_terms: bool },
+    Blocked {
+        error: MppError,
+        same_terms: bool,
+        active: Option<Arc<PendingWithdrawal>>,
+    },
 }
 
 fn is_resume_only() -> bool {
@@ -2508,9 +2563,14 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0
+        if self
+            .0
             .waiters
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 
