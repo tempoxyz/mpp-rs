@@ -4713,6 +4713,8 @@ impl TempoSessionProvider {
                                     "pending channel open belongs to another wallet".into(),
                                 ));
                             }
+                            // A clone can have a lower limit than the one that signed this open.
+                            self.assert_within_max_deposit(entry.deposit)?;
                             return Ok(build_credential(challenge, payload, chain_id, payer));
                         }
                         if let Some(open) = self
@@ -10092,7 +10094,7 @@ mod tests {
         let asserter = Asserter::new();
         asserter.push_success(&"0x4a817c800"); // eth_gasPrice
         asserter.push_success(&"0x5208"); // eth_estimateGas
-        for _ in 0..3 {
+        for _ in 0..4 {
             asserter.push_success(&channel_state_response(0));
         }
         provider.rpc_provider =
@@ -10110,6 +10112,10 @@ mod tests {
 
         let channel = provider.channels().values().next().unwrap().clone();
         provider.abandon_payment(&challenge, &credential);
+        // The requested 1,000 fits, but the signed opening transaction funds 10,000.
+        let limited = provider.clone().with_max_deposit(2_000);
+        let err = limited.pay(&challenge).await.unwrap_err();
+        assert!(err.to_string().contains("max_deposit"), "{err}");
         for _ in 0..2 {
             let retry = provider.pay(&challenge).await.unwrap();
             assert_eq!(retry.payload, credential.payload);
