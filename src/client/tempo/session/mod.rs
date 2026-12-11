@@ -5191,9 +5191,15 @@ impl PaymentProvider for TempoSessionProvider {
             return None;
         }
         // Reject excluded cached offers before signing or advancing durable authorization.
-        if let Some(header) = context.headers.get("accept-payment") {
+        if context.headers.contains_key("accept-payment") {
+            let fields = context
+                .headers
+                .get_all("accept-payment")
+                .iter()
+                .map(|value| value.to_str().ok())
+                .collect::<Option<Vec<_>>>()?;
             let preferences =
-                crate::protocol::core::accept_payment::parse(header.to_str().ok()?).ok()?;
+                crate::protocol::core::accept_payment::parse(&fields.join(", ")).ok()?;
             if crate::protocol::core::accept_payment::rank(
                 std::slice::from_ref(&state.challenge),
                 &preferences,
@@ -6040,6 +6046,7 @@ mod tests {
 
         for (preference, allowed) in [
             (Some("tempo/session;q=0"), false),
+            (Some("*/*|tempo/session;q=0"), false),
             (Some("tempo/charge"), false),
             (Some("tempo/charge, tempo/session;q=0"), false),
             (Some("invalid"), false),
@@ -6084,7 +6091,9 @@ mod tests {
             );
             let mut headers = reqwest::header::HeaderMap::new();
             if let Some(preference) = preference {
-                headers.insert("accept-payment", preference.parse().unwrap());
+                for value in preference.split('|') {
+                    headers.append("accept-payment", value.parse().unwrap());
+                }
             }
             let credential = provider
                 .prepaid_credential(PaymentContext {

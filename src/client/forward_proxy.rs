@@ -601,16 +601,18 @@ fn matches_channel(data: &str, expected: &str) -> bool {
         event
             .get("channelId")
             .and_then(|id| id.as_str())
-            .is_some_and(|id| id.eq_ignore_ascii_case(expected))
+            .is_some_and(|id| {
+                fn digits(s: &str) -> &str {
+                    s.strip_prefix("0x")
+                        .or_else(|| s.strip_prefix("0X"))
+                        .unwrap_or(s)
+                }
+                id.eq_ignore_ascii_case(expected)
+                    || (digits(expected).len() == 64
+                        && digits(expected).bytes().all(|c| c.is_ascii_hexdigit())
+                        && digits(id).eq_ignore_ascii_case(digits(expected)))
+            })
     })
-}
-
-#[test]
-fn stream_events_must_match_the_paid_channel() {
-    assert!(matches_channel(r#"{"channelId":"0xAB"}"#, "0xab"));
-    assert!(!matches_channel(r#"{"channelId":"0xCD"}"#, "0xab"));
-    assert!(!matches_channel("{}", "0xab"));
-    assert!(!matches_channel("not json", "0xab"));
 }
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
@@ -655,4 +657,20 @@ fn respond(status: StatusCode, message: &str) -> Response<Body> {
 
 fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_channel;
+    #[test]
+    fn stream_events_must_match_the_paid_channel() {
+        assert!(matches_channel(r#"{"channelId":"0xAB"}"#, "0xab"));
+        assert!(!matches_channel(r#"{"channelId":"0xCD"}"#, "0xab"));
+        let id = "ab".repeat(32);
+        let event = serde_json::json!({"channelId": id.to_uppercase()}).to_string();
+        assert!(matches_channel(&event, &format!("0x{id}")));
+        assert!(!matches_channel(&event, &format!("0x{}", "cd".repeat(32))));
+        assert!(!matches_channel("{}", "0xab"));
+        assert!(!matches_channel("not json", "0xab"));
+    }
 }

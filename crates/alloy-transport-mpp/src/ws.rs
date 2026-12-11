@@ -553,12 +553,6 @@ async fn run_translator<P, V>(
         // Progress allows a long-lived stream, not an unbounded socket write.
         // Keep a separate write budget without arming the idle Receipt timer.
         let bound_write = payment_awaiting_receipt.is_some();
-        if bound_write && !receipt_deadline_armed {
-            receipt_deadline
-                .as_mut()
-                .reset(Instant::now() + handshake_timeout);
-        }
-
         select! {
             biased;
 
@@ -572,6 +566,7 @@ async fn run_translator<P, V>(
                     send_jsonrpc(&mut socket, rpc),
                     receipt_deadline.as_mut(),
                     bound_write,
+                    (!receipt_deadline_armed).then_some(handshake_timeout),
                 ).await;
                 match sent {
                     Some(Ok(())) => {}
@@ -614,6 +609,7 @@ async fn run_translator<P, V>(
                             send_credential(&mut socket, payment.credential(), &events_tx, false),
                             receipt_deadline.as_mut(),
                             true,
+                            None,
                         ).await;
                         match sent {
                             Some(Ok(())) => {}
@@ -665,6 +661,7 @@ async fn run_translator<P, V>(
                             send_credential(&mut socket, &cred, &events_tx, true),
                             receipt_deadline.as_mut(),
                             bound_write,
+                            (!receipt_deadline_armed).then_some(handshake_timeout),
                         ).await;
                         match sent {
                             Some(Ok(())) => {}
@@ -711,6 +708,7 @@ async fn run_translator<P, V>(
                     socket.send(Message::Ping(Default::default())),
                     receipt_deadline.as_mut(),
                     bound_write,
+                    (!receipt_deadline_armed).then_some(handshake_timeout),
                 ).await;
                 match sent {
                     Some(Ok(())) => {}
@@ -871,9 +869,14 @@ async fn run_translator<P, V>(
 /// deadline fired first.
 async fn until_receipt_deadline<F: Future>(
     write: F,
-    deadline: Pin<&mut Sleep>,
+    mut deadline: Pin<&mut Sleep>,
     armed: bool,
+    write_budget: Option<Duration>,
 ) -> Option<F::Output> {
+    // Start a fresh budget only when writing, not while waiting for a frame.
+    if let Some(budget) = write_budget.filter(|_| armed) {
+        deadline.as_mut().reset(Instant::now() + budget);
+    }
     select! {
         biased;
         out = write => Some(out),
