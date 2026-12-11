@@ -434,7 +434,7 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
             .is_some_and(|value| value.starts_with("text/event-stream"));
         let channel = response
             .extensions()
-            .get::<super::flow::PaidChannel>()
+            .get::<super::flow::PaidStream>()
             .cloned();
         let mut response = Response::<reqwest::Body>::from(response);
         strip_hop_by_hop(response.headers_mut());
@@ -454,7 +454,7 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
         body: reqwest::Body,
         provider: P,
         url: Url,
-        channel: super::flow::PaidChannel,
+        channel: super::flow::PaidStream,
     ) -> Body {
         let (client, events) = (self.client.clone(), self.events.clone());
         let mut stream = ServerSentEvents::default();
@@ -464,7 +464,7 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
                 .map(|data| stream.push(data))
                 .unwrap_or_default()
             {
-                if !matches_channel(&data, &channel.0) {
+                if !accepts_event(&channel, &name, &data) {
                     continue;
                 }
                 let Some(work) = provider.stream_event(&client, url.as_str(), &name, &data) else {
@@ -596,6 +596,16 @@ impl ServerSentEvents {
     }
 }
 
+fn accepts_event(stream: &super::flow::PaidStream, name: &str, data: &str) -> bool {
+    use super::flow::PaidStream;
+    match stream {
+        PaidStream::TempoSession(channel) => matches_channel(data, channel),
+        // A composite provider can route these names to a Tempo session, even
+        // when another method paid for this response.
+        PaidStream::Other => !matches!(name, "payment-need-voucher" | "payment-receipt"),
+    }
+}
+
 fn matches_channel(data: &str, expected: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(data).is_ok_and(|event| {
         event
@@ -661,9 +671,13 @@ fn empty() -> Body {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_channel;
+    use super::{accepts_event, matches_channel};
     #[test]
     fn stream_events_must_match_the_paid_channel() {
+        let other = super::super::flow::PaidStream::Other;
+        assert!(accepts_event(&other, "custom-payment", "plain text"));
+        assert!(!accepts_event(&other, "payment-need-voucher", "{}"));
+        assert!(!accepts_event(&other, "payment-receipt", "{}"));
         assert!(matches_channel(r#"{"channelId":"0xAB"}"#, "0xab"));
         assert!(!matches_channel(r#"{"channelId":"0xCD"}"#, "0xab"));
         let id = "ab".repeat(32);

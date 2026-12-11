@@ -1056,13 +1056,8 @@ async fn session_commit_requires_a_matching_receipt() {
                 .await
                 .unwrap();
             #[cfg(feature = "forward-proxy")]
-            assert_eq!(
-                _response
-                    .extensions()
-                    .get::<super::PaidChannel>()
-                    .unwrap()
-                    .0,
-                "0xsession"
+            assert!(
+                matches!(_response.extensions().get::<super::PaidStream>(), Some(super::PaidStream::TempoSession(channel)) if channel == "0xsession")
             );
             assert_eq!(
                 provider.committed.load(Ordering::SeqCst),
@@ -1316,7 +1311,7 @@ async fn repeated_preferences_exclude_sessions_on_direct_responses() {
             .unwrap();
         assert_eq!(provider.abandoned.load(Ordering::SeqCst), 1);
         #[cfg(feature = "forward-proxy")]
-        assert!(_response.extensions().get::<super::PaidChannel>().is_none());
+        assert!(_response.extensions().get::<super::PaidStream>().is_none());
     }
 }
 

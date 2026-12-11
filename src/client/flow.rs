@@ -1169,10 +1169,13 @@ pub fn is_cross_realm_proof_with_trust(
         && trusted_realm != Some(challenge.realm.as_str())
 }
 
-/// The session channel paid for this response. Never infer it from another request.
+/// Bind event handling to the payment that produced this response.
 #[cfg(feature = "forward-proxy")]
 #[derive(Clone)]
-pub(super) struct PaidChannel(pub(super) String);
+pub(super) enum PaidStream {
+    TempoSession(String),
+    Other,
+}
 
 #[cfg(feature = "forward-proxy")]
 fn bind_stream(
@@ -1184,8 +1187,10 @@ fn bind_stream(
         if let Some(channel) = credential.payload.get("channelId").and_then(|v| v.as_str()) {
             response
                 .extensions_mut()
-                .insert(PaidChannel(channel.to_owned()));
+                .insert(PaidStream::TempoSession(channel.to_owned()));
         }
+    } else {
+        response.extensions_mut().insert(PaidStream::Other);
     }
 }
 
