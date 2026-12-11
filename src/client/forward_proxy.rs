@@ -467,7 +467,15 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
                 if !accepts_event(&channel, &name, &data) {
                     continue;
                 }
-                let Some(work) = provider.stream_event(&client, url.as_str(), &name, &data) else {
+                let paid = match &channel {
+                    super::flow::PaidStream::TempoSession(_) => ("tempo", "session"),
+                    super::flow::PaidStream::Other(method, intent) => {
+                        (method.as_str(), intent.as_str())
+                    }
+                };
+                let Some(work) =
+                    provider.stream_event_for(paid, &client, url.as_str(), &name, &data)
+                else {
                     continue;
                 };
                 let events = events.clone();
@@ -605,9 +613,8 @@ fn accepts_event(stream: &super::flow::PaidStream, name: &str, data: &str) -> bo
         PaidStream::TempoSession(channel) => {
             session_event && data.len() <= 64 * 1024 && matches_channel(data, channel)
         }
-        // A composite provider can route these names to a Tempo session, even
-        // when another method paid for this response.
-        PaidStream::Other => !session_event,
+        // Other methods define their own event names and payloads.
+        PaidStream::Other(..) => true,
     }
 }
 
@@ -689,10 +696,10 @@ mod tests {
             "payment-need-voucher",
             &format!("{data}{}", " ".repeat(65536))
         ));
-        let other = super::super::flow::PaidStream::Other;
+        let other = super::super::flow::PaidStream::Other("custom".into(), "stream".into());
         assert!(accepts_event(&other, "custom-payment", "plain text"));
-        assert!(!accepts_event(&other, "payment-need-voucher", "{}"));
-        assert!(!accepts_event(&other, "payment-receipt", "{}"));
+        assert!(accepts_event(&other, "payment-need-voucher", "{}"));
+        assert!(accepts_event(&other, "payment-receipt", "{}"));
         assert!(matches_channel(r#"{"channelId":"0xAB"}"#, "0xab"));
         assert!(!matches_channel(r#"{"channelId":"0xCD"}"#, "0xab"));
         let id = "ab".repeat(32);

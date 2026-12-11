@@ -1174,7 +1174,7 @@ pub fn is_cross_realm_proof_with_trust(
 #[derive(Clone)]
 pub(super) enum PaidStream {
     TempoSession(String),
-    Other,
+    Other(String, String),
 }
 
 #[cfg(feature = "forward-proxy")]
@@ -1190,7 +1190,10 @@ fn bind_stream(
                 .insert(PaidStream::TempoSession(channel.to_owned()));
         }
     } else {
-        response.extensions_mut().insert(PaidStream::Other);
+        response.extensions_mut().insert(PaidStream::Other(
+            challenge.method.as_str().to_owned(),
+            challenge.intent.as_str().to_owned(),
+        ));
     }
 }
 

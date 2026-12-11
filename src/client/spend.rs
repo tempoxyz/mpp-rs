@@ -696,6 +696,20 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         self.inner.payment_fee(challenge)
     }
 
+    fn stream_event_for(
+        &self,
+        paid: (&str, &str),
+        client: &reqwest::Client,
+        url: &str,
+        name: &str,
+        data: &str,
+    ) -> Option<PaymentEventFuture> {
+        if !self.limits.is_empty() {
+            return None;
+        }
+        self.inner.stream_event_for(paid, client, url, name, data)
+    }
+
     fn stream_event(
         &self,
         client: &reqwest::Client,

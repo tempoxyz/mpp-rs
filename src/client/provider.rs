@@ -410,6 +410,27 @@ pub trait PaymentProvider: Clone + Send + Sync {
         None
     }
 
+    /// Handle an event only within the method and intent that paid for this response.
+    /// A provider handling both Tempo sessions and another protocol must explicitly
+    /// route shared payment event names before passing them to a session handler.
+    fn stream_event_for(
+        &self,
+        paid: (&str, &str),
+        client: &reqwest::Client,
+        url: &str,
+        name: &str,
+        data: &str,
+    ) -> Option<PaymentEventFuture> {
+        if !self.supports(paid.0, paid.1)
+            || (paid != ("tempo", "session")
+                && matches!(name, "payment-need-voucher" | "payment-receipt")
+                && self.supports("tempo", "session"))
+        {
+            return None;
+        }
+        self.stream_event(client, url, name, data)
+    }
+
     /// Build an `Accept-Payment` header value from this provider's supported methods.
     ///
     /// Returns `None` if the provider does not advertise specific methods.
@@ -898,6 +919,20 @@ impl PaymentProvider for MultiProvider {
             .and_then(|provider| provider.dyn_record_receipt(context, challenge, receipt))
     }
 
+    fn stream_event_for(
+        &self,
+        paid: (&str, &str),
+        client: &reqwest::Client,
+        url: &str,
+        name: &str,
+        data: &str,
+    ) -> Option<PaymentEventFuture> {
+        self.providers
+            .iter()
+            .find(|p| p.dyn_supports(paid.0, paid.1))
+            .and_then(|p| p.dyn_stream_event_for(paid, client, url, name, data))
+    }
+
     fn stream_event(
         &self,
         client: &reqwest::Client,
@@ -1033,6 +1068,14 @@ trait DynPaymentProvider: Send + Sync {
         challenge: &PaymentChallenge,
         receipt: &Receipt,
     ) -> Option<u128>;
+    fn dyn_stream_event_for(
+        &self,
+        paid: (&str, &str),
+        client: &reqwest::Client,
+        url: &str,
+        name: &str,
+        data: &str,
+    ) -> Option<PaymentEventFuture>;
     fn dyn_stream_event(
         &self,
         client: &reqwest::Client,
@@ -1183,6 +1226,17 @@ impl<P: PaymentProvider + 'static> DynPaymentProvider for P {
         receipt: &Receipt,
     ) -> Option<u128> {
         PaymentProvider::record_receipt(self, context, challenge, receipt)
+    }
+
+    fn dyn_stream_event_for(
+        &self,
+        paid: (&str, &str),
+        client: &reqwest::Client,
+        url: &str,
+        name: &str,
+        data: &str,
+    ) -> Option<PaymentEventFuture> {
+        PaymentProvider::stream_event_for(self, paid, client, url, name, data)
     }
 
     fn dyn_stream_event(
@@ -1382,6 +1436,18 @@ mod tests {
             self.method == method && self.intent == intent
         }
 
+        fn stream_event(
+            &self,
+            _: &reqwest::Client,
+            _: &str,
+            name: &str,
+            _: &str,
+        ) -> Option<PaymentEventFuture> {
+            assert_eq!(self.method, "custom");
+            assert_eq!(name, "payment-receipt");
+            Some(Box::pin(async { Ok(()) }))
+        }
+
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
             use crate::protocol::core::PaymentPayload;
             Ok(PaymentCredential::new(
@@ -1389,6 +1455,39 @@ mod tests {
                 PaymentPayload::hash(format!("mock-{}", self.method)),
             ))
         }
+    }
+
+    #[test]
+    fn paid_stream_dispatches_only_to_the_matching_provider() {
+        let custom = MockProvider {
+            method: "custom",
+            intent: "stream",
+        };
+        let client = reqwest::Client::new();
+        let dispatch = |p: &MultiProvider| {
+            p.stream_event_for(
+                ("custom", "stream"),
+                &client,
+                "https://example.com",
+                "payment-receipt",
+                "{}",
+            )
+        };
+        assert!(custom
+            .stream_event_for(
+                ("custom", "stream"),
+                &client,
+                "https://example.com",
+                "payment-receipt",
+                "{}"
+            )
+            .is_some());
+        let multi = MultiProvider::new().with(MockProvider {
+            method: "tempo",
+            intent: "session",
+        });
+        assert!(dispatch(&multi).is_none());
+        assert!(dispatch(&multi.with(custom)).is_some());
     }
 
     #[derive(Clone)]
