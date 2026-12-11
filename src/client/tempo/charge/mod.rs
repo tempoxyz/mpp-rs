@@ -133,6 +133,7 @@ async fn resolve_fee_token(
     gas: (Option<u64>, u128),
     machine_token: bool,
     fee_payer: bool,
+    access_key: bool,
     chain_id: u64,
     provider: &impl Provider<tempo_alloy::TempoNetwork>,
     from: Address,
@@ -143,13 +144,27 @@ async fn resolve_fee_token(
     if fee_payer {
         return currency;
     }
+    // An access key's spending limits may not cover another stablecoin, so
+    // its charges keep the earlier behavior: gas in the currency, and a
+    // machine-token charge tries pathUSD, then the network's default currency.
+    if access_key && !machine_token {
+        return currency;
+    }
     let mut candidates: Vec<Address> = Vec::with_capacity(3);
     let network = TempoChain::from_chain_id(chain_id);
-    let defaults = [
-        network.map(|_| crate::protocol::methods::tempo::OUSD),
-        network.map(TempoChain::default_currency),
-        Some(crate::protocol::methods::tempo::PATH_USD),
-    ];
+    let defaults = if access_key {
+        [
+            Some(crate::protocol::methods::tempo::PATH_USD),
+            network.map(TempoChain::default_currency),
+            None,
+        ]
+    } else {
+        [
+            network.map(|_| crate::protocol::methods::tempo::OUSD),
+            network.map(TempoChain::default_currency),
+            Some(crate::protocol::methods::tempo::PATH_USD),
+        ]
+    };
     for token in defaults.into_iter().flatten() {
         if let Ok(token) = token.parse::<Address>() {
             if !candidates.contains(&token) {
@@ -157,6 +172,11 @@ async fn resolve_fee_token(
             }
         }
     }
+    let (gas_limit, max_fee_per_gas) = gas;
+    let max_fee = tempo_alloy::primitives::transaction::calc_gas_balance_spending(
+        gas_limit.unwrap_or(FEE_TOKEN_GAS_BUDGET),
+        max_fee_per_gas,
+    );
     if !machine_token {
         // Only OUSD charges are checked: they paid gas in another stablecoin
         // before OUSD paid fees, and other currencies keep paying their own
@@ -167,11 +187,6 @@ async fn resolve_fee_token(
         if !is_ousd {
             return currency;
         }
-        let (gas_limit, max_fee_per_gas) = gas;
-        let max_fee = tempo_alloy::primitives::transaction::calc_gas_balance_spending(
-            gas_limit.unwrap_or(FEE_TOKEN_GAS_BUDGET),
-            max_fee_per_gas,
-        );
         let covered = ITIP20::new(currency, provider)
             .balanceOf(from)
             .call()
@@ -188,11 +203,21 @@ async fn resolve_fee_token(
         }
         return currency;
     }
+    // Pay in the first stablecoin whose balance covers the gas budget, so a
+    // dust balance of an earlier one is not chosen, else the first held.
+    let mut balances = Vec::with_capacity(candidates.len());
     for token in &candidates {
         let balance = ITIP20::new(*token, provider).balanceOf(from).call().await;
-        if balance.is_ok_and(|balance| !balance.is_zero()) {
-            return *token;
-        }
+        balances.push((*token, balance.unwrap_or_default()));
+    }
+    if let Some((token, _)) = balances
+        .iter()
+        .find(|(_, balance)| !balance.is_zero() && *balance >= max_fee)
+    {
+        return *token;
+    }
+    if let Some((token, _)) = balances.iter().find(|(_, balance)| !balance.is_zero()) {
+        return *token;
     }
     candidates.first().copied().unwrap_or(currency)
 }
@@ -864,6 +889,8 @@ impl TempoCharge {
             ),
             machine_token,
             self.fee_payer,
+            // Tempo Accounts signs transactions with an access key.
+            true,
             self.chain_id,
             provider,
             from,
@@ -1060,6 +1087,7 @@ impl TempoCharge {
             ),
             machine_token,
             self.fee_payer,
+            matches!(signing_mode, TempoSigningMode::Keychain { .. }),
             self.chain_id,
             provider,
             from,
@@ -1576,6 +1604,7 @@ mod tests {
             (None, crate::client::tempo::MAX_FEE_PER_GAS),
             true,
             false,
+            false,
             CHAIN_ID,
             &provider,
             Address::repeat_byte(1),
@@ -1583,6 +1612,82 @@ mod tests {
         .await;
 
         assert_eq!(token, usdc);
+    }
+
+    #[tokio::test]
+    async fn test_mach_charge_skips_dust_ousd_for_funded_stablecoin() {
+        use crate::protocol::methods::tempo::machine_token::MACH;
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(5));
+        asserter.push_success(&balance(0));
+        asserter.push_success(&balance(1_000_000));
+        let provider = mocked_provider(asserter);
+        let path_usd: Address = crate::protocol::methods::tempo::PATH_USD.parse().unwrap();
+
+        let token = resolve_fee_token(
+            None,
+            MACH,
+            U256::from(1_000_000u64),
+            (None, crate::client::tempo::MAX_FEE_PER_GAS),
+            true,
+            false,
+            false,
+            CHAIN_ID,
+            &provider,
+            Address::repeat_byte(1),
+        )
+        .await;
+
+        assert_eq!(token, path_usd);
+    }
+
+    #[tokio::test]
+    async fn test_access_key_mach_charge_keeps_path_usd_first() {
+        use crate::protocol::methods::tempo::machine_token::MACH;
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(1_000_000));
+        asserter.push_success(&balance(1_000_000));
+        let provider = mocked_provider(asserter);
+        let path_usd: Address = crate::protocol::methods::tempo::PATH_USD.parse().unwrap();
+
+        let token = resolve_fee_token(
+            None,
+            MACH,
+            U256::from(1_000_000u64),
+            (None, crate::client::tempo::MAX_FEE_PER_GAS),
+            true,
+            false,
+            true,
+            CHAIN_ID,
+            &provider,
+            Address::repeat_byte(1),
+        )
+        .await;
+
+        assert_eq!(token, path_usd);
+    }
+
+    #[tokio::test]
+    async fn test_access_key_ousd_charge_pays_gas_in_ousd() {
+        // No balance is read: an access key keeps paying gas in the currency.
+        let provider = mocked_provider(alloy::providers::mock::Asserter::new());
+        let ousd: Address = crate::protocol::methods::tempo::OUSD.parse().unwrap();
+
+        let token = resolve_fee_token(
+            None,
+            ousd,
+            U256::from(1_000_000u64),
+            (None, crate::client::tempo::MAX_FEE_PER_GAS),
+            false,
+            false,
+            true,
+            CHAIN_ID,
+            &provider,
+            Address::repeat_byte(1),
+        )
+        .await;
+
+        assert_eq!(token, ousd);
     }
 
     #[tokio::test]
@@ -1599,6 +1704,7 @@ mod tests {
             U256::from(1_000_000u64),
             (None, crate::client::tempo::MAX_FEE_PER_GAS),
             true,
+            false,
             false,
             CHAIN_ID,
             &provider,
@@ -1626,6 +1732,7 @@ mod tests {
             (None, crate::client::tempo::MAX_FEE_PER_GAS),
             true,
             false,
+            false,
             CHAIN_ID,
             &provider,
             Address::repeat_byte(1),
@@ -1651,6 +1758,7 @@ mod tests {
             U256::from(1_000_000u64),
             (None, crate::client::tempo::MAX_FEE_PER_GAS),
             true,
+            false,
             false,
             CHAIN_ID,
             &provider,
@@ -1718,8 +1826,10 @@ mod tests {
         let gas = (None, crate::client::tempo::MAX_FEE_PER_GAS);
 
         assert_eq!(
-            resolve_fee_token(None, usdc, amount, gas, false, false, CHAIN_ID, &provider, from)
-                .await,
+            resolve_fee_token(
+                None, usdc, amount, gas, false, false, false, CHAIN_ID, &provider, from
+            )
+            .await,
             usdc
         );
         assert_eq!(
@@ -1730,6 +1840,7 @@ mod tests {
                 gas,
                 true,
                 false,
+                false,
                 CHAIN_ID,
                 &provider,
                 from
@@ -1738,7 +1849,10 @@ mod tests {
             explicit
         );
         assert_eq!(
-            resolve_fee_token(None, MACH, amount, gas, true, true, CHAIN_ID, &provider, from).await,
+            resolve_fee_token(
+                None, MACH, amount, gas, true, true, false, CHAIN_ID, &provider, from
+            )
+            .await,
             MACH
         );
     }
@@ -1762,7 +1876,7 @@ mod tests {
             let provider = mocked_provider(asserter);
             async move {
                 resolve_fee_token(
-                    None, ousd, amount, gas, false, false, CHAIN_ID, &provider, from,
+                    None, ousd, amount, gas, false, false, false, CHAIN_ID, &provider, from,
                 )
                 .await
             }
