@@ -431,17 +431,23 @@ where
             .unwrap_or_else(|| FeePayerPolicy::default_allowed_fee_tokens(chain_id))
     }
 
-    /// Choose the token a local fee payer uses to pay gas, matching mppx.
+    /// Choose the token a local fee payer uses to pay gas.
     ///
     /// Returns the configured fee token when set. Otherwise returns the first
-    /// allowlisted token the fee payer holds a nonzero balance of (in
-    /// allowlist order), falling back to the first allowlisted token. Balance
-    /// lookups that fail count as zero. The result is still checked against
-    /// the allowlist when co-signing.
+    /// allowlisted token (in allowlist order) whose balance covers the
+    /// transaction's maximum fee (`gas_limit * max_fee_per_gas`), so a small
+    /// balance of an earlier token, such as OUSD received as revenue, does not
+    /// take over from a token funded for gas. When none covers it, returns the
+    /// first token with a nonzero balance, else pathUSD for the default
+    /// allowlist or the first token of a configured one. Balance lookups that
+    /// fail are skipped. The result is still checked against the allowlist
+    /// when co-signing.
     pub(super) async fn resolve_fee_payer_fee_token(
         &self,
         chain_id: u64,
         fee_payer: Address,
+        gas_limit: u64,
+        max_fee_per_gas: u128,
     ) -> Result<Address, VerificationError> {
         if let Some(fee_token) = self.fee_payer_fee_token {
             return Ok(fee_token);
@@ -452,15 +458,35 @@ where
                 "Fee payer policy does not allow any fee tokens",
             ));
         };
+        let max_fee = tempo_alloy::primitives::transaction::calc_gas_balance_spending(
+            gas_limit,
+            max_fee_per_gas,
+        );
+        let mut funded = None;
         for &token in &allowed_fee_tokens {
-            let balance = ITIP20::new(token, &*self.provider)
+            let Ok(balance) = ITIP20::new(token, &*self.provider)
                 .balanceOf(fee_payer)
                 .call()
                 .await
-                .unwrap_or_default();
-            if !balance.is_zero() {
+            else {
+                continue;
+            };
+            if balance.is_zero() {
+                continue;
+            }
+            if balance >= max_fee {
                 return Ok(token);
             }
+            funded.get_or_insert(token);
+        }
+        if let Some(token) = funded {
+            return Ok(token);
+        }
+        let path_usd = PATH_USD
+            .parse::<Address>()
+            .expect("pathUSD is a valid address");
+        if self.fee_payer_allowed_fee_tokens.is_none() && allowed_fee_tokens.contains(&path_usd) {
+            return Ok(path_usd);
         }
         Ok(first)
     }

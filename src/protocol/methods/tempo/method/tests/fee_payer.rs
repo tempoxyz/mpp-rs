@@ -769,6 +769,12 @@ fn token(address: &str) -> Address {
     address.parse().unwrap()
 }
 
+/// Gas limit and fee cap for `resolve_fee_payer_fee_token`: a maximum fee
+/// of 1,000 token units (`1_000_000 * 1_000_000_000 / 10^12`), as
+/// `make_fee_payer_tx`.
+const GAS_LIMIT: u64 = 1_000_000;
+const MAX_FEE_PER_GAS: u128 = 1_000_000_000;
+
 #[tokio::test]
 async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
     use alloy::providers::mock::Asserter;
@@ -778,10 +784,10 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
     // Mainnet defaults [OUSD, USDC.e, pathUSD]: OUSD empty, USDC.e funded.
     let asserter = Asserter::new();
     push_balance(&asserter, 0);
-    push_balance(&asserter, 5);
+    push_balance(&asserter, 5_000);
     let method = fee_token_method(asserter.clone());
     let fee_token = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
         .await
         .unwrap();
     assert_eq!(fee_token, token(USDC));
@@ -791,10 +797,10 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
     let asserter = Asserter::new();
     push_balance(&asserter, 0);
     push_balance(&asserter, 0);
-    push_balance(&asserter, 5);
+    push_balance(&asserter, 5_000);
     let method = fee_token_method(asserter.clone());
     let fee_token = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
         .await
         .unwrap();
     assert_eq!(fee_token, token(PATH_USD));
@@ -802,10 +808,10 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
 
     // All funded: OUSD wins after one lookup.
     let asserter = Asserter::new();
-    push_balance(&asserter, 7);
+    push_balance(&asserter, 7_000);
     let method = fee_token_method(asserter.clone());
     let fee_token = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
         .await
         .unwrap();
     assert_eq!(fee_token, token(OUSD));
@@ -813,7 +819,7 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
 }
 
 #[tokio::test]
-async fn test_resolve_fee_token_falls_back_to_first_allowed_when_none_funded() {
+async fn test_resolve_fee_token_falls_back_to_path_usd_when_none_funded() {
     use alloy::providers::mock::Asserter;
 
     let fee_payer = Address::repeat_byte(0xfe);
@@ -825,22 +831,89 @@ async fn test_resolve_fee_token_falls_back_to_first_allowed_when_none_funded() {
     let method = fee_token_method(asserter);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
             .await
             .unwrap(),
-        token(OUSD)
+        token(PATH_USD)
     );
 
-    // Failed balance lookups count as unfunded.
+    // Failed balance lookups are skipped: a pathUSD-funded sponsor keeps
+    // paying gas in pathUSD when the RPC fails.
     let asserter = Asserter::new();
+    asserter.push_failure_msg("rpc down");
     asserter.push_failure_msg("rpc down");
     let method = fee_token_method(asserter);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(MODERATO_CHAIN_ID, fee_payer)
+            .resolve_fee_payer_fee_token(MODERATO_CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
             .await
             .unwrap(),
-        token(OUSD)
+        token(PATH_USD)
+    );
+
+    // A configured allowlist falls back to its first token.
+    let custom = Address::repeat_byte(0x99);
+    let asserter = Asserter::new();
+    push_balance(&asserter, 0);
+    push_balance(&asserter, 0);
+    let method =
+        fee_token_method(asserter).with_fee_payer_allowed_fee_tokens(vec![custom, token(PATH_USD)]);
+    assert_eq!(
+        method
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
+            .await
+            .unwrap(),
+        custom
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_fee_token_skips_balance_below_max_fee() {
+    use alloy::providers::mock::Asserter;
+
+    let fee_payer = Address::repeat_byte(0xfe);
+
+    // Dust OUSD (below the 1,000-unit maximum fee) does not win over funded
+    // pathUSD.
+    let asserter = Asserter::new();
+    push_balance(&asserter, 999);
+    push_balance(&asserter, 0);
+    push_balance(&asserter, 1_000);
+    let method = fee_token_method(asserter.clone());
+    assert_eq!(
+        method
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
+            .await
+            .unwrap(),
+        token(PATH_USD)
+    );
+    assert!(asserter.read_q().is_empty());
+
+    // A failed lookup is skipped, not taken as covering the fee.
+    let asserter = Asserter::new();
+    asserter.push_failure_msg("rpc down");
+    push_balance(&asserter, 1_000);
+    let method = fee_token_method(asserter);
+    assert_eq!(
+        method
+            .resolve_fee_payer_fee_token(MODERATO_CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
+            .await
+            .unwrap(),
+        token(PATH_USD)
+    );
+
+    // No balance covers the fee: the first funded token is used.
+    let asserter = Asserter::new();
+    push_balance(&asserter, 0);
+    push_balance(&asserter, 10);
+    push_balance(&asserter, 20);
+    let method = fee_token_method(asserter);
+    assert_eq!(
+        method
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
+            .await
+            .unwrap(),
+        token(USDC)
     );
 }
 
@@ -853,7 +926,12 @@ async fn test_resolve_fee_token_prefers_configured_token_without_rpc() {
     let method = fee_token_method(asserter.clone()).with_fee_payer_fee_token(token(USDC));
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, Address::repeat_byte(0xfe))
+            .resolve_fee_payer_fee_token(
+                CHAIN_ID,
+                Address::repeat_byte(0xfe),
+                GAS_LIMIT,
+                MAX_FEE_PER_GAS
+            )
             .await
             .unwrap(),
         token(USDC)
@@ -875,7 +953,7 @@ async fn test_resolve_fee_token_respects_explicit_allowlist() {
         .with_fee_payer_allowed_fee_tokens(vec![token(USDC), custom]);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
             .await
             .unwrap(),
         custom
@@ -884,7 +962,7 @@ async fn test_resolve_fee_token_respects_explicit_allowlist() {
 
     let method = fee_token_method(Asserter::new()).with_fee_payer_allowed_fee_tokens(vec![]);
     let err = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("does not allow any fee tokens"));
@@ -1045,19 +1123,21 @@ async fn assert_sponsored_ousd_charge_succeeds(
 #[tokio::test]
 async fn test_sponsored_ousd_charge_on_mainnet_pays_gas_in_funded_allowlisted_token() {
     // OUSD unfunded, USDC.e funded.
-    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[0, 42], token(USDC)).await;
+    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[0, 42_000], token(USDC)).await;
     // OUSD funded: first allowlisted token wins.
-    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[42], token(OUSD)).await;
+    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[42_000], token(OUSD)).await;
     // Only pathUSD funded.
-    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[0, 0, 42], token(PATH_USD)).await;
+    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[0, 0, 42_000], token(PATH_USD)).await;
+    // Dust OUSD, below the maximum fee, does not win over funded pathUSD.
+    assert_sponsored_ousd_charge_succeeds(CHAIN_ID, &[42, 0, 42_000], token(PATH_USD)).await;
 }
 
 #[tokio::test]
 async fn test_sponsored_ousd_charge_on_moderato_pays_gas_in_ousd_first() {
-    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[42], token(OUSD)).await;
-    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[0, 42], token(PATH_USD)).await;
+    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[42_000], token(OUSD)).await;
+    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[0, 42_000], token(PATH_USD)).await;
     // Nothing funded: fall back to the first allowlisted token.
-    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[0, 0], token(OUSD)).await;
+    assert_sponsored_ousd_charge_succeeds(MODERATO_CHAIN_ID, &[0, 0], token(PATH_USD)).await;
 }
 
 /// Sponsored transactions need at least 15 seconds of validity left, counted
