@@ -2969,15 +2969,18 @@ async fn overlapping_purchases_wait_for_the_first_withdrawal_to_settle() {
         .unwrap();
     let first = challenge_with(json!({}), expires_in(600));
     let second = same_terms(json!({}), "second-purchase");
+    let (limits, calls) = counting_limits();
+    let provider = crate::client::spend::LimitedProvider::new(provider, limits);
     let (one, two) = tokio::join!(provider.pay(&first), provider.pay(&second));
     assert_eq!(one.unwrap().challenge.id, first.id);
     assert_eq!(two.unwrap().challenge.id, second.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(sent.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
 async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
-    let (provider, sent, _) = resumable_provider().await;
+    let (provider, sent) = quoting_provider(&[5]).await;
     let origin = "https://api.example.com/paid";
     let first = challenge_with(json!({}), expires_in(600));
     let entry = insert_withdrawal(
@@ -2987,6 +2990,11 @@ async fn test_withdrawal_another_payment_waits_on_is_not_shared() {
         B256::repeat_byte(0x77),
     );
     let waiting = Waiting::new(&entry);
+    let pull = same_terms(json!({"supportedModes":["pull"]}), "pull-only");
+    let push = same_terms(json!({"supportedModes":["push"]}), "push-only");
+    assert_eq!(provider.payment_fee(&push).await.unwrap(), Some(5));
+    assert_eq!(provider.payment_fee(&pull).await.unwrap(), Some(0));
+    assert!(!provider.resumes_payment(&same_terms(json!({}), "queued")));
     for second in [
         same_terms(json!({}), "zone-challenge-2"),
         same_terms(json!({"amount":"2000"}), "zone-challenge-3"),

@@ -629,6 +629,33 @@ impl TempoZone {
         if other_chain {
             return Ok(false);
         }
+        if !self.accepts_withdrawal(request, chain_id)? {
+            return Ok(false);
+        }
+        // Paid only to resume a withdrawal, whose spending checks were
+        // skipped: never start one, or pay on Tempo instead.
+        ensure_not_resume_only(challenge)?;
+        // With nothing outstanding, an expired challenge can't be paid: its
+        // server refuses any Credential for it, so a payment on Tempo would
+        // be lost.
+        ensure_unexpired(challenge)?;
+        Ok(settles_before_expiry(challenge, self.settlement_timeout))
+    }
+
+    /// Whether the route can start a new withdrawal, independent of earlier payments.
+    pub(super) fn accepts_withdrawal(
+        &self,
+        request: &ChargeRequest,
+        chain_id: u64,
+    ) -> Result<bool, MppError> {
+        let Some(zone_id) = self.zone_id else {
+            return Ok(false);
+        };
+        if self.parent_chain_id != Some(chain_id)
+            || request.chain_id().is_some_and(|id| id != chain_id)
+        {
+            return Ok(false);
+        }
         let details = request.tempo_method_details()?;
         let supports_push = request
             .method_details
@@ -643,21 +670,10 @@ impl TempoZone {
         // A Zone withdrawal is a push payment. A memo the server sets is shared
         // by every payer of the route, so it can't bind a withdrawal to this
         // challenge: never pay such a challenge from a Zone, as mppx does.
-        if !supports_push
-            || super::charge::sets_server_memo(request)
-            || !zone::is_accepted(details.zones.as_ref(), zone_id)
-            || details.splits.is_some()
-        {
-            return Ok(false);
-        }
-        // Paid only to resume a withdrawal, whose spending checks were
-        // skipped: never start one, or pay on Tempo instead.
-        ensure_not_resume_only(challenge)?;
-        // With nothing outstanding, an expired challenge can't be paid: its
-        // server refuses any Credential for it, so a payment on Tempo would
-        // be lost.
-        ensure_unexpired(challenge)?;
-        Ok(settles_before_expiry(challenge, self.settlement_timeout))
+        Ok(supports_push
+            && !super::charge::sets_server_memo(request)
+            && zone::is_accepted(details.zones.as_ref(), zone_id)
+            && details.splits.is_none())
     }
 
     /// The Zone, the paying account and its signing key, so a clone used by
@@ -776,7 +792,11 @@ impl TempoZone {
             PendingMatch::Resume { entry, .. } | PendingMatch::ReconcileExpired { entry, .. } => {
                 entry.request.initialized() || entry.sent.load(std::sync::atomic::Ordering::SeqCst)
             }
-            PendingMatch::Blocked { same_terms, .. } => same_terms,
+            // A queued buyer can start a new withdrawal once the active
+            // caller finishes. Authorize that possibility before waiting.
+            PendingMatch::Blocked {
+                same_terms, active, ..
+            } => same_terms && active.is_none(),
         }
     }
 
