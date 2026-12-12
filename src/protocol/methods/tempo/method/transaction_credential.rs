@@ -1003,13 +1003,7 @@ where
                     let failure = classify_send_failure(&broadcast_error);
                     // Whether this Challenge holds the own-broadcast record.
                     let mut holds_record = None;
-                    // For pulls without a requested memo, a transport error
-                    // alone cannot establish who submitted the transaction.
-                    // Keep the existing server-memo recovery path separate.
-                    if track_own
-                        && failure == SendFailure::Unknown
-                        && super::super::transfers::sets_server_memo(charge.method_details.as_ref())
-                    {
+                    if track_own && failure == SendFailure::Unknown {
                         // The node may hold this send: remember it, for this
                         // Challenge only, until the settlement is claimed, so
                         // a retry that finds the node already holding it
