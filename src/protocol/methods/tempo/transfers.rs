@@ -27,11 +27,16 @@ pub struct Transfer {
 
 /// Compute the validated transfer plan for a charge request.
 ///
-/// Match the requested primary memo independently of attribution.
+/// The Tempo charge draft requires an exact match for a requested memo.
+/// Unlike older mppx releases, do not substitute attribution for that memo.
 pub fn get_request_transfers(charge: &ChargeRequest) -> Result<Vec<Transfer>, MppError> {
     let recipient = charge.recipient_address()?;
     let amount = charge.amount_u256()?;
     let details = charge.tempo_method_details()?;
+    // Proofs have no payment leg. Still validate the split configuration.
+    if amount.is_zero() {
+        return get_transfers(amount, recipient, None, details.splits.as_deref());
+    }
     let memo = super::charge::parse_memo_bytes_checked(server_memo(charge))?;
     if memo.is_none() && sets_server_memo(charge.method_details.as_ref()) {
         return Err(MppError::invalid_challenge_reason("Invalid primary memo"));
@@ -376,6 +381,12 @@ mod tests {
         for invalid in ["0x1234", ""] {
             assert!(get_request_transfers(&request(invalid)).is_err());
         }
+
+        let mut proof = request("");
+        proof.amount = "0".into();
+        assert_eq!(get_request_transfers(&proof).unwrap()[0].memo, None);
+        proof.method_details = Some(serde_json::json!({"memo": "", "splits": []}));
+        assert!(get_request_transfers(&proof).is_err());
 
         // An empty memo is still a server memo (as mppx reads it), but has
         // no bytes to pay.

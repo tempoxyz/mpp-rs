@@ -1015,6 +1015,41 @@ async fn test_sponsored_unbound_receipt_submitted_elsewhere_is_rejected() {
         .is_none());
 }
 
+/// A timeout alone does not identify the sender of a sponsored payment
+/// whose request names no memo, even on a subsequent retry.
+#[tokio::test]
+async fn test_sponsored_optional_memo_recovery_requires_evidence_of_submission() {
+    let mut charge = SponsoredServerMemoCharge::new();
+    charge
+        .request
+        .method_details
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("memo");
+    for landed in [true, false] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        for (error, found) in [(gateway_error(), landed), (already_known(), true)] {
+            let (hash, result) = charge
+                .broadcast_after_failed_send(&store, "challenge-123", error, found)
+                .await;
+            let err = result.expect_err("no confirmed submission");
+            if found {
+                assert_eq!(
+                    err.code,
+                    Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+                );
+            }
+            assert!(store
+                .get(&format!("mpp:charge:own-broadcast:{hash:#x}"))
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+}
+
 /// A send the node may have admitted (EIP-7966 timeout) is this server's own:
 /// its receipt still settles a transfer without attribution.
 #[tokio::test]
