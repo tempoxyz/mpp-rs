@@ -447,14 +447,8 @@ fn broadcast_record_holds(record: &serde_json::Value, challenge_id: &str, now: u
 /// mppx's `tempo/server/Charge.ts`): only a transaction the server co-signs
 /// as fee payer, for a Challenge without a body digest. Every other pull
 /// transaction must carry it.
-///
-/// mpp-rs applies this only to requests that set `methodDetails.memo`, whose
-/// primary transfer carries that memo in place of attribution; other
-/// requests keep requiring the attribution memo.
 pub(super) fn bound_memo_optional(charge: &ChargeRequest, digest: Option<&str>) -> bool {
-    charge.fee_payer()
-        && digest.is_none()
-        && super::super::transfers::sets_server_memo(charge.method_details.as_ref())
+    charge.fee_payer() && digest.is_none()
 }
 
 impl<P> ChargeMethod<P>
