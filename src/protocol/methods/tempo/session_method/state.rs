@@ -208,10 +208,7 @@ impl ChannelState {
         // `spent` can still grow until `closing` is set, so the amount
         // validated against an earlier snapshot may no longer cover it.
         if cumulative_amount < self.spent {
-            return Err(VerificationError::new(format!(
-                "close voucher amount must be >= {} (spent)",
-                self.spent,
-            )));
+            return Err(VerificationError::new(super::CLOSE_BELOW_SPENT));
         }
         Ok(Self {
             closing: true,
