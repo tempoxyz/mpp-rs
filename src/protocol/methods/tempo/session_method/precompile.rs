@@ -789,9 +789,7 @@ pub(super) fn validate_close(
         ));
     }
     if cumulative_amount < spent {
-        return Err(VerificationError::new(format!(
-            "close voucher amount must be >= {spent} (spent)"
-        )));
+        return Err(VerificationError::new(super::CLOSE_BELOW_SPENT));
     }
     if cumulative_amount < on_chain_settled {
         return Err(VerificationError::new(format!(

@@ -387,7 +387,36 @@ async fn test_close_with_valid_signature_below_spent_is_rejected() {
         .verify_session(&credential, &request)
         .await
         .unwrap_err();
-    assert_eq!(err.message, "close voucher amount must be >= 1500 (spent)");
+    assert_eq!(err.message, "close voucher amount is below spent");
+
+    let stored = store.get_channel_sync(&channel_id).unwrap();
+    assert!(!stored.finalized);
+    assert!(!stored.closing);
+}
+
+/// Replaying a voucher that was already settled on-chain, and so is public,
+/// does not reveal what the channel spent since.
+#[tokio::test]
+async fn test_close_with_settled_voucher_does_not_disclose_spent() {
+    let store = Arc::new(InMemoryChannelStore::new());
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (channel_id, request, credential) =
+        close_setup_with(&store, &asserter, 123_456, 1_000, 1_000).await;
+    push_close_transaction(&asserter, true);
+    let method = mocked_session_method(store.clone(), asserter)
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+
+    let err = method
+        .verify_session(&credential, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "close voucher amount must be > 1000 (on-chain settled)"
+    );
+    let problem = crate::error::PaymentError::to_problem_details(&err, None);
+    let problem = serde_json::to_string(&problem).unwrap();
+    assert!(!problem.contains("123456"), "spent disclosed: {problem}");
 
     let stored = store.get_channel_sync(&channel_id).unwrap();
     assert!(!stored.finalized);
@@ -503,7 +532,7 @@ async fn test_close_rechecks_spent_under_lock() {
         .verify_session(&credential, &request)
         .await
         .unwrap_err();
-    assert_eq!(err.message, "close voucher amount must be >= 1500 (spent)");
+    assert_eq!(err.message, "close voucher amount is below spent");
 
     let stored = store.inner.get_channel_sync(&channel_id).unwrap();
     assert!(!stored.finalized);
@@ -543,12 +572,7 @@ fn test_close_rejects_voucher_below_spent() {
     // spent=500_000, settled=0, deposit=10_000_000
     // close at 100_000 (below spent) should fail
     let err = validate_close_amount(100_000, 500_000, 0, 10_000_000).unwrap_err();
-    assert!(
-        err.message
-            .contains("close voucher amount must be >= 500000 (spent)"),
-        "got: {}",
-        err.message,
-    );
+    assert_eq!(err.message, "close voucher amount is below spent");
 }
 
 #[test]
@@ -591,15 +615,15 @@ fn test_close_rejects_voucher_exceeding_deposit() {
 }
 
 #[test]
-fn test_close_spent_check_takes_priority_over_settled() {
-    // When both spent and settled would reject, spent error comes first
+fn test_close_settled_check_takes_priority_over_spent() {
+    // When both settled and spent would reject, the settled error comes first,
+    // so a replayed settled voucher learns nothing about spent.
     // spent=500_000, settled=1_000_000, deposit=10_000_000
-    // close at 100 (below both) should fail with spent error
+    // close at 100 (below both) should fail with the settled error
     let err = validate_close_amount(100, 500_000, 1_000_000, 10_000_000).unwrap_err();
-    assert!(
-        err.message.contains("(spent)"),
-        "expected spent error first, got: {}",
+    assert_eq!(
         err.message,
+        "close voucher amount must be > 1000000 (on-chain settled)"
     );
 }
 
