@@ -616,6 +616,20 @@ async fn test_zone_rejects_split_payments() {
 }
 
 #[tokio::test]
+async fn test_zone_rejects_challenge_with_a_server_memo() {
+    let request = zone_request(serde_json::json!({
+        "memo": format!("{:#x}", B256::repeat_byte(0x55))
+    }));
+    let challenge = zone_challenge("challenge-a", &request);
+    assert_rejected_before_rpc(
+        &request,
+        zone_credential(&challenge, tag_a(), ZONE_ID),
+        "Zone credentials are not supported for a challenge with a memo",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn test_zone_rejects_credential_with_source() {
     let request = zone_request(serde_json::json!({}));
     let challenge = zone_challenge("challenge-a", &request);

@@ -320,10 +320,8 @@ pub(crate) fn refuse_sponsored_hash_only(
 /// omitted `supportedModes` becomes `["pull"]`. A request that lists only
 /// `push` is a configuration error, since no credential could pay it.
 ///
-/// A charge that accepts Zones keeps `push`: a Zone withdrawal pays in
-/// `push` mode with a `zone` Credential, which a memo doesn't rule out. It
-/// must still offer `pull`, for payers without the Zone (and for splits,
-/// which no Zone withdrawal pays).
+/// A charge that accepts Zones drops `push` too: Zone Credentials are refused
+/// for a Challenge with a memo, so no Credential could pay it in `push` mode.
 pub(crate) fn exclude_push_for_server_memo(
     request: &mut crate::protocol::intents::ChargeRequest,
 ) -> crate::error::Result<()> {
@@ -339,14 +337,11 @@ pub(crate) fn exclude_push_for_server_memo(
     let Some(serde_json::Value::Object(details)) = request.method_details.as_mut() else {
         return Ok(());
     };
-    let zones = details.get("zones").is_some_and(|value| !value.is_null());
     let modes = match details.get("supportedModes") {
-        // Both modes: pull for any payer, push for a Zone withdrawal.
-        None | Some(serde_json::Value::Null) if zones => return Ok(()),
         None | Some(serde_json::Value::Null) => vec![serde_json::json!("pull")],
         Some(serde_json::Value::Array(modes)) => modes
             .iter()
-            .filter(|mode| zones || mode.as_str() != Some("push"))
+            .filter(|mode| mode.as_str() != Some("push"))
             .cloned()
             .collect(),
         // Not a list: left for verification to reject, as without a memo.
