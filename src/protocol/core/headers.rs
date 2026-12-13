@@ -360,7 +360,7 @@ pub fn parse_www_authenticate(header: &str) -> Result<PaymentChallenge> {
     // Like mppx's `Challenge.deserialize`, read the first Payment challenge,
     // skipping challenges of other schemes before it (`Basic realm="x", Payment ...`).
     // Its auth-params end at the next scheme (`Payment ..., Bearer realm="y"`).
-    let mut tokens = Tokenizer::new(header);
+    let mut tokens = Tokenizer::challenges(header);
     while let Some(Ok(token)) = tokens.next() {
         if token.is_payment_scheme() {
             return read_challenge(&mut tokens);
@@ -612,7 +612,7 @@ fn parse_challenges(header: &str) -> Vec<Result<PaymentChallenge>> {
 /// Parses every `Payment` challenge of one field value, each with whether it
 /// held a legacy `\uXXXX` escape in a bound auth-param.
 fn parse_challenges_flagged(header: &str) -> Vec<Result<(PaymentChallenge, bool)>> {
-    let mut tokens = Tokenizer::new(header);
+    let mut tokens = Tokenizer::challenges(header);
     let mut challenges = Vec::new();
     while let Some(Ok(token)) = tokens.next() {
         if token.is_payment_scheme() {
@@ -1463,6 +1463,15 @@ mod tests {
         let found =
             select_payment_credential(["Payment, Payment abc"], [], "Authorization").unwrap();
         assert_eq!(found, Some("Payment abc"));
+        // A stray quote between two credentials does not hide the second:
+        // credential lists read a quote as part of a word.
+        let err = select_payment_credential([r#"Payment a, x"y, Payment b"#], [], "Authorization")
+            .unwrap_err();
+        assert_eq!(err.to_string(), multiple);
+        assert_eq!(
+            extract_payment_scheme(r#"Bearer "t, Payment abc"#),
+            Some("Payment abc")
+        );
     }
 
     #[test]
@@ -2236,6 +2245,47 @@ mod tests {
             r#"Bearer realm="x, Payment id=evil, realm=api, method=tempo, intent=charge, request=e30, x=y""#,
         ] {
             assert!(parse_www_authenticate_all([header]).is_empty(), "{header}");
+        }
+    }
+
+    #[test]
+    fn test_payment_inside_stray_quoted_string_is_not_a_scheme() {
+        // A quote where a scheme or word would start opens a quoted-string,
+        // as in mppx's scan for schemes, so a Payment inside it is not a
+        // scheme.
+        let payment =
+            r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30""#;
+        for header in [
+            format!(r#""Basic realm="x", {payment}"#),
+            format!(r#""unterminated, {payment}"#),
+        ] {
+            assert!(parse_www_authenticate(&header).is_err(), "{header}");
+            assert!(
+                parse_www_authenticate_all([header.as_str()]).is_empty(),
+                "{header}"
+            );
+        }
+        // A closed quoted-string before the scheme leaves it a scheme.
+        let header = format!(r#""Basic realm", {payment}"#);
+        assert_eq!(parse_www_authenticate(&header).unwrap().id, "abc");
+        // A quoted auth-param name is still an invalid name, not the end of
+        // the challenge.
+        let error = parse_www_authenticate(&format!(r#"{payment}, "junk"=x"#))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Invalid auth-param name"), "{error}");
+        // Before `=`, a quoted-string is still read whole, so a scheme inside
+        // it is not one.
+        let unquoted = payment.replace('"', "");
+        for header in [
+            format!(r#""a, {unquoted}"=1"#),
+            format!(r#""a, {unquoted}" = 1"#),
+        ] {
+            assert!(parse_www_authenticate(&header).is_err(), "{header}");
+            assert!(
+                parse_www_authenticate_all([header.as_str()]).is_empty(),
+                "{header}"
+            );
         }
     }
 

@@ -57,6 +57,11 @@ pub(super) struct Tokenizer<'a> {
     /// wrote for characters above U+00FF, which a quoted-pair reads as
     /// `uXXXX`.
     unicode_escape: bool,
+    /// Whether a quote where a scheme or word would start opens a
+    /// quoted-string read as one word, as mppx reads a list of challenges
+    /// ([`Tokenizer::challenges`]). Credential lists, and challenge lists
+    /// before 0.24.5, read it as part of a word.
+    quoted_words: bool,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -70,6 +75,19 @@ impl<'a> Tokenizer<'a> {
             after_comma: false,
             quoted: false,
             unicode_escape: false,
+            quoted_words: false,
+        }
+    }
+
+    /// A tokenizer for a `WWW-Authenticate` value. A quote where a scheme or
+    /// word would start opens a quoted-string, read as one token, as mppx's
+    /// scan for challenges skips quoted text, so a scheme inside it is not
+    /// one. Credential lists keep [`Tokenizer::new`], so a stray quote cannot
+    /// hide a second credential from the multiple-credential check.
+    pub(super) fn challenges(input: &'a str) -> Self {
+        Self {
+            quoted_words: true,
+            ..Self::new(input)
         }
     }
 
@@ -215,6 +233,27 @@ impl<'a> Iterator for Tokenizer<'a> {
         }
 
         self.start = self.pos;
+        // A quoted-string where no auth-param value starts (malformed input,
+        // such as a stray quote before a scheme) is read whole, as mppx's
+        // scan for schemes skips quoted text: a scheme inside it is not one.
+        // Followed by `=`, it is the name of an auth-param, which challenge
+        // parsing rejects as not a token.
+        if self.quoted_words && bytes[self.pos] == b'"' {
+            let Some(end) = quoted_string_end(bytes, self.pos + 1) else {
+                self.pos = bytes.len();
+                return Some(Err(MppError::invalid_challenge_reason(
+                    "Unterminated quoted-string",
+                )));
+            };
+            let equals = self.seek(end, |byte| !byte.is_ascii_whitespace());
+            if bytes.get(equals) == Some(&b'=') {
+                let name = &self.input[self.start..end];
+                self.pos = equals + 1;
+                return Some(self.value().map(|value| Token::Param { name, value }));
+            }
+            self.pos = end;
+            return Some(Ok(Token::Word(&self.input[self.start..end])));
+        }
         let is_separator = |at| matches!(bytes.get(at), Some(b' ' | b'\t'));
         // A stop found from an earlier start is still the first one from any
         // start between the two: reuse it to keep the scan linear in the
@@ -244,10 +283,16 @@ impl<'a> Iterator for Tokenizer<'a> {
             return Some(self.value().map(|value| Token::Param { name, value }));
         }
 
-        // Not an auth-param, so the word ends at a comma too.
+        // Not an auth-param, so the word ends at a comma too, and at a quote
+        // after its first byte, which opens a quoted-string. Only a quote
+        // after the first byte ends it, so every word is at least one byte
+        // long and the tokenizer always advances.
         let end = bytes[self.start..end]
             .iter()
-            .position(|byte| *byte == b',')
+            .enumerate()
+            .position(|(offset, byte)| {
+                *byte == b',' || (self.quoted_words && offset > 0 && *byte == b'"')
+            })
             .map_or(end, |offset| self.start + offset);
         let word = &self.input[self.start..end];
         self.pos = end;
@@ -257,6 +302,20 @@ impl<'a> Iterator for Tokenizer<'a> {
             Token::Word(word)
         }))
     }
+}
+
+/// The index just past the quote that closes a quoted-string whose content
+/// starts at `from`, skipping quoted-pairs, or `None` if it is unterminated.
+fn quoted_string_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Whether `value` is an RFC 9110 token (§5.6.2): one or more tchar.
@@ -279,9 +338,21 @@ fn is_tchar_symbol(byte: u8) -> bool {
 /// of other schemes, read up to the first token that fails to tokenize, as
 /// `parse_www_authenticate` reads it.
 pub(super) fn has_payment_scheme(input: &str) -> bool {
-    Tokenizer::new(input)
+    Tokenizer::challenges(input)
         .map_while(|token| token.ok())
         .any(|token| token.is_payment_scheme())
+}
+
+/// Whether this release or one before 0.24.5 finds a `Payment` auth-scheme
+/// in a `WWW-Authenticate` value. Those releases read a quote where a scheme
+/// or word would start as part of the word, so they can find a scheme this
+/// release reads as quoted text; a proxy that drops Payment challenges
+/// checks both.
+pub(crate) fn any_release_finds_payment_scheme(input: &str) -> bool {
+    has_payment_scheme(input)
+        || Tokenizer::new(input)
+            .map_while(|token| token.ok())
+            .any(|token| token.is_payment_scheme())
 }
 
 /// Escape a string for use in a quoted-string header value.
@@ -382,6 +453,29 @@ mod tests {
 
     fn tokens(input: &str) -> Vec<Token<'_>> {
         Tokenizer::new(input).map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn stray_quotes_always_advance() {
+        // Each token consumes at least one byte, so no input yields more
+        // tokens than it has bytes.
+        for input in [
+            r#""a b" =x"#,
+            r#""a b"=x"#,
+            r#"Payment id=a, "a b" = x"#,
+            r#"Payment id=a, "junk"=x, realm=r"#,
+            r#""""#,
+            r#"" "#,
+            r#"a"b"c d"#,
+            r#""a" "b" ="c""#,
+            r#"x"=y"#,
+            r#"""#,
+        ] {
+            for tokenizer in [Tokenizer::challenges(input), Tokenizer::new(input)] {
+                let count = tokenizer.take(input.len() + 2).count();
+                assert!(count <= input.len(), "{input:?} yielded {count} tokens");
+            }
+        }
     }
 
     fn param<'a>(name: &'a str, value: &'a str) -> Token<'a> {
