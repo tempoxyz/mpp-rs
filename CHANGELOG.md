@@ -4,7 +4,7 @@
 
 ### Patch Changes
 
-- Matched the requested primary memo as required by the Tempo charge draft, so older clients that substitute attribution need to upgrade on those routes. Accepted sponsored transfers without attribution when the Challenge has no body digest, as mppx does. (by @brendanjryan, [#840](https://github.com/tempoxyz/mpp-rs/pull/840))
+- Matched the requested primary memo as required by the Tempo charge draft, so older clients that substitute attribution need to upgrade on those routes. Accepted sponsored transfers without attribution when the Challenge has no body digest, as mppx does. (by @brendanjryan, [#838](https://github.com/tempoxyz/mpp-rs/pull/838))
 - Refused Zone credentials for a challenge that sets a memo, as the client never pays one from a Zone. (by @brendanjryan, [#840](https://github.com/tempoxyz/mpp-rs/pull/840))
 
 ## 0.24.3 (2026-12-10)
