@@ -928,15 +928,15 @@ fn test_server_memo_charges_never_offer_push() {
         modes("1000", serde_json::json!({ "memo": null })).unwrap(),
         None
     );
-    // A charge that accepts Zones keeps push, which its Zone Credentials use,
-    // but must offer pull too.
+    // A charge that accepts Zones drops push too, since Zone Credentials are
+    // refused for a memo Challenge, and must offer pull.
     assert_eq!(
         modes(
             "1000",
             serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["push", "pull"], "zones": [3] })
         )
         .unwrap(),
-        Some(serde_json::json!(["push", "pull"]))
+        Some(serde_json::json!(["pull"]))
     );
     assert_eq!(
         modes(
@@ -944,7 +944,7 @@ fn test_server_memo_charges_never_offer_push() {
             serde_json::json!({ "feePayer": true, "memo": memo, "zones": true })
         )
         .unwrap(),
-        None
+        Some(serde_json::json!(["pull"]))
     );
     let error = modes(
         "1000",

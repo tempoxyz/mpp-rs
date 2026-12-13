@@ -632,13 +632,19 @@ fn test_issue_challenge_refuses_charges_the_builtin_issuance_refuses() {
         .issue_challenge(built(serde_json::json!({ "feePayer": true, "memo": memo })))
         .unwrap();
     assert_eq!(modes(&omitted), serde_json::json!(["pull"]));
-    // A Zone withdrawal pays a memo offer in push mode.
+    // Zone Credentials can't pay a memo offer, so push is dropped there too.
     let zoned = mpp
         .issue_challenge(built(
             serde_json::json!({ "feePayer": true, "memo": memo, "supportedModes": ["pull", "push"], "zones": [3] }),
         ))
         .unwrap();
-    assert_eq!(modes(&zoned), serde_json::json!(["pull", "push"]));
+    assert_eq!(modes(&zoned), serde_json::json!(["pull"]));
+    let zoned_omitted = mpp
+        .issue_challenge(built(
+            serde_json::json!({ "feePayer": true, "memo": memo, "zones": [3] }),
+        ))
+        .unwrap();
+    assert_eq!(modes(&zoned_omitted), serde_json::json!(["pull"]));
     // Clients pay a server memo in place of the attribution memo, which
     // verification (as in the mppx server) needs unless the server co-signs
     // a transaction for a Challenge without a body digest: any other
