@@ -2259,6 +2259,12 @@ mod tests {
         // A closed quoted-string before the scheme leaves it a scheme.
         let header = format!(r#""Basic realm", {payment}"#);
         assert_eq!(parse_www_authenticate(&header).unwrap().id, "abc");
+        // A quoted auth-param name is still an invalid name, not the end of
+        // the challenge.
+        let error = parse_www_authenticate(&format!(r#"{payment}, "junk"=x"#))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Invalid auth-param name"), "{error}");
     }
 
     #[test]

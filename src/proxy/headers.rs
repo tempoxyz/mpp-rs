@@ -142,9 +142,12 @@ pub fn scrub_response_headers(headers: &mut Vec<(String, String)>) {
             *value = remove_payment_challenges(value);
             // Drop the whole value if the client's own parser still finds a
             // Payment challenge in what is left, so a value split differently
-            // by the two parsers cannot smuggle a challenge through.
+            // by the two parsers cannot smuggle a challenge through. Clients
+            // on earlier releases read stray quotes differently, so a scheme
+            // either reading finds drops it too.
             return !value.is_empty()
-                && crate::protocol::core::parse_www_authenticate_all([value.as_str()]).is_empty();
+                && crate::protocol::core::parse_www_authenticate_all([value.as_str()]).is_empty()
+                && !crate::protocol::core::any_release_finds_payment_scheme(value);
         }
         true
     });
@@ -157,7 +160,9 @@ pub fn scrub_response_headers(headers: &mut Vec<(String, String)>) {
         .map(|(_, value)| value.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    if !crate::protocol::core::parse_www_authenticate_all([joined.as_str()]).is_empty() {
+    if !crate::protocol::core::parse_www_authenticate_all([joined.as_str()]).is_empty()
+        || crate::protocol::core::any_release_finds_payment_scheme(&joined)
+    {
         headers.retain(|(name, _)| !eq_ascii_lower(name, "www-authenticate"));
     }
 }
@@ -301,6 +306,18 @@ mod tests {
                 ("Authorization".to_string(), "Bearer kept".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn test_scrub_response_drops_payment_behind_a_stray_quote() {
+        // This release reads the stray quote as opening a quoted-string, so
+        // it finds no Payment scheme; releases before 0.24.5 read `"x` as a
+        // word and parse the Payment challenge after it.
+        let value = r#"Basic realm="r", "x, Payment id="abc", realm="api", method="tempo", intent="charge", request="e30""#;
+        assert!(crate::protocol::core::parse_www_authenticate_all([value]).is_empty());
+        let mut headers = vec![("WWW-Authenticate".to_string(), value.to_string())];
+        scrub_response_headers(&mut headers);
+        assert!(headers.is_empty(), "{headers:?}");
     }
 
     #[test]

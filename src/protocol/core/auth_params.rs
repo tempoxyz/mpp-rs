@@ -57,6 +57,11 @@ pub(super) struct Tokenizer<'a> {
     /// wrote for characters above U+00FF, which a quoted-pair reads as
     /// `uXXXX`.
     unicode_escape: bool,
+    /// Whether a quote where a scheme or word would start opens a
+    /// quoted-string read as one word, as in mppx. Releases before 0.24.5
+    /// read it as part of a word; [`Tokenizer::legacy`] still does, for
+    /// checks that must also catch what those releases parse.
+    quoted_words: bool,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -70,6 +75,16 @@ impl<'a> Tokenizer<'a> {
             after_comma: false,
             quoted: false,
             unicode_escape: false,
+            quoted_words: true,
+        }
+    }
+
+    /// A tokenizer that reads a quote where a scheme or word would start as
+    /// part of the word, as releases before 0.24.5 did.
+    fn legacy(input: &'a str) -> Self {
+        Self {
+            quoted_words: false,
+            ..Self::new(input)
         }
     }
 
@@ -218,8 +233,15 @@ impl<'a> Iterator for Tokenizer<'a> {
         // A quoted-string where no auth-param value starts (malformed input,
         // such as a stray quote before a scheme) is read whole, as mppx's
         // scan for schemes skips quoted text: a scheme inside it is not one.
-        if bytes[self.pos] == b'"' {
-            let Some(end) = quoted_string_end(bytes, self.pos + 1) else {
+        // A quoted-string followed by `=` is a malformed auth-param name,
+        // which the auth-param path below rejects.
+        let quoted_end = (self.quoted_words && bytes[self.pos] == b'"')
+            .then(|| quoted_string_end(bytes, self.pos + 1));
+        let is_param_name = |end: usize| {
+            bytes.get(self.seek(end, |byte| !byte.is_ascii_whitespace())) == Some(&b'=')
+        };
+        if let Some(quoted_end) = quoted_end.filter(|end| !end.is_some_and(is_param_name)) {
+            let Some(end) = quoted_end else {
                 self.pos = bytes.len();
                 return Some(Err(MppError::invalid_challenge_reason(
                     "Unterminated quoted-string",
@@ -261,7 +283,7 @@ impl<'a> Iterator for Tokenizer<'a> {
         // which opens a quoted-string.
         let end = bytes[self.start..end]
             .iter()
-            .position(|byte| matches!(byte, b',' | b'"'))
+            .position(|byte| *byte == b',' || (self.quoted_words && *byte == b'"'))
             .map_or(end, |offset| self.start + offset);
         let word = &self.input[self.start..end];
         self.pos = end;
@@ -310,6 +332,17 @@ pub(super) fn has_payment_scheme(input: &str) -> bool {
     Tokenizer::new(input)
         .map_while(|token| token.ok())
         .any(|token| token.is_payment_scheme())
+}
+
+/// Whether this release or one before 0.24.5 finds a `Payment` auth-scheme
+/// in a field value. Those releases read a quote where a scheme or word would
+/// start as part of the word, so they can find a scheme this release reads
+/// as quoted text; a proxy that drops Payment challenges checks both.
+pub(crate) fn any_release_finds_payment_scheme(input: &str) -> bool {
+    has_payment_scheme(input)
+        || Tokenizer::legacy(input)
+            .map_while(|token| token.ok())
+            .any(|token| token.is_payment_scheme())
 }
 
 /// Escape a string for use in a quoted-string header value.

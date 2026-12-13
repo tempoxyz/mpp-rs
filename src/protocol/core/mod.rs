@@ -77,6 +77,7 @@ mod receipt;
 pub mod types;
 
 // Re-export all public types
+pub(crate) use auth_params::any_release_finds_payment_scheme;
 #[cfg(all(feature = "server", any(feature = "tempo", feature = "stripe")))]
 pub(crate) use auth_params::validate_realm;
 #[cfg(feature = "server")]
