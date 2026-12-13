@@ -2265,6 +2265,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Invalid auth-param name"), "{error}");
+        // Before `=`, a quoted-string is still read whole, so a scheme inside
+        // it is not one.
+        let unquoted = payment.replace('"', "");
+        for header in [
+            format!(r#""a, {unquoted}"=1"#),
+            format!(r#""a, {unquoted}" = 1"#),
+        ] {
+            assert!(parse_www_authenticate(&header).is_err(), "{header}");
+            assert!(
+                parse_www_authenticate_all([header.as_str()]).is_empty(),
+                "{header}"
+            );
+        }
     }
 
     #[test]

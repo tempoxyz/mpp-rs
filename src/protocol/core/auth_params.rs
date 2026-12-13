@@ -233,20 +233,21 @@ impl<'a> Iterator for Tokenizer<'a> {
         // A quoted-string where no auth-param value starts (malformed input,
         // such as a stray quote before a scheme) is read whole, as mppx's
         // scan for schemes skips quoted text: a scheme inside it is not one.
-        // A quoted-string followed by `=` is a malformed auth-param name,
-        // which the auth-param path below rejects.
-        let quoted_end = (self.quoted_words && bytes[self.pos] == b'"')
-            .then(|| quoted_string_end(bytes, self.pos + 1));
-        let is_param_name = |end: usize| {
-            bytes.get(self.seek(end, |byte| !byte.is_ascii_whitespace())) == Some(&b'=')
-        };
-        if let Some(quoted_end) = quoted_end.filter(|end| !end.is_some_and(is_param_name)) {
-            let Some(end) = quoted_end else {
+        // Followed by `=`, it is the name of an auth-param, which challenge
+        // parsing rejects as not a token.
+        if self.quoted_words && bytes[self.pos] == b'"' {
+            let Some(end) = quoted_string_end(bytes, self.pos + 1) else {
                 self.pos = bytes.len();
                 return Some(Err(MppError::invalid_challenge_reason(
                     "Unterminated quoted-string",
                 )));
             };
+            let equals = self.seek(end, |byte| !byte.is_ascii_whitespace());
+            if bytes.get(equals) == Some(&b'=') {
+                let name = &self.input[self.start..end];
+                self.pos = equals + 1;
+                return Some(self.value().map(|value| Token::Param { name, value }));
+            }
             self.pos = end;
             return Some(Ok(Token::Word(&self.input[self.start..end])));
         }
@@ -280,10 +281,9 @@ impl<'a> Iterator for Tokenizer<'a> {
         }
 
         // Not an auth-param, so the word ends at a comma too, and at a quote
-        // after its first byte, which opens a quoted-string. A word can start
-        // with a quote only when the quoted-string path above declined it (a
-        // quoted name before `=`); it keeps that quote, so every word is at
-        // least one byte long and the tokenizer always advances.
+        // after its first byte, which opens a quoted-string. Only a quote
+        // after the first byte ends it, so every word is at least one byte
+        // long and the tokenizer always advances.
         let end = bytes[self.start..end]
             .iter()
             .enumerate()

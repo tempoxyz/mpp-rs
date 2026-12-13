@@ -136,7 +136,8 @@ pub fn scrub_response_headers(headers: &mut Vec<(String, String)>) {
     headers.retain_mut(|(name, value)| {
         if eq_ascii_lower(name, "authorization") {
             return !is_payment_authorization(value)
-                && crate::protocol::core::extract_payment_scheme(value).is_none();
+                && crate::protocol::core::extract_payment_scheme(value).is_none()
+                && !crate::protocol::core::any_release_finds_payment_scheme(value);
         }
         if eq_ascii_lower(name, "www-authenticate") {
             *value = remove_payment_challenges(value);
