@@ -215,6 +215,19 @@ impl<'a> Iterator for Tokenizer<'a> {
         }
 
         self.start = self.pos;
+        // A quoted-string where no auth-param value starts (malformed input,
+        // such as a stray quote before a scheme) is read whole, as mppx's
+        // scan for schemes skips quoted text: a scheme inside it is not one.
+        if bytes[self.pos] == b'"' {
+            let Some(end) = quoted_string_end(bytes, self.pos + 1) else {
+                self.pos = bytes.len();
+                return Some(Err(MppError::invalid_challenge_reason(
+                    "Unterminated quoted-string",
+                )));
+            };
+            self.pos = end;
+            return Some(Ok(Token::Word(&self.input[self.start..end])));
+        }
         let is_separator = |at| matches!(bytes.get(at), Some(b' ' | b'\t'));
         // A stop found from an earlier start is still the first one from any
         // start between the two: reuse it to keep the scan linear in the
@@ -244,10 +257,11 @@ impl<'a> Iterator for Tokenizer<'a> {
             return Some(self.value().map(|value| Token::Param { name, value }));
         }
 
-        // Not an auth-param, so the word ends at a comma too.
+        // Not an auth-param, so the word ends at a comma too, and at a quote,
+        // which opens a quoted-string.
         let end = bytes[self.start..end]
             .iter()
-            .position(|byte| *byte == b',')
+            .position(|byte| matches!(byte, b',' | b'"'))
             .map_or(end, |offset| self.start + offset);
         let word = &self.input[self.start..end];
         self.pos = end;
@@ -257,6 +271,20 @@ impl<'a> Iterator for Tokenizer<'a> {
             Token::Word(word)
         }))
     }
+}
+
+/// The index just past the quote that closes a quoted-string whose content
+/// starts at `from`, skipping quoted-pairs, or `None` if it is unterminated.
+fn quoted_string_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Whether `value` is an RFC 9110 token (§5.6.2): one or more tchar.

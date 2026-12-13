@@ -2240,6 +2240,28 @@ mod tests {
     }
 
     #[test]
+    fn test_payment_inside_stray_quoted_string_is_not_a_scheme() {
+        // A quote where a scheme or word would start opens a quoted-string,
+        // as in mppx's scan for schemes, so a Payment inside it is not a
+        // scheme.
+        let payment =
+            r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30""#;
+        for header in [
+            format!(r#""Basic realm="x", {payment}"#),
+            format!(r#""unterminated, {payment}"#),
+        ] {
+            assert!(parse_www_authenticate(&header).is_err(), "{header}");
+            assert!(
+                parse_www_authenticate_all([header.as_str()]).is_empty(),
+                "{header}"
+            );
+        }
+        // A closed quoted-string before the scheme leaves it a scheme.
+        let header = format!(r#""Basic realm", {payment}"#);
+        assert_eq!(parse_www_authenticate(&header).unwrap().id, "abc");
+    }
+
+    #[test]
     fn test_parsers_agree_on_param_named_payment() {
         let header = r#"Payment id="abc", payment ="x", realm="api", method="tempo", intent="charge", request="e30""#;
         assert_eq!(parse_www_authenticate(header).unwrap().id, "abc");
