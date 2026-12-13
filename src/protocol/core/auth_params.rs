@@ -58,9 +58,9 @@ pub(super) struct Tokenizer<'a> {
     /// `uXXXX`.
     unicode_escape: bool,
     /// Whether a quote where a scheme or word would start opens a
-    /// quoted-string read as one word, as in mppx. Releases before 0.24.5
-    /// read it as part of a word; [`Tokenizer::legacy`] still does, for
-    /// checks that must also catch what those releases parse.
+    /// quoted-string read as one word, as mppx reads a list of challenges
+    /// ([`Tokenizer::challenges`]). Credential lists, and challenge lists
+    /// before 0.24.5, read it as part of a word.
     quoted_words: bool,
 }
 
@@ -75,15 +75,18 @@ impl<'a> Tokenizer<'a> {
             after_comma: false,
             quoted: false,
             unicode_escape: false,
-            quoted_words: true,
+            quoted_words: false,
         }
     }
 
-    /// A tokenizer that reads a quote where a scheme or word would start as
-    /// part of the word, as releases before 0.24.5 did.
-    fn legacy(input: &'a str) -> Self {
+    /// A tokenizer for a `WWW-Authenticate` value. A quote where a scheme or
+    /// word would start opens a quoted-string, read as one token, as mppx's
+    /// scan for challenges skips quoted text, so a scheme inside it is not
+    /// one. Credential lists keep [`Tokenizer::new`], so a stray quote cannot
+    /// hide a second credential from the multiple-credential check.
+    pub(super) fn challenges(input: &'a str) -> Self {
         Self {
-            quoted_words: false,
+            quoted_words: true,
             ..Self::new(input)
         }
     }
@@ -335,18 +338,19 @@ fn is_tchar_symbol(byte: u8) -> bool {
 /// of other schemes, read up to the first token that fails to tokenize, as
 /// `parse_www_authenticate` reads it.
 pub(super) fn has_payment_scheme(input: &str) -> bool {
-    Tokenizer::new(input)
+    Tokenizer::challenges(input)
         .map_while(|token| token.ok())
         .any(|token| token.is_payment_scheme())
 }
 
 /// Whether this release or one before 0.24.5 finds a `Payment` auth-scheme
-/// in a field value. Those releases read a quote where a scheme or word would
-/// start as part of the word, so they can find a scheme this release reads
-/// as quoted text; a proxy that drops Payment challenges checks both.
+/// in a `WWW-Authenticate` value. Those releases read a quote where a scheme
+/// or word would start as part of the word, so they can find a scheme this
+/// release reads as quoted text; a proxy that drops Payment challenges
+/// checks both.
 pub(crate) fn any_release_finds_payment_scheme(input: &str) -> bool {
     has_payment_scheme(input)
-        || Tokenizer::legacy(input)
+        || Tokenizer::new(input)
             .map_while(|token| token.ok())
             .any(|token| token.is_payment_scheme())
 }
@@ -467,7 +471,7 @@ mod tests {
             r#"x"=y"#,
             r#"""#,
         ] {
-            for tokenizer in [Tokenizer::new(input), Tokenizer::legacy(input)] {
+            for tokenizer in [Tokenizer::challenges(input), Tokenizer::new(input)] {
                 let count = tokenizer.take(input.len() + 2).count();
                 assert!(count <= input.len(), "{input:?} yielded {count} tokens");
             }

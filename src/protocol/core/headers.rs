@@ -360,7 +360,7 @@ pub fn parse_www_authenticate(header: &str) -> Result<PaymentChallenge> {
     // Like mppx's `Challenge.deserialize`, read the first Payment challenge,
     // skipping challenges of other schemes before it (`Basic realm="x", Payment ...`).
     // Its auth-params end at the next scheme (`Payment ..., Bearer realm="y"`).
-    let mut tokens = Tokenizer::new(header);
+    let mut tokens = Tokenizer::challenges(header);
     while let Some(Ok(token)) = tokens.next() {
         if token.is_payment_scheme() {
             return read_challenge(&mut tokens);
@@ -612,7 +612,7 @@ fn parse_challenges(header: &str) -> Vec<Result<PaymentChallenge>> {
 /// Parses every `Payment` challenge of one field value, each with whether it
 /// held a legacy `\uXXXX` escape in a bound auth-param.
 fn parse_challenges_flagged(header: &str) -> Vec<Result<(PaymentChallenge, bool)>> {
-    let mut tokens = Tokenizer::new(header);
+    let mut tokens = Tokenizer::challenges(header);
     let mut challenges = Vec::new();
     while let Some(Ok(token)) = tokens.next() {
         if token.is_payment_scheme() {
@@ -1463,6 +1463,15 @@ mod tests {
         let found =
             select_payment_credential(["Payment, Payment abc"], [], "Authorization").unwrap();
         assert_eq!(found, Some("Payment abc"));
+        // A stray quote between two credentials does not hide the second:
+        // credential lists read a quote as part of a word.
+        let err = select_payment_credential([r#"Payment a, x"y, Payment b"#], [], "Authorization")
+            .unwrap_err();
+        assert_eq!(err.to_string(), multiple);
+        assert_eq!(
+            extract_payment_scheme(r#"Bearer "t, Payment abc"#),
+            Some("Payment abc")
+        );
     }
 
     #[test]
