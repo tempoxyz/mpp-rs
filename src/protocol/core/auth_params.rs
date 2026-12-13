@@ -279,11 +279,17 @@ impl<'a> Iterator for Tokenizer<'a> {
             return Some(self.value().map(|value| Token::Param { name, value }));
         }
 
-        // Not an auth-param, so the word ends at a comma too, and at a quote,
-        // which opens a quoted-string.
+        // Not an auth-param, so the word ends at a comma too, and at a quote
+        // after its first byte, which opens a quoted-string. A word can start
+        // with a quote only when the quoted-string path above declined it (a
+        // quoted name before `=`); it keeps that quote, so every word is at
+        // least one byte long and the tokenizer always advances.
         let end = bytes[self.start..end]
             .iter()
-            .position(|byte| *byte == b',' || (self.quoted_words && *byte == b'"'))
+            .enumerate()
+            .position(|(offset, byte)| {
+                *byte == b',' || (self.quoted_words && offset > 0 && *byte == b'"')
+            })
             .map_or(end, |offset| self.start + offset);
         let word = &self.input[self.start..end];
         self.pos = end;
@@ -443,6 +449,29 @@ mod tests {
 
     fn tokens(input: &str) -> Vec<Token<'_>> {
         Tokenizer::new(input).map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn stray_quotes_always_advance() {
+        // Each token consumes at least one byte, so no input yields more
+        // tokens than it has bytes.
+        for input in [
+            r#""a b" =x"#,
+            r#""a b"=x"#,
+            r#"Payment id=a, "a b" = x"#,
+            r#"Payment id=a, "junk"=x, realm=r"#,
+            r#""""#,
+            r#"" "#,
+            r#"a"b"c d"#,
+            r#""a" "b" ="c""#,
+            r#"x"=y"#,
+            r#"""#,
+        ] {
+            for tokenizer in [Tokenizer::new(input), Tokenizer::legacy(input)] {
+                let count = tokenizer.take(input.len() + 2).count();
+                assert!(count <= input.len(), "{input:?} yielded {count} tokens");
+            }
+        }
     }
 
     fn param<'a>(name: &'a str, value: &'a str) -> Token<'a> {
