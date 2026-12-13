@@ -47,3 +47,6 @@ jobs:
           crate-token: ${{ steps.auth.outputs.token }}
           github-token: ${{ steps.app-token.outputs.token }}
           auto-merge: ${{ github.event_name == 'schedule' }}
+          # Refresh only the workspace entries in Cargo.lock after the version bump so the release PR keeps
+          # the lockfile in step with Cargo.toml and --locked builds pass.
+          post-version-command: cargo update --workspace
