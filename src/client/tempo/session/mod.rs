@@ -3218,10 +3218,17 @@ impl TempoSessionProvider {
         self.submit_top_up(client, url, challenge, &prepared, false)
             .await?;
         let previous = self.raise_local_deposit(&prepared, channel_id_hex);
+        // Payments take their leases before the funding lock, so release it
+        // before recording. The shared funding lease stays held until the new
+        // deposit is stored, so another provider's reserve check sees it.
         drop(funding);
+        // The server accepted the top-up: record it even if the triggering
+        // Challenge has expired since.
+        let leases = self.acquire_management_leases(&key, challenge).await?;
+        let recorded = self.record_top_up(url, &prepared, previous).await;
+        drop(leases);
         drop(funding_lease);
-        let _leases = self.acquire_payment_leases(&key, challenge).await?;
-        self.record_top_up(url, &prepared, previous).await
+        recorded
     }
 
     /// Raises the in-memory deposit of the funded channel to an accepted
