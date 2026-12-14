@@ -91,6 +91,11 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// The input after the token returned last.
+    pub(super) fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
     /// Whether a comma separates the token returned last from the token
     /// before it.
     pub(super) fn after_comma(&self) -> bool {
