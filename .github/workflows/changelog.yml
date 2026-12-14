@@ -24,11 +24,11 @@ jobs:
           persist-credentials: false
       - name: Remove repo-local Claude settings
         run: rm -rf .claude/
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Check changelog
-        uses: tempoxyz/changelogs/check@35288d5b399317c9412f9dd4bfaf8cccf2d22215 # v0.11.0
+        uses: tempoxyz/changelogs/check@0185fbe817d1945fd08543cdf6fe847e4e0d172d # v0.12.0
         with:
           # `--prefix` moves npm's project root out of the checkout, so the pull
           # request's `.npmrc` and `node_modules` have no say in what runs with
