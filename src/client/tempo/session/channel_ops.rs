@@ -16,7 +16,9 @@ use tempo_alloy::primitives::transaction::{Call, SignatureType, TempoTransaction
 use tempo_alloy::rpc::TempoTransactionRequest;
 use tempo_alloy::TempoNetwork;
 
-use crate::client::tempo::charge::tx_builder::{build_tempo_tx, estimate_gas, TempoTxOptions};
+use crate::client::tempo::charge::tx_builder::{
+    build_tempo_tx, estimate_gas, estimate_sponsored_gas, TempoTxOptions,
+};
 use crate::error::{MppError, ResultExt};
 use crate::protocol::core::{PaymentChallenge, PaymentCredential};
 use crate::protocol::intents::SessionRequest;
@@ -62,33 +64,14 @@ alloy::sol! {
 #[cfg(feature = "tempo")]
 const EXPIRING_NONCE_VALID_BEFORE_SECS: u64 = 25;
 
-/// Gas declared by a sponsored session transaction, which the client can't
-/// estimate: the node bills the sender in `eth_estimateGas` when no fee payer
-/// has signed, and the sender may hold none of the fee token.
+/// Gas a session transaction declares before it is estimated, and the gas a
+/// sponsored one or a legacy session open declares when it installs no
+/// access key, which the client doesn't estimate. One that also authorizes
+/// its signing key is estimated instead, since writing the key's limits and
+/// call scopes can cost several times this, and a sponsor caps the gas it
+/// pays for.
 #[cfg(feature = "tempo")]
 const SPONSORED_GAS_LIMIT: u64 = 2_000_000;
-
-/// Gas declared by a transaction the client doesn't estimate (a sponsored
-/// one, or a legacy session open) when it also authorizes the signing access
-/// key, and the most an estimate for one that does may ask for. Installing a
-/// key writes its limits and call scopes to the account keychain, which needs
-/// far more than [`SPONSORED_GAS_LIMIT`]: an open that installed a key with
-/// four limits and 14 scoped selectors used 18,503,016 gas on Tempo mainnet.
-/// It stays under the 25,000,000 gas that fee payers such as Tempo Gateway
-/// sponsor.
-#[cfg(feature = "tempo")]
-pub(crate) const KEY_AUTHORIZATION_GAS_LIMIT: u64 = 20_000_000;
-
-/// The gas a session transaction the client doesn't estimate declares: more
-/// when it carries a key authorization.
-#[cfg(feature = "tempo")]
-const fn sponsored_gas_limit(authorizes_key: bool) -> u64 {
-    if authorizes_key {
-        KEY_AUTHORIZATION_GAS_LIMIT
-    } else {
-        SPONSORED_GAS_LIMIT
-    }
-}
 
 /// Default escrow contract addresses per chain ID.
 pub fn default_escrow_contract(chain_id: u64) -> Option<Address> {
@@ -817,19 +800,38 @@ where
     )
     .await?;
 
-    let tempo_tx = build_tempo_tx(TempoTxOptions {
+    let mut transaction_options = TempoTxOptions {
         calls,
         chain_id: options.chain_id,
         fee_token: options.currency,
         nonce,
         nonce_key,
-        gas_limit: sponsored_gas_limit(key_authorization.is_some()),
+        gas_limit: SPONSORED_GAS_LIMIT,
         max_fee_per_gas: gas_price,
         max_priority_fee_per_gas: gas_price,
         fee_payer: options.fee_payer,
         valid_before,
         key_authorization,
-    });
+    };
+    if transaction_options.key_authorization.is_some() {
+        let request = session_estimation_request(
+            &transaction_options,
+            None,
+            payer,
+            signer.address(),
+            SignatureType::Secp256k1,
+            matches!(
+                signing_mode,
+                crate::client::tempo::signing::TempoSigningMode::Keychain { .. }
+            ),
+        );
+        transaction_options.gas_limit = if options.fee_payer {
+            estimate_sponsored_gas(provider, request).await?
+        } else {
+            estimate_gas(provider, request).await?
+        };
+    }
+    let tempo_tx = build_tempo_tx(transaction_options);
 
     let tx_bytes =
         crate::client::tempo::signing::sign_and_encode_async(tempo_tx, signer, signing_mode)
@@ -1351,14 +1353,14 @@ where
         fee_token: options.fee_token,
         nonce,
         nonce_key,
-        gas_limit: sponsored_gas_limit(key_authorization.is_some()),
+        gas_limit: SPONSORED_GAS_LIMIT,
         max_fee_per_gas: gas_price,
         max_priority_fee_per_gas: gas_price,
         fee_payer: options.fee_payer,
         valid_before,
         key_authorization,
     };
-    if !options.fee_payer {
+    if !options.fee_payer || transaction_options.key_authorization.is_some() {
         let request = session_estimation_request(
             &transaction_options,
             valid_after,
@@ -1370,7 +1372,12 @@ where
                 crate::client::tempo::signing::TempoSigningMode::Keychain { .. }
             ),
         );
-        transaction_options.gas_limit = match estimate_gas(provider, request).await {
+        let estimate = if options.fee_payer {
+            estimate_sponsored_gas(provider, request).await
+        } else {
+            estimate_gas(provider, request).await
+        };
+        transaction_options.gas_limit = match estimate {
             Ok(gas) => gas,
             Err(error) => {
                 return Err(explain_machine_token_deposit(
@@ -1564,14 +1571,14 @@ where
         fee_token: options.fee_token,
         nonce,
         nonce_key,
-        gas_limit: sponsored_gas_limit(key_authorization.is_some()),
+        gas_limit: SPONSORED_GAS_LIMIT,
         max_fee_per_gas: gas_price,
         max_priority_fee_per_gas: gas_price,
         fee_payer: options.fee_payer,
         valid_before,
         key_authorization,
     };
-    if !options.fee_payer {
+    if !options.fee_payer || transaction_options.key_authorization.is_some() {
         let request = session_estimation_request(
             &transaction_options,
             valid_after,
@@ -1583,7 +1590,12 @@ where
                 crate::client::tempo::signing::TempoSigningMode::Keychain { .. }
             ),
         );
-        transaction_options.gas_limit = match estimate_gas(provider, request).await {
+        let estimate = if options.fee_payer {
+            estimate_sponsored_gas(provider, request).await
+        } else {
+            estimate_gas(provider, request).await
+        };
+        transaction_options.gas_limit = match estimate {
             Ok(gas) => gas,
             Err(error) => {
                 return Err(explain_machine_token_deposit(
@@ -1909,6 +1921,224 @@ mod tests {
             .await
             .expect_err("deposit > uint96 must be rejected");
         assert!(matches!(err, MppError::InvalidConfig(_)));
+    }
+
+    /// Sponsored session transactions that install the signing access key (an
+    /// open, a top-up and a legacy escrow open) declare the gas an unpriced
+    /// estimate measured, not a fixed limit a sponsor would refuse.
+    #[cfg(feature = "tempo")]
+    #[tokio::test]
+    async fn sponsored_session_transactions_installing_the_key_estimate_their_gas() {
+        use crate::client::tempo::charge::tx_builder::{
+            assert_unpriced_key_installation_estimate, recording_provider, RecordedRequests,
+            MEASURED_GAS_PRICE, MEASURED_KEY_INSTALLATION_ESTIMATE,
+            MEASURED_SPONSORED_KEY_INSTALLATION_GAS,
+        };
+        use crate::client::tempo::signing::{KeychainVersion, TempoSigningMode};
+        use crate::protocol::methods::tempo::FeePayerEnvelope78;
+        use alloy::eips::Decodable2718;
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+        use tempo_alloy::primitives::transaction::{KeyAuthorization, PrimitiveSignature};
+        use tempo_alloy::primitives::AASigned;
+
+        let root = PrivateKeySigner::random();
+        let payer = root.address();
+        let key = PrivateKeySigner::random();
+        let authorization =
+            KeyAuthorization::unrestricted(4217, SignatureType::Secp256k1, key.address());
+        let signature = root
+            .sign_hash_sync(&authorization.signature_hash())
+            .unwrap();
+        let mode = TempoSigningMode::Keychain {
+            wallet: payer,
+            key_authorization: Some(Box::new(
+                authorization.into_signed(PrimitiveSignature::Secp256k1(signature)),
+            )),
+            version: KeychainVersion::V2,
+        };
+        // eth_gasPrice, then the keychain answering that the key is not
+        // installed yet, then eth_estimateGas.
+        let provider = || {
+            let asserter = alloy::providers::mock::Asserter::new();
+            asserter.push_success(&format!("{MEASURED_GAS_PRICE:#x}"));
+            asserter.push_success(&Bytes::from(vec![0u8; 32 * 8]));
+            asserter.push_success(&format!("{MEASURED_KEY_INSTALLATION_ESTIMATE:#x}"));
+            recording_provider(asserter)
+        };
+        // Precompile transactions are 0x78 fee payer envelopes; a legacy
+        // escrow open is a 0x76 transaction with a fee payer placeholder.
+        let assert_estimated =
+            |payload: &SessionCredentialPayload, requests: &RecordedRequests, envelope: bool| {
+                let payload = serde_json::to_value(payload).unwrap();
+                let bytes = alloy::hex::decode(payload["transaction"].as_str().unwrap()).unwrap();
+                let (key_authorization, gas_limit, max_fee_per_gas) = if envelope {
+                    let envelope = FeePayerEnvelope78::decode_envelope(&bytes).unwrap();
+                    (
+                        envelope.key_authorization,
+                        envelope.gas_limit,
+                        envelope.max_fee_per_gas,
+                    )
+                } else {
+                    let signed = AASigned::decode_2718(&mut &bytes[..]).unwrap();
+                    let tx = signed.tx();
+                    assert!(tx.fee_payer_signature.is_some());
+                    (
+                        tx.key_authorization.clone(),
+                        tx.gas_limit,
+                        tx.max_fee_per_gas,
+                    )
+                };
+                assert!(key_authorization.is_some());
+                assert_eq!(gas_limit, MEASURED_SPONSORED_KEY_INSTALLATION_GAS);
+                assert_eq!(max_fee_per_gas, MEASURED_GAS_PRICE);
+                assert_unpriced_key_installation_estimate(requests);
+            };
+
+        let (rpc, requests) = provider();
+        let (_, open) = create_precompile_open_payload(
+            &rpc,
+            &key,
+            Some(&mode),
+            payer,
+            OpenPrecompilePayloadOptions {
+                prefix_calls: vec![],
+                operator: Address::ZERO,
+                authorized_signer: None,
+                payee: Address::repeat_byte(0x11),
+                currency: Address::repeat_byte(0x22),
+                fee_token: Address::repeat_byte(0x22),
+                deposit: 1_000,
+                initial_amount: 10,
+                chain_id: 4217,
+                fee_payer: true,
+                salt: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_estimated(&open, &requests, true);
+
+        let descriptor = ChannelDescriptor {
+            payer: payer.to_string(),
+            payee: Address::repeat_byte(0x11).to_string(),
+            operator: Address::ZERO.to_string(),
+            token: Address::repeat_byte(0x22).to_string(),
+            salt: B256::repeat_byte(0x33).to_string(),
+            authorized_signer: payer.to_string(),
+            expiring_nonce_hash: B256::repeat_byte(0x44).to_string(),
+        };
+        let (rpc, requests) = provider();
+        let top_up = create_precompile_top_up_transaction_payload(
+            &rpc,
+            &key,
+            Some(&mode),
+            payer,
+            TopUpPrecompilePayloadOptions {
+                prefix_calls: vec![],
+                descriptor: &descriptor,
+                fee_token: Address::repeat_byte(0x22),
+                additional_deposit: 5_000_000,
+                chain_id: 4217,
+                fee_payer: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_estimated(&top_up, &requests, true);
+
+        let (rpc, requests) = provider();
+        let (_, legacy_open) = create_open_payload(
+            &rpc,
+            &key,
+            Some(&mode),
+            payer,
+            OpenPayloadOptions {
+                authorized_signer: None,
+                escrow_contract: Address::repeat_byte(0x55),
+                payee: Address::repeat_byte(0x11),
+                currency: Address::repeat_byte(0x22),
+                deposit: 1_000,
+                initial_amount: 10,
+                chain_id: 4217,
+                fee_payer: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_estimated(&legacy_open, &requests, false);
+    }
+
+    /// A sponsored open whose access key is already installed carries no key
+    /// authorization, so it declares the fixed limit and runs no estimate.
+    #[cfg(feature = "tempo")]
+    #[tokio::test]
+    async fn sponsored_open_with_an_installed_key_is_not_estimated() {
+        use crate::client::tempo::charge::tx_builder::recording_provider;
+        use crate::client::tempo::signing::{KeychainVersion, TempoSigningMode};
+        use crate::protocol::methods::tempo::FeePayerEnvelope78;
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+        use tempo_alloy::contracts::precompiles::IAccountKeychain;
+        use tempo_alloy::primitives::transaction::{KeyAuthorization, PrimitiveSignature};
+
+        let root = PrivateKeySigner::random();
+        let payer = root.address();
+        let key = PrivateKeySigner::random();
+        let authorization =
+            KeyAuthorization::unrestricted(4217, SignatureType::Secp256k1, key.address());
+        let signature = root
+            .sign_hash_sync(&authorization.signature_hash())
+            .unwrap();
+        let mode = TempoSigningMode::Keychain {
+            wallet: payer,
+            key_authorization: Some(Box::new(
+                authorization.into_signed(PrimitiveSignature::Secp256k1(signature)),
+            )),
+            version: KeychainVersion::V2,
+        };
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&"0x23c34600"); // eth_gasPrice
+        asserter.push_success(&Bytes::from(
+            IAccountKeychain::getKeyCall::abi_encode_returns(&IAccountKeychain::KeyInfo {
+                signatureType: IAccountKeychain::SignatureType::Secp256k1,
+                keyId: key.address(),
+                expiry: u64::MAX,
+                enforceLimits: false,
+                isRevoked: false,
+            }),
+        ));
+        let (rpc, requests) = recording_provider(asserter);
+        let (_, open) = create_precompile_open_payload(
+            &rpc,
+            &key,
+            Some(&mode),
+            payer,
+            OpenPrecompilePayloadOptions {
+                prefix_calls: vec![],
+                operator: Address::ZERO,
+                authorized_signer: None,
+                payee: Address::repeat_byte(0x11),
+                currency: Address::repeat_byte(0x22),
+                fee_token: Address::repeat_byte(0x22),
+                deposit: 1_000,
+                initial_amount: 10,
+                chain_id: 4217,
+                fee_payer: true,
+                salt: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let payload = serde_json::to_value(&open).unwrap();
+        let bytes = alloy::hex::decode(payload["transaction"].as_str().unwrap()).unwrap();
+        let envelope = FeePayerEnvelope78::decode_envelope(&bytes).unwrap();
+        assert!(envelope.key_authorization.is_none());
+        assert_eq!(envelope.gas_limit, 2_000_000);
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(method, _)| method != "eth_estimateGas"));
     }
 
     #[cfg(feature = "tempo")]

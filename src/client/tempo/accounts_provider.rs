@@ -2005,6 +2005,52 @@ mod tests {
             .await
     }
 
+    /// A sponsored charge that installs the wallet's access key declares the
+    /// gas an unpriced estimate measured, priced from the node, rather than
+    /// a fixed limit a sponsor would refuse.
+    #[tokio::test]
+    async fn sponsored_charge_installing_the_key_estimates_its_gas() {
+        use crate::client::tempo::charge::tx_builder::{
+            assert_unpriced_key_installation_estimate, recording_provider, MEASURED_GAS_PRICE,
+            MEASURED_KEY_INSTALLATION_ESTIMATE, MEASURED_SPONSORED_KEY_INSTALLATION_GAS,
+        };
+
+        let wallet = one_time_authorization_wallet();
+        let asserter = unauthorized_key_asserter();
+        asserter.push_success(&format!("{MEASURED_GAS_PRICE:#x}")); // eth_gasPrice
+        asserter.push_success(&format!("{MEASURED_KEY_INSTALLATION_ESTIMATE:#x}")); // eth_estimateGas
+        let (rpc, requests) = recording_provider(asserter);
+        let request = Base64UrlJson::from_value(&serde_json::json!({
+            "amount": "100",
+            "currency": "0x20c0000000000000000000000000000000000000",
+            "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+            "methodDetails": {"chainId": 4217, "feePayer": true},
+        }))
+        .unwrap();
+        let challenge =
+            PaymentChallenge::new("challenge", "api.example.com", "tempo", "charge", request)
+                .with_expires(crate::expires::seconds(300));
+        let signed = super::super::charge::TempoCharge::from_challenge(&challenge)
+            .unwrap()
+            .sign_with_accounts_provider_options(
+                &wallet,
+                &rpc,
+                wallet.active_account().unwrap(),
+                SignOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let envelope =
+            crate::protocol::methods::tempo::FeePayerEnvelope78::decode_envelope(signed.tx_bytes())
+                .unwrap();
+        assert!(envelope.key_authorization.is_some());
+        assert_eq!(envelope.gas_limit, MEASURED_SPONSORED_KEY_INSTALLATION_GAS);
+        assert_eq!(envelope.max_fee_per_gas, 2 * MEASURED_GAS_PRICE);
+        assert_eq!(envelope.max_priority_fee_per_gas, 1_000_000_000);
+        assert_unpriced_key_installation_estimate(&requests);
+    }
+
     #[tokio::test]
     async fn push_rejected_by_the_node_releases_its_one_time_authorization() {
         let wallet = one_time_authorization_wallet();

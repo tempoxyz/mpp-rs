@@ -81,12 +81,23 @@ pub fn build_tempo_tx(options: TempoTxOptions) -> TempoTransaction {
 ///
 /// 3M covers a transaction that installs no key while keeping the fee-token
 /// reservation manageable (~0.06 USDC at 20 gwei). One that installs a key
-/// estimates under the key-authorization limit instead, since writing the
-/// key's limits and call scopes can take more than 18M.
+/// estimates under [`KEY_AUTHORIZATION_GAS_ESTIMATION_CAP`] instead.
 const GAS_ESTIMATION_CAP: u64 = 3_000_000;
+
+/// Gas cap for estimating a transaction that also authorizes its signing
+/// access key. Installing a key writes about 250,000 gas of storage per slot
+/// for the key, each limit and each call scope: a Tempo ID key with two
+/// limits, four targets and eight selectors used 9,647,873 gas on Tempo
+/// mainnet, and one with four limits and 14 selectors 18,503,016.
+const KEY_AUTHORIZATION_GAS_ESTIMATION_CAP: u64 = 20_000_000;
 
 /// Safety buffer added to gas estimates to account for estimation variance.
 const GAS_ESTIMATE_BUFFER: u64 = 5_000;
+
+/// Gas a fee payer signature adds from T14: one cold account access for the
+/// fee payer, which an estimate without the signature does not see. A node
+/// before T14 does not charge it, and the sponsor pays only for gas used.
+const FEE_PAYER_ACCESS_GAS: u64 = 2_600;
 
 /// Estimate gas for a Tempo AA transaction with error classification and a safety buffer.
 ///
@@ -98,7 +109,7 @@ pub async fn estimate_gas(
     mut req: TempoTransactionRequest,
 ) -> Result<u64, MppError> {
     req.inner.gas = Some(if req.key_authorization.is_some() {
-        crate::client::tempo::session::channel_ops::KEY_AUTHORIZATION_GAS_LIMIT
+        KEY_AUTHORIZATION_GAS_ESTIMATION_CAP
     } else {
         GAS_ESTIMATION_CAP
     });
@@ -113,6 +124,113 @@ pub async fn estimate_gas(
                 None => MppError::Http(format!("gas estimation failed: {e}")),
             },
         )
+}
+
+/// Estimate gas for a fee-sponsored transaction, as [`estimate_gas`] does,
+/// plus the fee payer's account access.
+///
+/// The estimate is unpriced and has no fee payer signature, as tempo-alloy's
+/// gas filler estimates sponsored requests: a priced one would bill the
+/// sender, who may hold none of the fee token. It also drops the fee token,
+/// which the sponsor chooses and an unpriced estimate does not charge.
+pub(crate) async fn estimate_sponsored_gas(
+    provider: &impl Provider<TempoNetwork>,
+    mut req: TempoTransactionRequest,
+) -> Result<u64, MppError> {
+    req.fee_payer_signature = None;
+    req.fee_token = None;
+    req.inner.max_fee_per_gas = None;
+    req.inner.max_priority_fee_per_gas = None;
+    Ok(estimate_gas(provider, req)
+        .await?
+        .saturating_add(FEE_PAYER_ACCESS_GAS))
+}
+
+/// Default total fee budget of an mppx or mpp-rs fee sponsor: 0.05 of the
+/// fee token, as `gas_limit * max_fee_per_gas`.
+const DEFAULT_SPONSOR_MAX_TOTAL_FEE: u128 = 50_000_000_000_000_000;
+
+/// Max fee per gas for a fee-sponsored transaction that installs the access
+/// key and declares `gas_limit`: twice the node's `gas_price`, so the base fee
+/// can rise before it lands, but no more than keeps it within a default
+/// sponsor's total fee budget, and never below `gas_price`.
+pub(crate) fn sponsored_key_installation_max_fee(gas_price: u128, gas_limit: u64) -> u128 {
+    let budget = DEFAULT_SPONSOR_MAX_TOTAL_FEE / u128::from(gas_limit.max(1));
+    gas_price.saturating_mul(2).min(budget).max(gas_price)
+}
+
+/// Mainnet values for a transaction that installed a Tempo ID access key
+/// with two limits, four targets, eight selectors and one recipient
+/// (0x1fd9d239…4a4163): what `eth_estimateGas` returned for it at the block
+/// before, and the node's gas price then.
+#[cfg(test)]
+pub(crate) const MEASURED_KEY_INSTALLATION_ESTIMATE: u64 = 9_735_096;
+#[cfg(test)]
+pub(crate) const MEASURED_GAS_PRICE: u128 = 600_000_000;
+
+/// The gas a sponsored transaction estimated at
+/// [`MEASURED_KEY_INSTALLATION_ESTIMATE`] declares: the estimate, a 5,000
+/// buffer and the fee payer's 2,600 cold account access.
+#[cfg(test)]
+pub(crate) const MEASURED_SPONSORED_KEY_INSTALLATION_GAS: u64 = 9_742_696;
+
+/// JSON-RPC requests a [`recording_provider`] sent, as method and params.
+#[cfg(test)]
+pub(crate) type RecordedRequests =
+    std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+/// A provider answering from `asserter` that records every request it sends.
+#[cfg(test)]
+pub(crate) fn recording_provider(
+    asserter: alloy::providers::mock::Asserter,
+) -> (impl Provider<TempoNetwork> + Clone, RecordedRequests) {
+    use tower::ServiceExt;
+
+    let requests = RecordedRequests::default();
+    let recorded = requests.clone();
+    let transport = alloy::transports::mock::MockTransport::new(asserter).map_request(
+        move |packet: alloy_json_rpc::RequestPacket| {
+            for request in packet.requests() {
+                let params = request.params().map_or("null", |params| params.get());
+                recorded.lock().unwrap().push((
+                    request.method().to_owned(),
+                    serde_json::from_str(params).unwrap(),
+                ));
+            }
+            packet
+        },
+    );
+    let provider = alloy::providers::ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_client(alloy::rpc::client::RpcClient::new(transport, true));
+    (provider, requests)
+}
+
+/// Assert that `requests` made one `eth_estimateGas` request, for a sponsored
+/// transaction that installs a key, as [`estimate_sponsored_gas`] should:
+/// with the key authorization, but unpriced and without a fee payer
+/// signature or fee token.
+#[cfg(test)]
+pub(crate) fn assert_unpriced_key_installation_estimate(requests: &RecordedRequests) {
+    let requests = requests.lock().unwrap();
+    let estimates: Vec<_> = requests
+        .iter()
+        .filter(|(method, _)| method == "eth_estimateGas")
+        .collect();
+    assert_eq!(estimates.len(), 1, "{requests:?}");
+    let request = &estimates[0].1[0];
+    assert!(request.get("keyAuthorization").is_some(), "{request}");
+    for field in [
+        "maxFeePerGas",
+        "maxPriorityFeePerGas",
+        "gasPrice",
+        "feePayerSignature",
+        "feeToken",
+    ] {
+        assert!(
+            request.get(field).is_none_or(serde_json::Value::is_null),
+            "{field} in {request}"
+        );
+    }
 }
 
 /// Build a [`PaymentCredential`] from a signed Tempo transaction.
@@ -458,6 +576,28 @@ mod tests {
         let did = cred.source.as_ref().unwrap();
         let expected = format!("did:pkh:eip155:4217:{}", from);
         assert_eq!(did, &expected, "DID should match exact format");
+    }
+
+    /// Twice the gas price while that fits a default sponsor's 0.05 budget,
+    /// the budget's per-gas share above it, and never less than the price.
+    #[test]
+    fn test_sponsored_key_installation_max_fee() {
+        // 9,742,696 gas at 0.6 gwei: 2x (1.2 gwei) fits the budget.
+        assert_eq!(
+            sponsored_key_installation_max_fee(600_000_000, 9_742_696),
+            1_200_000_000
+        );
+        // At 4 gwei, 2x (8 gwei) would cost 0.078; 5e16 / 9,742,696 does not.
+        assert_eq!(
+            sponsored_key_installation_max_fee(4_000_000_000, 9_742_696),
+            5_132_049_691
+        );
+        // Above the budget's share the price itself is kept, and the sponsor
+        // decides.
+        assert_eq!(
+            sponsored_key_installation_max_fee(6_000_000_000, 9_742_696),
+            6_000_000_000
+        );
     }
 
     #[test]

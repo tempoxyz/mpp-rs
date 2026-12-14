@@ -46,7 +46,10 @@ use tempo_alloy::primitives::transaction::{
     Call, SignatureType, SignedKeyAuthorization, TempoTransaction, FEE_PAYER_SIGNATURE_MARKER,
 };
 
-use self::tx_builder::{build_charge_credential, build_tempo_tx, estimate_gas, TempoTxOptions};
+use self::tx_builder::{
+    build_charge_credential, build_tempo_tx, estimate_gas, estimate_sponsored_gas,
+    sponsored_key_installation_max_fee, TempoTxOptions,
+};
 use crate::client::tempo::signing::{
     build_tempo_signature, build_tempo_signature_primitive, effective_signing_hash,
     encode_signed_fee_payer_envelope, sign_and_encode_async,
@@ -854,15 +857,39 @@ impl TempoCharge {
             .await
             .mpp_http("failed to prepare Tempo Accounts access key")?;
         let from = access_key.account();
+        // Installing the key takes millions of gas, which at
+        // `MAX_FEE_PER_GAS` exceeds a sponsor's total fee budget, so a
+        // sponsored charge that does is priced from the node's gas price.
+        let key_installation_gas_price = if self.fee_payer
+            && request.key_authorization.is_some()
+            && options.max_fee_per_gas.is_none()
+        {
+            Some(
+                provider
+                    .get_gas_price()
+                    .await
+                    .mpp_http("failed to get gas price")?,
+            )
+        } else {
+            None
+        };
         request.inner.gas = Some(match explicit_gas {
             // A sponsored charge that installs the access key needs the gas
-            // of writing its limits and call scopes too.
+            // of writing its limits and call scopes too, which only an
+            // estimate keeps within the sponsor's gas cap.
             Some(_) if options.gas_limit.is_none() && request.key_authorization.is_some() => {
-                crate::client::tempo::session::channel_ops::KEY_AUTHORIZATION_GAS_LIMIT
+                estimate_sponsored_gas(provider, request.clone()).await?
             }
             Some(gas_limit) => gas_limit,
             None => estimate_gas(provider, request.clone()).await?,
         });
+        if let (Some(gas_price), Some(gas_limit)) = (key_installation_gas_price, request.inner.gas)
+        {
+            let max_fee_per_gas = sponsored_key_installation_max_fee(gas_price, gas_limit);
+            request.inner.max_fee_per_gas = Some(max_fee_per_gas);
+            request.inner.max_priority_fee_per_gas =
+                Some(max_priority_fee_per_gas.min(max_fee_per_gas));
+        }
         if self.fee_payer {
             ensure_sponsorable_before_signing(
                 &self.challenge,
@@ -1009,13 +1036,27 @@ impl TempoCharge {
         // All charge payments use expiring nonces (nonceKey=MAX, nonce=0,
         // validBefore=min(now+25s, challenge expires)) so we never need a
         // nonce fetch.
-        // Tempo uses a fixed 20 gwei base fee, so gas fees are static.
-        let max_fee_per_gas = options
+        // Unless set, the max fee is a fixed ceiling above Tempo's base fee.
+        let mut max_fee_per_gas = options
             .max_fee_per_gas
             .unwrap_or(crate::client::tempo::MAX_FEE_PER_GAS);
-        let max_priority_fee_per_gas = options
+        let mut max_priority_fee_per_gas = options
             .max_priority_fee_per_gas
             .unwrap_or(crate::client::tempo::MAX_PRIORITY_FEE_PER_GAS);
+        // Installing the key takes millions of gas, which at
+        // `MAX_FEE_PER_GAS` exceeds a sponsor's total fee budget, so a
+        // sponsored charge that does is priced from the node's gas price.
+        let key_installation_gas_price =
+            if self.fee_payer && key_authorization.is_some() && options.max_fee_per_gas.is_none() {
+                Some(
+                    provider
+                        .get_gas_price()
+                        .await
+                        .mpp_http("failed to get gas price")?,
+                )
+            } else {
+                None
+            };
 
         let nonce = options.nonce.unwrap_or(0);
         let nonce_key = options.nonce_key.unwrap_or(EXPIRING_NONCE_KEY);
@@ -1023,16 +1064,13 @@ impl TempoCharge {
 
         let gas_limit = if let Some(gas) = options.gas_limit {
             gas
-        } else if self.fee_payer {
-            // In fee-payer mode the client may not hold native gas, so
-            // eth_estimateGas would revert. Use a safe default; the server
-            // co-signs and pays for gas, plus the gas of installing the key
-            // when this transaction authorizes it.
-            if key_authorization.is_some() {
-                crate::client::tempo::session::channel_ops::KEY_AUTHORIZATION_GAS_LIMIT
-            } else {
-                1_000_000
-            }
+        } else if self.fee_payer && key_authorization.is_none() {
+            // In fee-payer mode the client may hold none of the fee token, so
+            // a priced eth_estimateGas would fail. Use a safe default; the
+            // server co-signs and pays for gas. One that also installs the
+            // key is estimated unpriced below: writing its limits and call
+            // scopes costs several million gas, which a sponsor caps.
+            1_000_000
         } else {
             let mut req = TempoTransactionRequest {
                 calls: calls.clone(),
@@ -1053,8 +1091,16 @@ impl TempoCharge {
             req.inner.max_priority_fee_per_gas = Some(max_priority_fee_per_gas);
             apply_estimation_signer_hints(&mut req, &signing_mode, signer_address, signature_type);
 
-            estimate_gas(provider, req).await?
+            if self.fee_payer {
+                estimate_sponsored_gas(provider, req).await?
+            } else {
+                estimate_gas(provider, req).await?
+            }
         };
+        if let Some(gas_price) = key_installation_gas_price {
+            max_fee_per_gas = sponsored_key_installation_max_fee(gas_price, gas_limit);
+            max_priority_fee_per_gas = max_priority_fee_per_gas.min(max_fee_per_gas);
+        }
 
         // Build the key_authorization for the transaction
         let tx = build_tempo_tx(TempoTxOptions {
@@ -1246,14 +1292,18 @@ pub struct SignOptions {
     /// along with it, since the lane's current nonce is not looked up.
     pub nonce_key: Option<U256>,
     /// Override the gas limit (otherwise estimated via `eth_estimateGas`, or
-    /// a fixed 1,000,000 for fee-sponsored charges, which are not estimated).
+    /// a fixed 1,000,000 for fee-sponsored charges that install no access
+    /// key, which are not estimated).
     pub gas_limit: Option<u64>,
     /// Override max fee per gas in wei (default:
-    /// [`MAX_FEE_PER_GAS`](crate::client::tempo::MAX_FEE_PER_GAS), 41 gwei).
+    /// [`MAX_FEE_PER_GAS`](crate::client::tempo::MAX_FEE_PER_GAS), 41 gwei,
+    /// or for a fee-sponsored charge that installs the access key, twice the
+    /// node's gas price, lowered to keep the charge within a default sponsor's
+    /// 0.05 total fee budget but never below the gas price).
     pub max_fee_per_gas: Option<u128>,
     /// Override max priority fee per gas in wei (default:
     /// [`MAX_PRIORITY_FEE_PER_GAS`](crate::client::tempo::MAX_PRIORITY_FEE_PER_GAS),
-    /// 1 gwei).
+    /// 1 gwei, capped at the max fee when that comes from the node's gas price).
     pub max_priority_fee_per_gas: Option<u128>,
     /// Override the fee token address (default: the charge currency). Unused
     /// for fee-sponsored charges, where the server chooses the fee token.
@@ -2158,6 +2208,56 @@ mod tests {
                 "validBefore {valid_before} is not now ({now}) + 25s"
             );
         }
+    }
+
+    /// A sponsored charge that installs its access key declares the gas an
+    /// unpriced estimate measured, not a fixed limit a sponsor would refuse,
+    /// and prices it from the node's gas price to stay within the sponsor's
+    /// total fee budget.
+    #[tokio::test]
+    async fn test_sponsored_charge_installing_its_key_estimates_its_gas() {
+        use super::tx_builder::{
+            assert_unpriced_key_installation_estimate, recording_provider, MEASURED_GAS_PRICE,
+            MEASURED_KEY_INSTALLATION_ESTIMATE, MEASURED_SPONSORED_KEY_INSTALLATION_GAS,
+        };
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+        use tempo_alloy::primitives::transaction::{KeyAuthorization, PrimitiveSignature};
+
+        let root = PrivateKeySigner::random();
+        let key = PrivateKeySigner::random();
+        let authorization =
+            KeyAuthorization::unrestricted(42431, SignatureType::Secp256k1, key.address());
+        let signature = root
+            .sign_hash_sync(&authorization.signature_hash())
+            .unwrap();
+        let authorization = authorization.into_signed(PrimitiveSignature::Secp256k1(signature));
+
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&format!("{MEASURED_GAS_PRICE:#x}")); // eth_gasPrice
+        asserter.push_success(&format!("{MEASURED_KEY_INSTALLATION_ESTIMATE:#x}")); // eth_estimateGas
+        let (provider, requests) = recording_provider(asserter);
+        let options = SignOptions {
+            signing_mode: Some(TempoSigningMode::Keychain {
+                wallet: root.address(),
+                key_authorization: None,
+                version: crate::client::tempo::signing::KeychainVersion::V2,
+            }),
+            key_authorization: Some(Box::new(authorization)),
+            ..Default::default()
+        };
+        let tx = TempoCharge::from_challenge(&sponsored_challenge(300))
+            .unwrap()
+            .prepare_with_provider(key.address(), SignatureType::Secp256k1, options, &provider)
+            .await
+            .unwrap()
+            .transaction
+            .unwrap();
+
+        assert!(tx.key_authorization.is_some());
+        assert_eq!(tx.gas_limit, MEASURED_SPONSORED_KEY_INSTALLATION_GAS);
+        assert_eq!(tx.max_fee_per_gas, 2 * MEASURED_GAS_PRICE);
+        assert_eq!(tx.max_priority_fee_per_gas, 1_000_000_000);
+        assert_unpriced_key_installation_estimate(&requests);
     }
 
     #[tokio::test]
