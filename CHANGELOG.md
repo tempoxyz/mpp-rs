@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.6 (2026-12-14)
+
+### Patch Changes
+
+- Fixed challenge parsing to reject a tab after the `Payment` scheme and control characters in quoted values, as mppx does. (by @brendanjryan, [#845](https://github.com/tempoxyz/mpp-rs/pull/845))
+
 ## 0.24.5 (2026-12-14)
 
 ### Patch Changes
