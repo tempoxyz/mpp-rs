@@ -389,12 +389,15 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
             .await
             .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?
             .to_bytes();
+        let caller_preferences = parts.headers.contains_key("accept-payment");
         strip_hop_by_hop(&mut parts.headers);
+        // A Connection nomination may remove the caller's local payment policy.
+        let stripped_policy = caller_preferences && !parts.headers.contains_key("accept-payment");
         parts.headers.remove(HOST);
         let mut forwarded = reqwest::Request::new(parts.method, url.clone());
         *forwarded.headers_mut() = parts.headers;
         *forwarded.body_mut() = Some(body.into());
-        let provider = match self.policy.allows(&url) {
+        let provider = match !stripped_policy && self.policy.allows(&url) {
             true => Some(
                 self.provider(&url)
                     .map_err(|error| (StatusCode::BAD_GATEWAY, error))?,
@@ -429,18 +432,30 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
+        let channel = response
+            .extensions()
+            .get::<super::flow::PaidStream>()
+            .cloned();
         let mut response = Response::<reqwest::Body>::from(response);
         strip_hop_by_hop(response.headers_mut());
         *response.version_mut() = parts.version;
-        Ok(match provider.filter(|_| stream) {
-            Some(provider) => response.map(|body| self.answer_events(body, provider, url)),
+        Ok(match provider.filter(|_| stream).zip(channel) {
+            Some((provider, channel)) => {
+                response.map(|body| self.answer_events(body, provider, url, channel))
+            }
             None => response.map(|body| body.map_err(Into::into).boxed_unsync()),
         })
     }
 
     /// Passes a paid event stream through unchanged while the provider answers
     /// its payment events, such as an mppx session's `payment-need-voucher`.
-    fn answer_events(&self, body: reqwest::Body, provider: P, url: Url) -> Body {
+    fn answer_events(
+        &self,
+        body: reqwest::Body,
+        provider: P,
+        url: Url,
+        channel: super::flow::PaidStream,
+    ) -> Body {
         let (client, events) = (self.client.clone(), self.events.clone());
         let mut stream = ServerSentEvents::default();
         body.map_frame(move |frame| {
@@ -449,7 +464,18 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
                 .map(|data| stream.push(data))
                 .unwrap_or_default()
             {
-                let Some(work) = provider.stream_event(&client, url.as_str(), &name, &data) else {
+                if !accepts_event(&channel, &name, &data) {
+                    continue;
+                }
+                let paid = match &channel {
+                    super::flow::PaidStream::TempoSession(_) => ("tempo", "session"),
+                    super::flow::PaidStream::Other(method, intent) => {
+                        (method.as_str(), intent.as_str())
+                    }
+                };
+                let Some(work) =
+                    provider.stream_event_for(paid, &client, url.as_str(), &name, &data)
+                else {
                     continue;
                 };
                 let events = events.clone();
@@ -578,6 +604,40 @@ impl ServerSentEvents {
     }
 }
 
+fn accepts_event(stream: &super::flow::PaidStream, name: &str, data: &str) -> bool {
+    use super::flow::PaidStream;
+    let session_event = matches!(name, "payment-need-voucher" | "payment-receipt");
+    match stream {
+        // Application events pass through untouched. Only inspect bounded
+        // payment messages on the proxy runtime.
+        PaidStream::TempoSession(channel) => {
+            session_event && data.len() <= 64 * 1024 && matches_channel(data, channel)
+        }
+        // Other methods define their own event names and payloads.
+        PaidStream::Other(..) => true,
+    }
+}
+
+fn matches_channel(data: &str, expected: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        #[serde(rename = "channelId")]
+        channel: String,
+    }
+    serde_json::from_str::<Event>(data).is_ok_and(|event| {
+        let id = event.channel.as_str();
+        fn digits(s: &str) -> &str {
+            s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s)
+        }
+        id.eq_ignore_ascii_case(expected)
+            || (digits(expected).len() == 64
+                && digits(expected).bytes().all(|c| c.is_ascii_hexdigit())
+                && digits(id).eq_ignore_ascii_case(digits(expected)))
+    })
+}
+
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let nominated: Vec<HeaderName> = headers
         .get_all(CONNECTION)
@@ -620,4 +680,33 @@ fn respond(status: StatusCode, message: &str) -> Response<Body> {
 
 fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accepts_event, matches_channel};
+    #[test]
+    fn stream_events_must_match_the_paid_channel() {
+        let paid = super::super::flow::PaidStream::TempoSession("0xab".into());
+        let data = r#"{"channelId":"0xab"}"#;
+        assert!(accepts_event(&paid, "payment-receipt", data));
+        assert!(!accepts_event(&paid, "application", data));
+        assert!(!accepts_event(
+            &paid,
+            "payment-need-voucher",
+            &format!("{data}{}", " ".repeat(65536))
+        ));
+        let other = super::super::flow::PaidStream::Other("custom".into(), "stream".into());
+        assert!(accepts_event(&other, "custom-payment", "plain text"));
+        assert!(accepts_event(&other, "payment-need-voucher", "{}"));
+        assert!(accepts_event(&other, "payment-receipt", "{}"));
+        assert!(matches_channel(r#"{"channelId":"0xAB"}"#, "0xab"));
+        assert!(!matches_channel(r#"{"channelId":"0xCD"}"#, "0xab"));
+        let id = "ab".repeat(32);
+        let event = serde_json::json!({"channelId": id.to_uppercase()}).to_string();
+        assert!(matches_channel(&event, &format!("0x{id}")));
+        assert!(!matches_channel(&event, &format!("0x{}", "cd".repeat(32))));
+        assert!(!matches_channel("{}", "0xab"));
+        assert!(!matches_channel("not json", "0xab"));
+    }
 }
