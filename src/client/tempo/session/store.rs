@@ -124,6 +124,10 @@ pub trait ChannelStore: Send + Sync {
     /// Stores shared by multiple processes must override this with a
     /// cross-process lease. Cumulative vouchers must reach the server in the
     /// same order they are allocated.
+    ///
+    /// Session providers may drop the returned future before it completes,
+    /// for example when a challenge expires. It must be cancel-safe: a lease
+    /// granted after the future is dropped has to be released, not leaked.
     async fn acquire(&self, _key: &str) -> ChannelStoreResult<Box<dyn ChannelStoreLease>> {
         Ok(Box::new(()))
     }

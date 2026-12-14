@@ -57,6 +57,12 @@ use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
 ///
 /// Built per use: hint requests are rare, and a pooled client would outlive
 /// the runtime its connections were opened on.
+/// Store lease key that serializes background top-ups of one payment scope
+/// without excluding its payments. No payment-scope key ends in `:top-up`.
+fn top_up_lease_key(key: &str) -> String {
+    format!("{key}:top-up")
+}
+
 fn default_hint_client() -> Result<reqwest::Client, MppError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -3151,8 +3157,12 @@ impl TempoSessionProvider {
         Ok(receipt)
     }
 
-    /// Take only the scope's store and funding leases, in foreground order.
-    /// Waiting on another provider or the POST must not hold the global lock.
+    /// Holds a store lease on the scope's funding key, not its payment key,
+    /// while the top-up is read, signed and submitted, so providers sharing
+    /// the store fund once while vouchers keep being signed. The payment
+    /// leases are taken only to record the accepted top-up, after the funding
+    /// leases are released, as a foreground payment takes them in the other
+    /// order.
     #[allow(clippy::too_many_arguments)]
     async fn top_up_in_background(
         &self,
@@ -3173,16 +3183,17 @@ impl TempoSessionProvider {
         let Some(key) = key else {
             return Ok(());
         };
-        let _store_lease =
-            tokio::time::timeout(self.management_timeout, self.channel_store.acquire(&key))
-                .await
-                .map_err(|_| {
-                    MppError::Http("timed out waiting for background top-up lease".into())
-                })?
-                .map_err(Self::store_error)?;
+        let funding_key = top_up_lease_key(&key);
+        let funding_lease = tokio::time::timeout(
+            self.management_timeout,
+            self.channel_store.acquire(&funding_key),
+        )
+        .await
+        .map_err(|_| MppError::Http("timed out waiting for background top-up lease".into()))?
+        .map_err(Self::store_error)?;
         // One deadline covers all preparation under the lease, including
         // store reads and signing. The POST has its own outcome tracking.
-        let Some((_funding, prepared)) = tokio::time::timeout(self.management_timeout, async {
+        let Some((funding, prepared)) = tokio::time::timeout(self.management_timeout, async {
             let funding = self.acquire_funding_lock(&key, challenge).await?;
             let Some(mut entry) = self.channels.lock().unwrap().get(&key).cloned() else {
                 return Ok::<_, MppError>(None);
@@ -3207,6 +3218,9 @@ impl TempoSessionProvider {
         self.submit_top_up(client, url, challenge, &prepared, false)
             .await?;
         let previous = self.raise_local_deposit(&prepared, channel_id_hex);
+        drop(funding);
+        drop(funding_lease);
+        let _leases = self.acquire_payment_leases(&key, challenge).await?;
         self.record_top_up(url, &prepared, previous).await
     }
 
@@ -8996,7 +9010,11 @@ mod tests {
         let id = seed_precompile_channel(&provider, payee, currency, 1_000, 1_000);
         let challenge = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
         let (key, _) = provider.expected_channel_key(&challenge).unwrap();
-        let lease = provider.channel_store.acquire(&key).await.unwrap();
+        let lease = provider
+            .channel_store
+            .acquire(&top_up_lease_key(&key))
+            .await
+            .unwrap();
         let client = reqwest::Client::new();
         let channel_id = id.to_string();
         let background = provider.top_up_in_background(
@@ -9014,18 +9032,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        // A foreground request queued on the same lease must leave other
-        // channels free to take the process lock as well.
-        {
-            let foreground = provider.payment_credential(&challenge, None);
-            tokio::pin!(foreground);
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(50), &mut foreground)
-                    .await
-                    .is_err()
-            );
-            assert!(provider.payment_lock.try_lock().is_ok());
-        }
+        // A queued background top-up leaves the scope's payments free: its
+        // payment lease and the process lock stay available.
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                provider.channel_store.acquire(&key),
+            )
+            .await
+            .expect("payment lease must stay free while a top-up waits")
+            .unwrap(),
+        );
+        assert!(provider.payment_lock.try_lock().is_ok());
         let mut entry = provider.channels.lock().unwrap().get(&key).unwrap().clone();
         entry.deposit = 2_000;
         provider.persist_channel(&entry).await.unwrap();
