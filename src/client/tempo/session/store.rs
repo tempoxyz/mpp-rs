@@ -978,13 +978,30 @@ mod sqlite {
     impl ChannelStore for SqliteChannelStore {
         async fn acquire(&self, key: &str) -> ChannelStoreResult<Box<dyn ChannelStoreLease>> {
             let path = self.payment_lock_path(key);
-            tokio::task::spawn_blocking(move || {
-                lock_file(&path).map(|file| {
-                    Box::new(SqliteChannelStoreLease { _file: file }) as Box<dyn ChannelStoreLease>
+            // A timed-out spawn_blocking cannot be cancelled. Only run a
+            // nonblocking attempt there and wait for contention asynchronously.
+            loop {
+                let path = path.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let file = open_lock_file(&path)?;
+                    match file.try_lock_exclusive() {
+                        Ok(()) => Ok(Some(file)),
+                        Err(error)
+                            if error.raw_os_error()
+                                == fs2::lock_contended_error().raw_os_error() =>
+                        {
+                            Ok(None)
+                        }
+                        Err(error) => Err(io_error(error)),
+                    }
                 })
-            })
-            .await
-            .map_err(io_error)?
+                .await
+                .map_err(io_error)??;
+                if let Some(file) = result {
+                    return Ok(Box::new(SqliteChannelStoreLease { _file: file }));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
 
         async fn get(&self, key: &str) -> ChannelStoreResult<Option<StoredChannelEntry>> {
@@ -1271,7 +1288,7 @@ mod sqlite {
         path.with_file_name(format!("{name}.lock"))
     }
 
-    fn lock_file(path: &Path) -> ChannelStoreResult<File> {
+    fn open_lock_file(path: &Path) -> ChannelStoreResult<File> {
         let mut options = OpenOptions::new();
         options.create(true).read(true).write(true);
         #[cfg(unix)]
@@ -1279,7 +1296,11 @@ mod sqlite {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(path).map_err(io_error)?;
+        options.open(path).map_err(io_error)
+    }
+
+    fn lock_file(path: &Path) -> ChannelStoreResult<File> {
+        let file = open_lock_file(path)?;
         file.lock_exclusive().map_err(io_error)?;
         Ok(file)
     }
@@ -2602,6 +2623,40 @@ mod tests {
         drop(first);
         drop(second);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn cancelled_sqlite_wait_leaves_the_blocking_worker_available() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory =
+                std::env::temp_dir().join(format!("mpp-rs-cancel-{}", uuid::Uuid::new_v4()));
+            let store = SqliteChannelStore::open(SqliteChannelStoreOptions {
+                namespace: "https://api.example.com".into(),
+                path: Some(directory.join("channels.db")),
+                request_url: None,
+            })
+            .unwrap();
+            let held = store.acquire("held").await.unwrap();
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                store.acquire("held")
+            )
+            .await
+            .is_err());
+            let other =
+                tokio::time::timeout(std::time::Duration::from_secs(2), store.acquire("other"))
+                    .await;
+            drop(held);
+            drop(other.unwrap().unwrap());
+            drop(store);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
     }
 
     #[cfg(feature = "sqlite")]
