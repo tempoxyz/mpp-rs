@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.24.5 (2026-12-14)
+
+### Patch Changes
+
+- Fixed `parse_www_authenticate` and `parse_www_authenticate_all` finding a `Payment` scheme inside a quoted-string that starts outside an auth-param value, such as after a stray leading quote; mppx skips that text as quoted, as the other SDKs do. (by @brendanjryan, [#842](https://github.com/tempoxyz/mpp-rs/pull/842))
+- Checked the current client's deposit limit before resending a pending session open. Combined repeated Accept-Payment fields and limited forward proxy session events to the channel paid on that request. (by @brendanjryan, [#835](https://github.com/tempoxyz/mpp-rs/pull/835))
+- Serialized background session top-ups through the channel store and checked the reserve again before funding, so concurrent clients sharing a store fund a channel once. (by @brendanjryan, [#844](https://github.com/tempoxyz/mpp-rs/pull/844))
+
 ## 0.24.4 (2026-12-13)
 
 ### Patch Changes
