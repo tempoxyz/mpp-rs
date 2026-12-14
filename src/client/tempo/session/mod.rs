@@ -3224,9 +3224,14 @@ impl TempoSessionProvider {
         drop(funding);
         // The server accepted the top-up: record it even if the triggering
         // Challenge has expired since.
-        let leases = self.acquire_management_leases(&key, challenge).await?;
-        let recorded = self.record_top_up(url, &prepared, previous).await;
-        drop(leases);
+        let recorded = match self.acquire_management_leases(&key, challenge).await {
+            Ok(leases) => {
+                let recorded = self.record_top_up(url, &prepared, previous).await;
+                drop(leases);
+                recorded
+            }
+            Err(error) => Err(self.unrecorded_top_up(&prepared, error)),
+        };
         drop(funding_lease);
         recorded
     }
@@ -3494,26 +3499,31 @@ impl TempoSessionProvider {
     ) -> Result<(), MppError> {
         self.store_top_up(url, prepared, previous)
             .await
-            .map_err(|error| {
-                let applied = self
-                    .channels
-                    .lock()
-                    .unwrap()
-                    .get(&prepared.key)
-                    .is_some_and(|entry| {
-                        entry.channel_id == prepared.channel_id
-                            && entry.deposit >= prepared.new_deposit
-                    });
-                if !applied {
-                    self.uncertain_top_ups
-                        .lock()
-                        .unwrap()
-                        .insert(prepared.channel_id);
-                }
-                MppError::SessionPaymentOutcomeUnknown {
-                    context: format!("accepted top-up could not be recorded: {error}"),
-                }
-            })
+            .map_err(|error| self.unrecorded_top_up(prepared, error))
+    }
+
+    /// Handles an accepted top-up that could not be stored. A deposit already
+    /// raised in memory is persisted with the channel's next voucher;
+    /// otherwise the channel is marked uncertain so its next payment rereads
+    /// the on-chain deposit.
+    fn unrecorded_top_up(&self, prepared: &PreparedTopUp, error: MppError) -> MppError {
+        let applied = self
+            .channels
+            .lock()
+            .unwrap()
+            .get(&prepared.key)
+            .is_some_and(|entry| {
+                entry.channel_id == prepared.channel_id && entry.deposit >= prepared.new_deposit
+            });
+        if !applied {
+            self.uncertain_top_ups
+                .lock()
+                .unwrap()
+                .insert(prepared.channel_id);
+        }
+        MppError::SessionPaymentOutcomeUnknown {
+            context: format!("accepted top-up could not be recorded: {error}"),
+        }
     }
 
     async fn store_top_up(
