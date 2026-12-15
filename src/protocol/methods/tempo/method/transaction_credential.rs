@@ -521,8 +521,11 @@ where
             )));
         }
 
-        let policy =
-            FeePayerPolicy::resolve(expected_chain_id, self.fee_payer_policy_override.as_ref());
+        let policy = FeePayerPolicy::resolve_for_transaction(
+            expected_chain_id,
+            self.fee_payer_policy_override.as_ref(),
+            tx.key_authorization.is_some(),
+        );
 
         if require_exact_calls && tx.gas_limit > policy.max_gas {
             return Err(VerificationError::new(format!(
@@ -841,6 +844,7 @@ where
                         fee_payer_signer.address(),
                         signed.tx().gas_limit,
                         signed.tx().max_fee_per_gas,
+                        signed.tx().key_authorization.is_some(),
                     )
                     .await?;
                 let cosigned = self

@@ -747,6 +747,54 @@ async fn test_local_fee_payer_simulation_copy_stays_within_policy() {
     }
 }
 
+/// The simulation copy of a transaction that installs its access key is held
+/// to the key authorization's default gas cap, not the 2,000,000 default.
+#[tokio::test]
+async fn test_simulation_copy_of_key_installation_uses_key_authorization_gas_cap() {
+    use super::super::super::FeePayerEnvelope78;
+    use alloy::signers::SignerSync;
+    use tempo_alloy::primitives::transaction::{
+        KeyAuthorization, PrimitiveSignature, SignatureType,
+    };
+
+    let client_signer = alloy::signers::local::PrivateKeySigner::random();
+    let key = alloy::signers::local::PrivateKeySigner::random();
+    let authorization =
+        KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, key.address());
+    let authorization_signature = client_signer
+        .sign_hash_sync(&authorization.signature_hash())
+        .unwrap();
+    let mut tx = make_fee_payer_tx(60);
+    tx.gas_limit = 7_000_000;
+    tx.key_authorization =
+        Some(authorization.into_signed(PrimitiveSignature::Secp256k1(authorization_signature)));
+    let signature: tempo_alloy::primitives::transaction::TempoSignature = client_signer
+        .sign_hash_sync(&tx.signature_hash())
+        .unwrap()
+        .into();
+    let envelope = FeePayerEnvelope78::from_signing_tx(tx, client_signer.address(), signature)
+        .encoded_envelope();
+
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let method = ChargeMethod::new(provider)
+        .with_fee_payer(alloy::signers::local::PrivateKeySigner::random());
+    let signer = method.fee_payer_signer.as_deref().unwrap();
+    let cosigned = method
+        .cosign_fee_payer_transaction(&envelope, signer, PATH_USD.parse().unwrap())
+        .await
+        .unwrap();
+    let simulation = method
+        .sign_fee_payer_simulation(&cosigned, signer)
+        .await
+        .unwrap();
+    assert_eq!(
+        simulation.gas_limit,
+        7_000_000 + SPONSORED_SIMULATION_GAS_BUFFER
+    );
+}
+
 /// A node JSON-RPC error as the provider returns it.
 fn node_error(json: &str) -> alloy::transports::RpcError<alloy::transports::TransportErrorKind> {
     alloy::transports::RpcError::ErrorResp(serde_json::from_str(json).unwrap())

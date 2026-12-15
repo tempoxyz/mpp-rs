@@ -969,6 +969,97 @@ fn test_policy_override_adjusts_fee_payer_gas_limit() {
         .expect("override should raise ceiling above default");
 }
 
+/// A sponsored transaction that installs its access key may declare up to
+/// 8,000,000 gas by default, as in mppx, and a `max_gas` override replaces
+/// that default either way.
+#[test]
+fn test_key_authorization_raises_default_fee_payer_gas_limit() {
+    use alloy::eips::Encodable2718;
+    use alloy::signers::SignerSync;
+    use tempo_alloy::primitives::transaction::{
+        KeyAuthorization, PrimitiveSignature, SignatureType,
+    };
+
+    let currency = Address::repeat_byte(0x20);
+    let recipient = Address::repeat_byte(0x33);
+    let expected = vec![Transfer {
+        amount: U256::from(100u64),
+        recipient,
+        memo: None,
+    }];
+    let root = alloy::signers::local::PrivateKeySigner::random();
+    let key = alloy::signers::local::PrivateKeySigner::random();
+    let authorization =
+        KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, key.address());
+    let signature = root
+        .sign_hash_sync(&authorization.signature_hash())
+        .unwrap();
+    let authorization = authorization.into_signed(PrimitiveSignature::Secp256k1(signature));
+    let encode = |gas_limit: u64, installs_key: bool| {
+        let tx = tempo_alloy::primitives::TempoTransaction {
+            chain_id: CHAIN_ID,
+            nonce: 0,
+            nonce_key: U256::MAX,
+            gas_limit,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            fee_token: Some(currency),
+            fee_payer_signature: None,
+            valid_before: None,
+            valid_after: None,
+            calls: vec![tempo_alloy::primitives::transaction::Call {
+                to: TxKind::Call(currency),
+                value: U256::ZERO,
+                input: make_transfer_input(recipient, U256::from(100u64)),
+            }],
+            access_list: Default::default(),
+            tempo_authorization_list: vec![],
+            key_authorization: installs_key.then(|| authorization.clone()),
+        };
+        let signature: tempo_alloy::primitives::transaction::TempoSignature =
+            root.sign_hash_sync(&tx.signature_hash()).unwrap().into();
+        tx.into_signed(signature).encoded_2718()
+    };
+    let method = |max_gas: Option<u64>| {
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_http("http://127.0.0.1:1".parse().unwrap());
+        ChargeMethod::new(provider).with_fee_payer_policy_override(FeePayerPolicyOverride {
+            max_gas,
+            ..Default::default()
+        })
+    };
+    let validate = |max_gas: Option<u64>, gas_limit: u64, installs_key: bool| {
+        method(max_gas).validate_transaction_transfers(
+            &encode(gas_limit, installs_key),
+            currency,
+            &expected,
+            CHAIN_ID,
+            true,
+        )
+    };
+
+    validate(None, 8_000_000, true).unwrap();
+    let error = validate(None, 8_000_001, true).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds maximum 8000000"),
+        "{error}"
+    );
+    let error = validate(None, MAX_FEE_PAYER_GAS_LIMIT + 1, false).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds maximum 2000000"),
+        "{error}"
+    );
+    let error = validate(Some(3_000_000), 3_000_001, true).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds maximum 3000000"),
+        "{error}"
+    );
+    // An override above the default admits a Tempo ID key's installation,
+    // which needs about 9.74M gas.
+    validate(Some(12_000_000), 9_742_696, true).unwrap();
+}
+
 /// A split can carry attribution, but cannot replace the requested primary memo.
 #[test]
 fn test_server_memo_unsponsored_pull_needs_challenge_attribution() {

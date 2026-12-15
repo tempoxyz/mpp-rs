@@ -13,6 +13,10 @@ use super::simulate::{FeePayerSimulation, SPONSORED_SIMULATION_GAS_BUFFER};
 use super::ChargeMethod;
 
 pub(super) const MAX_FEE_PAYER_GAS_LIMIT: u64 = 2_000_000;
+/// Default `max_gas` for a sponsored transaction that carries a key
+/// authorization, as mppx's: installing a scoped access key writes its limits
+/// and call scopes, at about 250,000 gas per storage slot.
+pub(super) const MAX_FEE_PAYER_KEY_AUTHORIZATION_GAS_LIMIT: u64 = 8_000_000;
 const MAX_FEE_PER_GAS_DEFAULT: u128 = 100_000_000_000;
 const MAX_PRIORITY_FEE_PER_GAS_DEFAULT: u128 = 10_000_000_000;
 const MAX_VALIDITY_WINDOW_SECS_DEFAULT: u64 = 15 * 60;
@@ -83,6 +87,23 @@ impl FeePayerPolicy {
             policy.max_validity_window_seconds = o
                 .max_validity_window_seconds
                 .unwrap_or(policy.max_validity_window_seconds);
+        }
+        policy
+    }
+
+    /// The policy for one sponsored transaction: [`resolve`](Self::resolve),
+    /// with a default `max_gas` of
+    /// [`MAX_FEE_PAYER_KEY_AUTHORIZATION_GAS_LIMIT`] when the transaction
+    /// carries a key authorization and the overrides set no `max_gas`, as
+    /// mppx does.
+    pub(super) fn resolve_for_transaction(
+        chain_id: u64,
+        overrides: Option<&FeePayerPolicyOverride>,
+        has_key_authorization: bool,
+    ) -> Self {
+        let mut policy = Self::resolve(chain_id, overrides);
+        if has_key_authorization && overrides.and_then(|o| o.max_gas).is_none() {
+            policy.max_gas = MAX_FEE_PAYER_KEY_AUTHORIZATION_GAS_LIMIT;
         }
         policy
     }
@@ -259,7 +280,11 @@ where
             }
         };
 
-        let policy = FeePayerPolicy::resolve(tx.chain_id, self.fee_payer_policy_override.as_ref());
+        let policy = FeePayerPolicy::resolve_for_transaction(
+            tx.chain_id,
+            self.fee_payer_policy_override.as_ref(),
+            tx.key_authorization.is_some(),
+        );
 
         if let Some(fee_token) = fee_token {
             if !fee_token_allowed(&self.allowed_fee_tokens(tx.chain_id), fee_token) {
@@ -389,7 +414,11 @@ where
         })?;
         let mut tx = signed.tx().clone();
         let broadcast_gas_limit = tx.gas_limit;
-        let policy = FeePayerPolicy::resolve(tx.chain_id, self.fee_payer_policy_override.as_ref());
+        let policy = FeePayerPolicy::resolve_for_transaction(
+            tx.chain_id,
+            self.fee_payer_policy_override.as_ref(),
+            tx.key_authorization.is_some(),
+        );
         tx.gas_limit = sponsored_simulation_gas_limit(&policy, tx.gas_limit, tx.max_fee_per_gas);
         ensure_within_gas_policy(&policy, tx.gas_limit, tx.max_fee_per_gas)?;
         tx.fee_payer_signature = None;
@@ -425,13 +454,17 @@ where
     /// first token with a nonzero balance; when nothing is funded, or a funded
     /// token falls short while another balance could not be read, returns
     /// pathUSD over a leading OUSD, else the first allowlisted token. The
-    /// result is still checked against the allowlist when co-signing.
+    /// result is still checked against the allowlist when co-signing. The
+    /// simulation's gas is capped as for the transaction itself, so
+    /// `has_key_authorization` applies the key authorization's default
+    /// `max_gas`, as mppx does.
     pub(super) async fn resolve_fee_payer_fee_token(
         &self,
         chain_id: u64,
         fee_payer: Address,
         gas_limit: u64,
         max_fee_per_gas: u128,
+        has_key_authorization: bool,
     ) -> Result<Address, VerificationError> {
         if let Some(fee_token) = self.fee_payer_fee_token {
             return Ok(fee_token);
@@ -442,7 +475,11 @@ where
                 "Fee payer policy does not allow any fee tokens",
             ));
         }
-        let policy = FeePayerPolicy::resolve(chain_id, self.fee_payer_policy_override.as_ref());
+        let policy = FeePayerPolicy::resolve_for_transaction(
+            chain_id,
+            self.fee_payer_policy_override.as_ref(),
+            has_key_authorization,
+        );
         let min_balance = tempo_alloy::primitives::transaction::calc_gas_balance_spending(
             sponsored_simulation_gas_limit(&policy, gas_limit, max_fee_per_gas),
             max_fee_per_gas,
