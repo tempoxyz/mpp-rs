@@ -243,6 +243,10 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // A Payment credential the caller attached whose funds already moved:
         // a 402 answering it is not paid again.
         let mut attached_broadcast = attached_broadcast_credential(request.headers());
+        // A Payment credential the caller attached that can't be read (over
+        // the size limit, or not decodable) may carry a payment already made:
+        // as mppx does, the server's 402 answering it is final.
+        let mut attached_unreadable = attached_unreadable_credential(request.headers());
 
         let retry = request.try_clone();
         // The provider sees the request as the caller built it.
@@ -269,6 +273,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 if payment_allowed
                     && insecure.is_none()
                     && attached_broadcast.is_none()
+                    && !attached_unreadable
                     && exchange.allows_prepaid() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
@@ -513,6 +518,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     }))
                     .await;
                 return Err(error.into());
+            }
+            if std::mem::take(&mut attached_unreadable) {
+                return Ok(resp);
             }
 
             // As mppx does, the Challenge just answered, offered again, gets the
@@ -1307,6 +1315,63 @@ fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, Payment
             Some((value.to_owned(), credential))
         })
 }
+
+/// Whether the caller attached a Payment credential in `Authorization` or
+/// `Payment-Authorization` that can't be read, such as one over the size
+/// limit, as mppx's `hasUnreadableCredential`.
+fn attached_unreadable_credential(headers: &HeaderMap) -> bool {
+    [AUTHORIZATION.as_str(), PAYMENT_AUTHORIZATION_HEADER]
+        .into_iter()
+        .flat_map(|name| headers.get_all(name))
+        .any(|value| {
+            payment_schemes(&String::from_utf8_lossy(value.as_bytes()))
+                .into_iter()
+                .any(|member| parse_authorization(member).is_err())
+        })
+}
+
+/// The `Payment <token>` members of a comma-joined credential field value,
+/// trimmed, as mppx's `Credential.paymentSchemes`: commas inside quoted
+/// strings don't separate members, and no size limit applies, so a member
+/// too large to parse is still found.
+fn payment_schemes(value: &str) -> Vec<&str> {
+    let bytes = value.as_bytes();
+    let mut schemes = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut i = 0;
+    while i <= bytes.len() {
+        let byte = bytes.get(i).copied();
+        if quoted {
+            match byte {
+                Some(b'\\') => i += 1,
+                Some(b'"') => quoted = false,
+                _ => {}
+            }
+        } else if byte == Some(b'"') {
+            quoted = true;
+        } else if byte.is_none() || byte == Some(b',') {
+            let member = value[start..i].trim();
+            // `Payment = value` is another scheme's auth-param, not a credential.
+            let token = member
+                .get(..PAYMENT_SCHEME_NAME.len())
+                .filter(|scheme| scheme.eq_ignore_ascii_case(PAYMENT_SCHEME_NAME))
+                .map(|_| &member[PAYMENT_SCHEME_NAME.len()..]);
+            if let Some(token) = token {
+                let rest = token.trim_start();
+                if rest.len() < token.len() && !rest.is_empty() && !rest.starts_with('=') {
+                    schemes.push(member);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    schemes
+}
+
+/// The authentication scheme of a Payment credential.
+const PAYMENT_SCHEME_NAME: &str = "Payment";
 
 /// Whether two Credentials serialize identically, so sending either is the
 /// same payment.
