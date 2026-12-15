@@ -82,21 +82,29 @@ pub(crate) async fn balance_of(
 /// transaction's gas budget), else the first with any balance. Balances are
 /// read one at a time and the first covering token ends the search. When a
 /// balance known to be below the budget was found while another balance could
-/// not be read, the [fallback](fallback_fee_token) wins, since the short one
-/// would fail, unless the fallback's own balance was read as zero. Without any
-/// funded token, returns the fallback. Returns `None` only for an empty list.
+/// not be read, an unread token wins, since the short one would fail: the
+/// [fallback](fallback_fee_token) when its own balance could not be read, else
+/// the first unread token. Without any funded token, returns the fallback, or
+/// the first token whose balance could not be read when the fallback's was
+/// read as zero. Returns `None` only for an empty list.
+///
+/// `min_balance_is_estimate` marks `min_balance` as a fixed estimate made before
+/// gas estimation, not the transaction's computed fee: a funded balance below
+/// it may still pay the fee, so it is kept over an unread token other than the
+/// fallback, as mppx's `minBalanceIsEstimate`.
 pub(crate) async fn resolve_fee_token(
     provider: &impl Provider<tempo_alloy::TempoNetwork>,
     account: Address,
     tokens: &[Address],
     min_balance: U256,
+    min_balance_is_estimate: bool,
 ) -> Option<Address> {
     let mut funded = None;
-    let mut unread = false;
+    let mut unread = Vec::new();
     let mut empty = Vec::new();
     for &token in tokens {
         let Some(balance) = balance_of(provider, account, token).await else {
-            unread = true;
+            unread.push(token);
             continue;
         };
         if balance.is_zero() {
@@ -109,12 +117,20 @@ pub(crate) async fn resolve_fee_token(
         funded.get_or_insert(token);
     }
     let fallback = fallback_fee_token(tokens);
+    // A fallback read as empty would fail, so a short or unread token beats it.
+    let usable = fallback.filter(|token| !empty.contains(token));
+    let first_unread = unread.first().copied();
     match funded {
-        // A fallback read as empty would fail too, so the short token stays.
-        Some(funded) if unread => fallback
-            .filter(|token| !empty.contains(token))
-            .or(Some(funded)),
+        // A short balance would fail, so an unread token beats it, except that
+        // an estimated budget keeps the funded token over any but the fallback.
+        Some(funded) if first_unread.is_some() => fallback
+            .filter(|token| unread.contains(token))
+            .or(if min_balance_is_estimate {
+                Some(funded)
+            } else {
+                first_unread
+            }),
         Some(funded) => Some(funded),
-        None => fallback,
+        None => usable.or(first_unread).or(fallback),
     }
 }
