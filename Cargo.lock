@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "mpp"
-version = "0.24.6"
+version = "0.25.0"
 dependencies = [
  "alloy",
  "alloy-json-rpc",
