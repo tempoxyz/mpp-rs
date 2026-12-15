@@ -88,6 +88,7 @@ pub struct ChargeMethod {
     api_base: String,
     client: reqwest::Client,
     connect: Option<Connect>,
+    livemode: Option<bool>,
 }
 
 impl ChargeMethod {
@@ -110,6 +111,7 @@ impl ChargeMethod {
             api_base: DEFAULT_STRIPE_API_BASE.to_string(),
             client: reqwest::Client::new(),
             connect: None,
+            livemode: None,
         }
     }
 
@@ -142,6 +144,20 @@ impl ChargeMethod {
     pub(crate) fn with_connect_config(mut self, connect: Option<Connect>) -> Self {
         self.connect = connect;
         self
+    }
+
+    /// Say in every Challenge whether the Stripe account is in live (`true`)
+    /// or test (`false`) mode (`methodDetails.livemode`), as mppx's
+    /// `livemode` option does. Clients can then refuse a Challenge for the
+    /// other mode before creating an SPT.
+    pub fn with_livemode(mut self, livemode: bool) -> Self {
+        self.livemode = Some(livemode);
+        self
+    }
+
+    /// Get the configured live mode, if set.
+    pub fn livemode(&self) -> Option<bool> {
+        self.livemode
     }
 
     /// Override the Stripe API base URL (for testing with a mock server).
