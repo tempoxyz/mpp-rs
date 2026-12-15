@@ -945,8 +945,8 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
         token(PATH_USD)
     );
 
-    // When pathUSD was read as empty, short OUSD stays even though another
-    // balance could not be read: the fallback would fail as well.
+    // When pathUSD was read as empty, the unread USDC.e beats short OUSD:
+    // both known balances would fail.
     let asserter = Asserter::new();
     push_balance(&asserter, 10);
     asserter.push_failure_msg("rpc down");
@@ -957,7 +957,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
             .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
             .await
             .unwrap(),
-        token(OUSD)
+        token(USDC)
     );
     assert!(asserter.read_q().is_empty());
 

@@ -1687,6 +1687,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_mach_charge_prefers_unread_token_over_short_balance() {
+        use crate::protocol::methods::tempo::{DEFAULT_CURRENCY_MAINNET, OUSD};
+        // An unread OUSD beats a pathUSD fallback known to be short.
+        assert_eq!(
+            mach_fee_token(&[Rpc::Fail, Rpc::Balance(0), Rpc::Balance(1)], false).await,
+            token(OUSD)
+        );
+        // An unread USDC.e beats OUSD dust when pathUSD reads zero or is short.
+        assert_eq!(
+            mach_fee_token(&[Rpc::Balance(1), Rpc::Fail, Rpc::Balance(0)], false).await,
+            token(DEFAULT_CURRENCY_MAINNET)
+        );
+        assert_eq!(
+            mach_fee_token(&[Rpc::Balance(1), Rpc::Fail, Rpc::Balance(1)], false).await,
+            token(DEFAULT_CURRENCY_MAINNET)
+        );
+    }
+
+    #[tokio::test]
     async fn test_access_key_mach_charge_never_pays_gas_in_ousd() {
         use crate::protocol::methods::tempo::{DEFAULT_CURRENCY_MAINNET, PATH_USD};
         // pathUSD, then USDC.e: OUSD is never read.
