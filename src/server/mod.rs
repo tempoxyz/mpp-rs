@@ -161,7 +161,7 @@ pub(crate) fn verified_body<'a>(credential: &str, body: &'a [u8]) -> Option<&'a 
     if !body.is_empty() {
         return Some(body);
     }
-    crate::protocol::core::parse_authorization(credential)
+    crate::protocol::core::headers::parse_authorization_for_server(credential)
         .ok()
         .and_then(|credential| credential.challenge.digest)
         .map(|_| body)

@@ -3464,7 +3464,9 @@ impl TempoSessionProvider {
             .headers()
             .get("payment-receipt")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| crate::protocol::core::parse_receipt(value).ok());
+            .and_then(|value| {
+                crate::protocol::core::headers::parse_receipt_from_response(value).ok()
+            });
         if !status.is_success() {
             // Background failures have no diagnostic consumer. Release the
             // channel lease without waiting for a potentially stalled body.
@@ -4287,7 +4289,7 @@ impl TempoSessionProvider {
 
         let receipt = receipt_header
             .as_deref()
-            .and_then(|s| crate::protocol::core::parse_receipt(s).ok());
+            .and_then(|s| crate::protocol::core::headers::parse_receipt_from_response(s).ok());
 
         if receipt.is_some() || native_gone {
             self.forget_closed_channel(&entry, &expected_key).await?;

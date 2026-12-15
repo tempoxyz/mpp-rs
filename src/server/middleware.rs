@@ -40,8 +40,8 @@ use http_types::{header, HeaderValue, Request, Response, StatusCode};
 
 use crate::error::{MppError, PaymentError, PaymentErrorDetails};
 use crate::protocol::core::headers::{
-    format_receipt, format_www_authenticate_many, parse_authorization, with_private_cache_control,
-    PAYMENT_RECEIPT_HEADER, WWW_AUTHENTICATE_HEADER,
+    format_receipt, format_www_authenticate_many, parse_authorization_for_server,
+    with_private_cache_control, PAYMENT_RECEIPT_HEADER, WWW_AUTHENTICATE_HEADER,
 };
 
 mod problem_details;
@@ -825,7 +825,7 @@ impl PaymentLayer<ChargeVerifier> {
             let mpp = mpp_for_verify.clone();
             let expected_request = expected_request.clone();
             Box::pin(async move {
-                let credential = parse_authorization(&credential_str)?;
+                let credential = parse_authorization_for_server(&credential_str)?;
 
                 let receipt = mpp
                     .verify_credential_with_expected_request(&credential, &expected_request)
@@ -843,7 +843,7 @@ impl PaymentLayer<ChargeVerifier> {
                 let mpp = mpp_for_body_verify.clone();
                 let expected_request = expected_request_for_body.clone();
                 Box::pin(async move {
-                    let credential = parse_authorization(&credential_str)?;
+                    let credential = parse_authorization_for_server(&credential_str)?;
 
                     let receipt = mpp
                         .verify_credential_with_expected_request_and_body(

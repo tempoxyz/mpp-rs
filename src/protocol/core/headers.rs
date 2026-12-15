@@ -295,10 +295,7 @@ fn is_valid_method_name(value: &str) -> bool {
 /// Only the `WWW-Authenticate` form is strict: credential echoes and JSON
 /// (MCP) Challenges still accept padding, as in mppx.
 fn validate_header_request(request_b64: &str) -> Result<()> {
-    if request_b64
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if is_base64url_nopad(request_b64) {
         Ok(())
     } else {
         Err(MppError::invalid_challenge_reason(
@@ -813,15 +810,49 @@ pub fn format_www_authenticate_many(challenges: &[PaymentChallenge]) -> Result<V
     challenges.iter().map(format_www_authenticate).collect()
 }
 
+/// Whether `value` uses only the unpadded base64url alphabet
+/// (`A-Z a-z 0-9 - _`), as the spec's `base64url-nopad` requires.
+fn is_base64url_nopad(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Logs `message` once per `once` at warn level, as mppx's `warnOnce` does
+/// when it accepts a legacy encoding.
+fn warn_legacy_once(once: &'static std::sync::Once, message: &'static str) {
+    once.call_once(|| {
+        #[cfg(feature = "server")]
+        tracing::warn!("mpp: {message}");
+        #[cfg(not(feature = "server"))]
+        let _ = message;
+    });
+}
+
 /// Parse a Payment credential into a PaymentCredential.
 ///
-/// Format: `Payment <base64url-json>`, and nothing else, as mppx's
-/// `Credential.deserialize` reads it. To read the credential from an
-/// `Authorization` field value that may list other schemes too, pass it
-/// through [`extract_payment_scheme`] first.
+/// Format: `Payment 1*SP <base64url-nopad-json>`, and nothing else, as
+/// mppx's `Credential.deserialize` reads it: the scheme is case-insensitive,
+/// but a tab after it, `=` padding and the standard base64 alphabet (`+`, `/`)
+/// are rejected. To read the credential from an `Authorization` field value
+/// that may list other schemes too, pass it through [`extract_payment_scheme`]
+/// first. The SDK's servers keep accepting those legacy encodings from older
+/// clients, with a one-time warning.
 ///
 /// Headers longer than 64 KiB are rejected before decoding.
 pub fn parse_authorization(header: &str) -> Result<PaymentCredential> {
+    parse_credential(header, false)
+}
+
+/// Parse a Payment credential the way the SDK's servers ingest one: like
+/// [`parse_authorization`], but also accepting the legacy encodings older
+/// clients send (a tab after the scheme, padding, the standard base64
+/// alphabet), with a one-time warning, as mppx's `deserializeForServer` does.
+pub(crate) fn parse_authorization_for_server(header: &str) -> Result<PaymentCredential> {
+    parse_credential(header, true)
+}
+
+fn parse_credential(header: &str, allow_legacy: bool) -> Result<PaymentCredential> {
     // Enforce size limit before tokenizing to prevent memory exhaustion DoS
     if header.len() > MAX_AUTHORIZATION_LEN {
         return Err(MppError::malformed_credential(format!(
@@ -833,15 +864,22 @@ pub fn parse_authorization(header: &str) -> Result<PaymentCredential> {
     // credentials = "Payment" 1*SP base64url-nopad, with optional
     // whitespace around the field value.
     let value = header.trim_matches([' ', '\t']);
-    let token = value
+    let rest = value
         .get(..PAYMENT_SCHEME.len())
         .filter(|scheme| scheme.eq_ignore_ascii_case(PAYMENT_SCHEME))
         .map(|_| &value[PAYMENT_SCHEME.len()..])
-        .and_then(|rest| {
-            let token = rest.trim_start_matches([' ', '\t']);
-            (token.len() < rest.len() && !token.is_empty()).then_some(token)
-        })
         .ok_or_else(|| MppError::malformed_credential("Expected 'Payment' scheme"))?;
+    let token = rest.trim_start_matches([' ', '\t']);
+    if token.len() == rest.len() || token.is_empty() {
+        return Err(MppError::malformed_credential("Expected 'Payment' scheme"));
+    }
+
+    let legacy = rest[..rest.len() - token.len()].contains('\t') || !is_base64url_nopad(token);
+    if legacy && !allow_legacy {
+        return Err(MppError::malformed_credential(
+            "Invalid credential encoding: expected 'Payment', spaces and unpadded base64url",
+        ));
+    }
 
     let decoded =
         base64url_decode(token).map_err(|_| MppError::malformed_credential("Invalid base64url"))?;
@@ -882,6 +920,14 @@ pub fn parse_authorization(header: &str) -> Result<PaymentCredential> {
         error => MppError::malformed_credential(error.to_string()),
     })?;
 
+    if legacy {
+        static LEGACY_CREDENTIAL: std::sync::Once = std::sync::Once::new();
+        warn_legacy_once(
+            &LEGACY_CREDENTIAL,
+            "received a nonstandard Payment Credential; use spaces and unpadded base64url",
+        );
+    }
+
     Ok(credential)
 }
 
@@ -896,11 +942,32 @@ pub fn format_authorization(credential: &PaymentCredential) -> Result<String> {
 
 /// Parse a Payment-Receipt header into a Receipt.
 ///
-/// Format: `<base64url-json>`
+/// Format: `<base64url-nopad-json>`, as mppx's `Receipt.deserialize` reads
+/// it: `=` padding and the standard base64 alphabet (`+`, `/`) are rejected.
+/// Use [`Receipt::from_response`](super::Receipt::from_response) to read
+/// responses from legacy servers.
 pub fn parse_receipt(header: &str) -> Result<Receipt> {
+    parse_receipt_inner(header, false)
+}
+
+/// Parse a Payment-Receipt header like [`parse_receipt`], but also accept
+/// the padding and standard base64 alphabet that legacy servers send, with a
+/// one-time warning, as mppx's `Receipt.fromResponse` does.
+pub(crate) fn parse_receipt_from_response(header: &str) -> Result<Receipt> {
+    parse_receipt_inner(header, true)
+}
+
+fn parse_receipt_inner(header: &str, allow_legacy: bool) -> Result<Receipt> {
     // Like mppx, receipts have no size cap: method-specific extension fields
     // may be large.
     let token = header.trim();
+
+    let legacy = !is_base64url_nopad(token);
+    if legacy && !allow_legacy {
+        return Err(MppError::InvalidReceipt(
+            "Invalid receipt encoding: expected unpadded base64url".to_string(),
+        ));
+    }
 
     let decoded = base64url_decode(token)?;
     let receipt: Receipt = serde_json::from_slice(&decoded)
@@ -910,6 +977,14 @@ pub fn parse_receipt(header: &str) -> Result<Receipt> {
         return Err(MppError::InvalidReceipt(
             "Invalid timestamp format: expected ISO 8601".to_string(),
         ));
+    }
+
+    if legacy {
+        static LEGACY_RECEIPT: std::sync::Once = std::sync::Once::new();
+        warn_legacy_once(
+            &LEGACY_RECEIPT,
+            "received a nonstandard Payment Receipt; use unpadded base64url",
+        );
     }
 
     Ok(receipt)
@@ -1720,11 +1795,14 @@ mod tests {
             formatted.clone(),
             format!("payment {token}"),
             format!("Payment  {token}"),
-            format!("Payment\t{token}"),
             format!(" Payment {token} "),
         ] {
             assert!(parse_authorization(&accepted).is_ok(), "{accepted:?}");
         }
+        // A tab after the scheme is a legacy encoding only servers accept.
+        let tab = format!("Payment\t{token}");
+        assert!(parse_authorization(&tab).is_err());
+        assert!(parse_authorization_for_server(&tab).is_ok());
         for rejected in [
             format!("{formatted}, Basic realm=\"x\""),
             format!("Bearer abc, {formatted}"),
@@ -2245,6 +2323,86 @@ mod tests {
         let token = &credential["Payment ".len()..];
         assert!(parse_authorization(&credential).is_ok());
         assert!(parse_authorization(&format!("Payment ={token}")).is_err());
+    }
+
+    /// Legacy encodings of one credential: a tab after the scheme, padding
+    /// and the standard base64 alphabet, as tempoxyz/mpp-tools' ABNF fuzzer
+    /// finds them.
+    fn legacy_credentials() -> Vec<String> {
+        let mut credential = PaymentCredential::new(
+            test_challenge().to_echo(),
+            PaymentPayload::transaction("0xabc"),
+        );
+        let header = format_authorization(&credential).unwrap();
+        // "~~~???" encodes to both '-' and '_' in base64url.
+        credential.payload = serde_json::json!({"text": "~~~???"});
+        let standard = format_authorization(&credential)
+            .unwrap()
+            .replace('-', "+")
+            .replace('_', "/");
+        assert!(standard.contains('+') && standard.contains('/'));
+        let token = &header["Payment ".len()..];
+        let padded = format!("{header}{}", "=".repeat((4 - token.len() % 4) % 4));
+        assert_ne!(padded, header, "test credential needs padding");
+        vec![header.replacen(' ', "\t", 1), padded, standard]
+    }
+
+    #[test]
+    fn test_parse_authorization_rejects_legacy_encodings() {
+        for value in legacy_credentials() {
+            let error = parse_authorization(&value).unwrap_err().to_string();
+            assert!(error.contains("Invalid credential encoding"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_parse_authorization_for_server_accepts_legacy_encodings() {
+        for value in legacy_credentials() {
+            let credential = parse_authorization_for_server(&value).unwrap();
+            assert_eq!(credential.challenge.id, "abc123");
+        }
+    }
+
+    #[test]
+    fn test_parse_authorization_accepts_spaces_and_any_scheme_case() {
+        let header = format_authorization(&PaymentCredential::new(
+            test_challenge().to_echo(),
+            PaymentPayload::transaction("0xabc"),
+        ))
+        .unwrap();
+        let value = header.replacen("Payment ", "pAyMeNt   ", 1);
+        assert_eq!(parse_authorization(&value).unwrap().challenge.id, "abc123");
+    }
+
+    #[test]
+    fn test_parse_receipt_rejects_legacy_encodings() {
+        let receipt = Receipt {
+            status: ReceiptStatus::Success,
+            method: "tempo".into(),
+            timestamp: "2025-01-21T12:00:00.000Z".to_string(),
+            reference: "0x1234".to_string(),
+            external_id: Some("~~~???".to_string()),
+            subscription_id: None,
+            funding_currency: None,
+            extensions: serde_json::Map::new(),
+        };
+        let header = format_receipt(&receipt).unwrap();
+        let padded = format!("{header}{}", "=".repeat((4 - header.len() % 4) % 4));
+        assert_ne!(padded, header, "test receipt needs padding");
+        let standard = header.replace('-', "+").replace('_', "/");
+        assert_ne!(standard, header);
+        for value in [padded, standard] {
+            let error = parse_receipt(&value).unwrap_err().to_string();
+            assert!(error.contains("Invalid receipt encoding"), "{error}");
+            assert_eq!(
+                Receipt::from_response(&value).unwrap().external_id,
+                receipt.external_id
+            );
+        }
+        assert_eq!(
+            Receipt::from_response(&header).unwrap().external_id,
+            receipt.external_id
+        );
     }
 
     #[test]

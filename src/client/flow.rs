@@ -25,7 +25,7 @@ use crate::error::MppError;
 use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
 use crate::protocol::core::{
     extract_payment_scheme, format_authorization, parse_authorization, parse_payable_challenges,
-    parse_receipt, PaymentChallenge, PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
+    PaymentChallenge, PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
 };
 
 /// Sends the requests of a payment flow.
@@ -1211,7 +1211,7 @@ fn paid_receipt(
     resp.headers()
         .get("payment-receipt")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_receipt(v).ok())
+        .and_then(|v| Receipt::from_response(v).ok())
 }
 
 fn session_receipt(
@@ -1222,7 +1222,7 @@ fn session_receipt(
     resp.headers()
         .get("payment-receipt")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_receipt(v).ok())
+        .and_then(|v| Receipt::from_response(v).ok())
         .filter(|receipt| {
             receipt.is_success()
                 && session_receipt_within_authorization(receipt, credential)
