@@ -120,7 +120,7 @@ const DEFAULT_FEE_BUDGET: U256 = U256::from_limbs([50_000, 0, 0, 0]);
 /// (`machine_token`: a MACH charge or a MACH swapper route) pays gas in the
 /// first of OUSD, the network's default currency and pathUSD (for an access
 /// key: pathUSD, then the default currency) whose balance covers
-/// [`DEFAULT_FEE_BUDGET`], else the first held (the budget is an estimate, so
+/// [`DEFAULT_FEE_BUDGET`], else the largest held (the budget is an estimate, so
 /// a balance below it may still pay), else as [`fee_token::resolve_fee_token`]
 /// falls back: pathUSD, or an unread token when pathUSD reads as zero.
 /// Otherwise the payer's own choice applies ([`payer_fee_token`]).
@@ -1645,11 +1645,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mach_charge_falls_back_to_first_funded_token() {
-        use crate::protocol::methods::tempo::OUSD;
-        // No balance covers the gas budget.
+    async fn test_mach_charge_falls_back_to_largest_funded_token() {
+        use crate::protocol::methods::tempo::{OUSD, PATH_USD};
+        // No balance covers the gas budget, an estimate: the largest is likeliest to pay.
         assert_eq!(
             mach_fee_token(&[Rpc::Balance(1), Rpc::Balance(0), Rpc::Balance(5)], false).await,
+            token(PATH_USD)
+        );
+        // A tie keeps the first.
+        assert_eq!(
+            mach_fee_token(&[Rpc::Balance(5), Rpc::Balance(0), Rpc::Balance(5)], false).await,
             token(OUSD)
         );
     }
@@ -1699,6 +1704,11 @@ mod tests {
         assert_eq!(
             mach_fee_token(&[Rpc::Balance(1), Rpc::Fail, Rpc::Balance(1)], false).await,
             token(OUSD)
+        );
+        // The largest held balance beats a smaller one ahead of it.
+        assert_eq!(
+            mach_fee_token(&[Rpc::Balance(1), Rpc::Fail, Rpc::Balance(10_000)], false).await,
+            token(PATH_USD)
         );
         // An unread pathUSD fallback still beats a balance below the budget.
         assert_eq!(
