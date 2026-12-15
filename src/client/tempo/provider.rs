@@ -142,7 +142,8 @@ pub(super) async fn apply_funding(
 /// Funds a charge like [`apply_funding`] and returns the token the payer spends (MACH through
 /// the machine-token swapper, the autoswap input token, or the charge currency) and the gas
 /// token autoswap implies ([`AutoswapConfig::fee_token_for`]): the swap's input token, or
-/// `None` so the charge currency pays its own gas when no swap was needed.
+/// the charge currency when autoswap needed no swap. Without autoswap it is `None`, so the
+/// charge resolves its own gas token.
 pub(super) async fn fund(
     charge: TempoCharge,
     autoswap: Option<&AutoswapConfig>,
@@ -220,7 +221,11 @@ async fn fund_routed(
             config,
         )
         .await?;
-        fee_token = config.fee_token_for(route.as_ref(), charge.currency());
+        // Without a swap, mppx leaves an autoswap's fee token to the chain: the
+        // charge currency pays its own gas, with no balance check.
+        fee_token = config
+            .fee_token_for(route.as_ref(), charge.currency())
+            .or(Some(currency));
         if let Some(route) = route {
             funding = route.token_in;
             for call in route.calls.into_iter().rev() {
@@ -1671,7 +1676,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(funding, usdc.parse::<alloy::primitives::Address>().unwrap());
-        assert_eq!(fee_token, None);
+        // No swap was needed: the currency pays its own gas, as mppx leaves it.
+        assert_eq!(fee_token, Some(funding));
     }
 
     #[test]

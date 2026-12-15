@@ -620,7 +620,7 @@ fn test_policy_moderato_default_raises_priority_fee() {
     );
     assert_eq!(
         FeePayerPolicy::default_allowed_fee_tokens(31337),
-        vec![token(PATH_USD)]
+        vec![token(OUSD), token(PATH_USD)]
     );
 }
 
@@ -769,9 +769,9 @@ fn token(address: &str) -> Address {
     address.parse().unwrap()
 }
 
-/// Gas limit and fee cap for `resolve_fee_payer_fee_token`: a maximum fee
-/// of 1,000 token units (`1_000_000 * 1_000_000_000 / 10^12`), as
-/// `make_fee_payer_tx`.
+/// Gas limit and fee cap for `resolve_fee_payer_fee_token`, as
+/// `make_fee_payer_tx`. With the sponsored simulation's 6,000-gas buffer the
+/// gas budget is 1,006 token units (`1_006_000 * 1_000_000_000 / 10^12`).
 const GAS_LIMIT: u64 = 1_000_000;
 const MAX_FEE_PER_GAS: u128 = 1_000_000_000;
 
@@ -873,12 +873,12 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
 
     let fee_payer = Address::repeat_byte(0xfe);
 
-    // Dust OUSD (below the 1,000-unit maximum fee) does not win over funded
+    // Dust OUSD (below the 1,006-unit gas budget) does not win over funded
     // pathUSD.
     let asserter = Asserter::new();
-    push_balance(&asserter, 999);
+    push_balance(&asserter, 1_005);
     push_balance(&asserter, 0);
-    push_balance(&asserter, 1_000);
+    push_balance(&asserter, 1_006);
     let method = fee_token_method(asserter.clone());
     assert_eq!(
         method
@@ -889,10 +889,24 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
     );
     assert!(asserter.read_q().is_empty());
 
+    // The budget covers the simulation's gas buffer, not only the gas limit.
+    let asserter = Asserter::new();
+    push_balance(&asserter, 1_000);
+    push_balance(&asserter, 0);
+    push_balance(&asserter, 1_006);
+    let method = fee_token_method(asserter);
+    assert_eq!(
+        method
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
+            .await
+            .unwrap(),
+        token(PATH_USD)
+    );
+
     // A failed lookup is skipped, not taken as covering the fee.
     let asserter = Asserter::new();
     asserter.push_failure_msg("rpc down");
-    push_balance(&asserter, 1_000);
+    push_balance(&asserter, 1_006);
     let method = fee_token_method(asserter);
     assert_eq!(
         method
@@ -914,6 +928,35 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
             .await
             .unwrap(),
         token(USDC)
+    );
+
+    // OUSD dust below the budget loses to pathUSD when pathUSD's balance
+    // cannot be read, as mppx: the dust would fail the transaction.
+    let asserter = Asserter::new();
+    push_balance(&asserter, 10);
+    push_balance(&asserter, 0);
+    asserter.push_failure_msg("rpc down");
+    let method = fee_token_method(asserter);
+    assert_eq!(
+        method
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
+            .await
+            .unwrap(),
+        token(PATH_USD)
+    );
+
+    // A configured allowlist led by OUSD falls back to pathUSD too.
+    let asserter = Asserter::new();
+    asserter.push_failure_msg("rpc down");
+    asserter.push_failure_msg("rpc down");
+    let method = fee_token_method(asserter)
+        .with_fee_payer_allowed_fee_tokens(vec![token(OUSD), token(PATH_USD)]);
+    assert_eq!(
+        method
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS)
+            .await
+            .unwrap(),
+        token(PATH_USD)
     );
 }
 

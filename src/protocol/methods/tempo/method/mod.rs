@@ -364,8 +364,9 @@ where
     /// Set the token the local fee payer uses to pay gas.
     ///
     /// When unset, the fee payer uses the first token in the fee-token
-    /// allowlist it holds a nonzero balance of, falling back to the first
-    /// allowed token. An explicit token must also be in the allowlist.
+    /// allowlist whose balance covers the transaction's gas, else the first
+    /// it holds, else pathUSD over a leading OUSD or the first allowed token,
+    /// as mppx. An explicit token must also be in the allowlist.
     pub fn with_fee_payer_fee_token(mut self, fee_token: Address) -> Self {
         self.fee_payer_fee_token = Some(fee_token);
         self

@@ -642,12 +642,11 @@ fn test_fee_payer_allowed_fee_token_defaults_prefer_ousd() {
         FeePayerPolicy::default_allowed_fee_tokens(MODERATO_CHAIN_ID),
         vec![ousd, path_usd]
     );
-    // Unknown chains may not have OUSD deployed.
+    // Unknown chains: OUSD, then pathUSD, as mppx.
     assert_eq!(
         FeePayerPolicy::default_allowed_fee_tokens(31337),
-        vec![path_usd]
+        vec![ousd, path_usd]
     );
-    assert!(!FeePayerPolicy::default_allows_fee_token(31337, ousd));
     // The single-value network defaults are untouched.
     assert_eq!(DEFAULT_CURRENCY_MAINNET, USDC);
     assert_eq!(DEFAULT_CURRENCY_TESTNET, PATH_USD);

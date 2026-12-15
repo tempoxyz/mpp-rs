@@ -222,8 +222,8 @@ impl TempoBuilder {
     /// By default, the fee payer may pay gas in OUSD, the known default
     /// currency for the transaction chain ID, or pathUSD, preferring them in
     /// that order (mainnet: OUSD, USDC.e and pathUSD; Moderato: OUSD and
-    /// pathUSD; unknown chains: pathUSD). The fee token is independent of the
-    /// charge currency.
+    /// pathUSD; unknown chains: OUSD and pathUSD), as mppx. The fee token is
+    /// independent of the charge currency.
     pub fn fee_payer_allowed_fee_tokens(mut self, allowed_fee_tokens: Vec<Address>) -> Self {
         self.fee_payer_allowed_fee_tokens = Some(allowed_fee_tokens);
         self
