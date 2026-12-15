@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.25.2 (2026-12-15)
+
+### Patch Changes
+
+- Added `FromRef<Mpp>` for `Arc<dyn ChargeChallenger>`, so an Axum router can take an `Mpp` directly with `.with_state(mpp)`. Added `mpp::client::ReceiptExt`, whose `payment_receipt()` parses the `Payment-Receipt` header of a `reqwest::Response`. (by @brendanjryan, [#875](https://github.com/tempoxyz/mpp-rs/pull/875))
+- Fixed a MACH charge's fee token, chosen against an estimated gas budget, to pay gas in the largest funded balance instead of the first when none covers the budget. (by @brendanjryan, [#875](https://github.com/tempoxyz/mpp-rs/pull/875))
+- Changed session close rejections to check the on-chain settled amount before the spent amount, and to report a voucher below spent as "close voucher amount is below spent" without the amount. (by @brendanjryan, [#875](https://github.com/tempoxyz/mpp-rs/pull/875))
+- Fixed Tempo charges and session transactions that install the signing access key declaring a fixed 20,000,000 gas, which fee sponsors refuse: they now estimate the gas the installation needs, and a sponsored charge that installs the key takes its max fee from the node's gas price. The server's fee-sponsor policy now allows up to 8,000,000 gas by default for a transaction that carries a key authorization, as mppx does. (by @brendanjryan, [#875](https://github.com/tempoxyz/mpp-rs/pull/875))
+
 ## 0.25.1 (2026-12-15)
 
 ### Patch Changes
