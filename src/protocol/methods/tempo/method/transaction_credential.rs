@@ -527,7 +527,7 @@ where
         let policy = FeePayerPolicy::resolve_for_transaction(
             expected_chain_id,
             self.fee_payer_policy_override.as_ref(),
-            tx.key_authorization.is_some(),
+            tx.key_authorization.as_ref(),
         );
 
         if require_exact_calls && tx.gas_limit > policy.max_gas {
@@ -862,7 +862,7 @@ where
                         fee_payer_signer.address(),
                         signed.tx().gas_limit,
                         signed.tx().max_fee_per_gas,
-                        signed.tx().key_authorization.is_some(),
+                        signed.tx().key_authorization.as_ref(),
                     )
                     .await?;
                 let cosigned = self

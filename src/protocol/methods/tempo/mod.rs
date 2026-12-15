@@ -220,6 +220,157 @@ pub const DEFAULT_EXPIRES_MINUTES: u64 = 5;
 /// expiry.
 pub const FEE_PAYER_MIN_REMAINING_VALIDITY_SECS: u64 = 15;
 
+/// Gas a fee sponsor allows a sponsored transaction by default, as mppx's.
+#[cfg(feature = "server")]
+pub(crate) const FEE_PAYER_MAX_GAS: u64 = 2_000_000;
+
+/// Most gas a fee sponsor allows by default for a transaction that installs an
+/// access key, however large its authorization, as mppx's. It covers the
+/// largest Tempo ID keys and stays under Tempo's 30,000,000 transaction gas
+/// cap.
+#[cfg(feature = "server")]
+pub(crate) const FEE_PAYER_KEY_AUTHORIZATION_MAX_GAS_CEILING: u64 = 20_000_000;
+
+/// Least gas a fee sponsor allows by default for a transaction that installs
+/// an access key, as mppx's, so a small key keeps the allowance it had before
+/// the cap followed the key's size.
+#[cfg(feature = "server")]
+pub(crate) const FEE_PAYER_KEY_AUTHORIZATION_MAX_GAS_FLOOR: u64 = 8_000_000;
+
+/// Default `max_gas` of a fee sponsor for a transaction that installs the
+/// access key `authorization`, as mppx's: [`FEE_PAYER_MAX_GAS`] plus
+/// [`key_authorization_gas`], at least
+/// [`FEE_PAYER_KEY_AUTHORIZATION_MAX_GAS_FLOOR`] and at most
+/// [`FEE_PAYER_KEY_AUTHORIZATION_MAX_GAS_CEILING`].
+#[cfg(feature = "server")]
+pub(crate) fn fee_payer_key_authorization_max_gas(
+    authorization: &tempo_alloy::primitives::transaction::KeyAuthorization,
+) -> u64 {
+    FEE_PAYER_MAX_GAS
+        .saturating_add(key_authorization_gas(authorization))
+        .clamp(
+            FEE_PAYER_KEY_AUTHORIZATION_MAX_GAS_FLOOR,
+            FEE_PAYER_KEY_AUTHORIZATION_MAX_GAS_CEILING,
+        )
+}
+
+/// Intrinsic gas the Tempo node charges to install `authorization`, apart from
+/// verifying its signature, as mppx's `keyAuthorizationGas`: Tempo's
+/// `calculate_key_authorization_gas` as of T14, which counts storage slots as
+/// T4 does and prices each new slot at 250,000 gas, as T1 and T7 do.
+#[cfg(feature = "server")]
+pub(crate) fn key_authorization_gas(
+    authorization: &tempo_alloy::primitives::transaction::KeyAuthorization,
+) -> u64 {
+    let len = |n: usize| n as u64;
+    // The key, then two slots per spending limit: its remaining amount and its
+    // packed maximum, period and period end.
+    let mut slots = 1 + 2 * len(authorization.limits.as_ref().map_or(0, Vec::len));
+    // Rounded bookkeeping around the scope rows (`call_scope_extra_gas`).
+    let mut scope_gas = 5_000u64;
+    match authorization.allowed_calls.as_deref() {
+        None => {}
+        Some([]) => slots += 1,
+        Some(scopes) => {
+            let targets = len(scopes.len());
+            let rules = || scopes.iter().flat_map(|scope| &scope.selector_rules);
+            let selectors = len(rules().count());
+            let selector_sets = len(scopes
+                .iter()
+                .filter(|scope| !scope.selector_rules.is_empty())
+                .count());
+            let constrained_selectors =
+                len(rules().filter(|rule| !rule.recipients.is_empty()).count());
+            let recipients = len(rules().map(|rule| rule.recipients.len()).sum());
+            // The scope mode, each target's value and position plus the target
+            // set's length, each selector's value and position plus one
+            // selector set length per target with selectors, and each
+            // recipient's value and position plus one recipient set length
+            // per constrained selector.
+            slots += 1
+                + 2 * targets
+                + 1
+                + 2 * selectors
+                + selector_sets
+                + constrained_selectors
+                + 2 * recipients;
+            scope_gas += 7_000 * targets + 7_000 * selectors + 5_000 * recipients;
+        }
+    }
+    // A cold SLOAD of the existing key and a 2,000 buffer; a witness costs
+    // another SLOAD and an event, an admin key an event.
+    let mut gas = 250_000u64
+        .saturating_mul(slots)
+        .saturating_add(scope_gas)
+        .saturating_add(2_100 + 2_000);
+    if authorization.witness.is_some() {
+        gas = gas.saturating_add(2_100 + 1_500);
+    }
+    if authorization.is_admin {
+        gas = gas.saturating_add(1_500);
+    }
+    gas
+}
+
+/// The access key a Tempo ID installed on mainnet in 0x1fd9d239…4a4163: two
+/// limits, four targets, eight selectors and one recipient. Installing it
+/// used 9,647,873 gas.
+#[cfg(all(test, feature = "server"))]
+pub(crate) fn tempo_id_key_authorization(
+    key_id: alloy::primitives::Address,
+) -> tempo_alloy::primitives::transaction::KeyAuthorization {
+    use alloy::primitives::{address, U256};
+    use tempo_alloy::primitives::transaction::{
+        CallScope, KeyAuthorization, SelectorRule, SignatureType, TokenLimit,
+    };
+
+    let path_usd = address!("0x20c0000000000000000000000000000000000000");
+    let ousd = address!("0x20c0000000000000000000006a37da5c996874be");
+    let escrow = address!("0x4d50500000000000000000000000000000000000");
+    let dex = address!("0xdec0000000000000000000000000000000000000");
+    let rule = |selector: [u8; 4], recipients: Vec<alloy::primitives::Address>| SelectorRule {
+        selector,
+        recipients,
+    };
+    let limit = |token| TokenLimit {
+        token,
+        limit: U256::from(10_000_000u64),
+        period: 0,
+    };
+    let mut authorization =
+        KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, key_id);
+    authorization.limits = Some(vec![limit(path_usd), limit(ousd)]);
+    authorization.allowed_calls = Some(vec![
+        CallScope {
+            target: path_usd,
+            selector_rules: vec![
+                rule([0xa9, 0x05, 0x9c, 0xbb], vec![]),
+                rule([0x95, 0x77, 0x7d, 0x59], vec![]),
+                rule([0x09, 0x5e, 0xa7, 0xb3], vec![dex]),
+            ],
+        },
+        CallScope {
+            target: ousd,
+            selector_rules: vec![
+                rule([0xa9, 0x05, 0x9c, 0xbb], vec![]),
+                rule([0x95, 0x77, 0x7d, 0x59], vec![]),
+            ],
+        },
+        CallScope {
+            target: escrow,
+            selector_rules: vec![
+                rule([0xed, 0xc5, 0x3b, 0x00], vec![]),
+                rule([0xdc, 0x48, 0x47, 0x1e], vec![]),
+            ],
+        },
+        CallScope {
+            target: dex,
+            selector_rules: vec![rule([0xf0, 0x12, 0x2b, 0x75], vec![])],
+        },
+    ]);
+    authorization
+}
+
 /// Reject issuing a fee-sponsored charge challenge that expires less than
 /// [`FEE_PAYER_MIN_REMAINING_VALIDITY_SECS`] after `now`: no client could pay
 /// it before the sponsor's remaining-validity floor rejects the transaction.
@@ -692,6 +843,68 @@ pub fn generate_challenge_id_from_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key authorization gas is Tempo's intrinsic charge for it, so the
+    /// default cap fits the mainnet Tempo ID installation, keeps 8,000,000 for
+    /// a key that writes one slot, and never exceeds the ceiling.
+    #[cfg(feature = "server")]
+    #[test]
+    fn test_key_authorization_gas_matches_the_node() {
+        use alloy::primitives::Address;
+        use tempo_alloy::primitives::transaction::{
+            CallScope, KeyAuthorization, SelectorRule, SignatureType,
+        };
+
+        // 38 new slots at 250,000 gas, 94,000 of scope bookkeeping for four
+        // targets, eight selectors and one recipient, and 4,100 for the key's
+        // SLOAD and buffer. The mainnet transaction used 49,773 more for its
+        // base cost, signature and transfer.
+        let tempo_id = tempo_id_key_authorization(Address::repeat_byte(1));
+        assert_eq!(key_authorization_gas(&tempo_id), 9_598_100);
+        assert_eq!(fee_payer_key_authorization_max_gas(&tempo_id), 11_598_100);
+
+        // A small key keeps the previous 8,000,000.
+        let mut key =
+            KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, Address::ZERO);
+        assert_eq!(key_authorization_gas(&key), 259_100);
+        assert_eq!(fee_payer_key_authorization_max_gas(&key), 8_000_000);
+        key.allowed_calls = Some(vec![]);
+        assert_eq!(key_authorization_gas(&key), 509_100);
+        key.witness = Some(Default::default());
+        assert_eq!(key_authorization_gas(&key), 512_700);
+        key.witness = None;
+
+        // A target with no selectors stores no selector set, and each recipient
+        // of a constrained selector takes two slots: 15 slots and 36,000 gas of
+        // bookkeeping.
+        key.allowed_calls = Some(vec![
+            CallScope {
+                target: Address::repeat_byte(2),
+                selector_rules: vec![],
+            },
+            CallScope {
+                target: Address::repeat_byte(3),
+                selector_rules: vec![SelectorRule {
+                    selector: [0xa9, 0x05, 0x9c, 0xbb],
+                    recipients: vec![Address::repeat_byte(4), Address::repeat_byte(5)],
+                }],
+            },
+        ]);
+        assert_eq!(key_authorization_gas(&key), 3_790_100);
+
+        // 80 selectors take 166 slots, 41.6M gas.
+        key.allowed_calls = Some(vec![CallScope {
+            target: Address::repeat_byte(2),
+            selector_rules: (0u32..80)
+                .map(|i| SelectorRule {
+                    selector: i.to_be_bytes(),
+                    recipients: vec![],
+                })
+                .collect(),
+        }]);
+        assert!(key_authorization_gas(&key) > 41_000_000);
+        assert_eq!(fee_payer_key_authorization_max_gas(&key), 20_000_000);
+    }
 
     const TEST_SECRET: &str = "test-secret-key-at-least-32-bytes";
 
