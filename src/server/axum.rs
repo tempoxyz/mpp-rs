@@ -42,31 +42,69 @@
 //!
 //! # State setup
 //!
-//! The extractors require `Arc<dyn ChargeChallenger>` in the router state
-//! (either directly or via [`FromRef`]):
+//! The extractors read an `Arc<dyn ChargeChallenger>` from the router state
+//! through [`FromRef`]. Pass the [`Mpp`](super::Mpp) itself to
+//! `with_state`, and wrap handler output in [`WithReceipt`] to send the
+//! `Payment-Receipt` header. A complete server, with
+//! `cargo add mpp --features tempo,server,axum`,
+//! `cargo add axum` and `cargo add tokio --features full`:
 //!
-//! ```ignore
-//! use axum::{routing::get, Router, Json};
-//! use mpp::server::{Mpp, tempo, TempoConfig};
-//! use mpp::server::axum::{MppCharge, ChargeConfig, ChargeChallenger};
-//! use std::sync::Arc;
+#![cfg_attr(feature = "tempo", doc = "```no_run")]
+#![cfg_attr(not(feature = "tempo"), doc = "```ignore")]
+//! use axum::{routing::get, Json, Router};
+//! use mpp::server::axum::{ChargeConfig, MppCharge, WithReceipt};
+//! use mpp::server::{tempo, Mpp, TempoConfig};
 //!
 //! struct OneCent;
 //! impl ChargeConfig for OneCent {
 //!     fn amount() -> &'static str { "0.01" }
 //! }
 //!
-//! let mpp = Mpp::create(tempo(TempoConfig {
-//!     recipient: "0xabc...",
-//! })).unwrap();
-//!
-//! async fn handler(charge: MppCharge<OneCent>) -> Json<serde_json::Value> {
-//!     Json(serde_json::json!({ "paid": true }))
+//! async fn fortune(charge: MppCharge<OneCent>) -> WithReceipt<Json<serde_json::Value>> {
+//!     WithReceipt {
+//!         receipt: charge.receipt,
+//!         body: Json(serde_json::json!({ "fortune": "A good time to finish up old tasks." })),
+//!     }
 //! }
 //!
-//! let app = Router::new()
-//!     .route("/api/premium", get(handler))
-//!     .with_state(Arc::new(mpp) as Arc<dyn ChargeChallenger>);
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // Reads MPP_SECRET_KEY (generate one with `openssl rand -hex 32`).
+//!     // The Moderato testnet RPC selects testnet; the default is mainnet.
+//!     let mpp = Mpp::create(
+//!         tempo(TempoConfig {
+//!             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+//!         })
+//!         .rpc_url("https://rpc.moderato.tempo.xyz"),
+//!     )?;
+//!
+//!     let app = Router::new()
+//!         .route("/health", get(|| async { "ok" }))
+//!         .route("/v1/fortune", get(fortune))
+//!         .with_state(mpp);
+//!
+//!     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+//!     axum::serve(listener, app).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! When the router has its own state type, store an `Arc<dyn ChargeChallenger>`
+//! in it and implement [`FromRef`] for that field:
+//!
+//! ```ignore
+//! #[derive(Clone)]
+//! struct AppState {
+//!     mpp: Arc<dyn ChargeChallenger>,
+//! }
+//!
+//! impl FromRef<AppState> for Arc<dyn ChargeChallenger> {
+//!     fn from_ref(state: &AppState) -> Self {
+//!         state.mpp.clone()
+//!     }
+//! }
+//!
+//! let state = AppState { mpp: Arc::new(mpp) };
 //! ```
 
 use std::sync::Arc;
@@ -274,33 +312,41 @@ pub struct ChallengeOptions {
 ///
 /// # State Requirements
 ///
-/// Requires `Arc<dyn ChargeChallenger>` in the router state, either directly or
-/// via [`FromRef`].
+/// Requires router state that `Arc<dyn ChargeChallenger>` implements
+/// [`FromRef`] for: an [`Mpp`](super::Mpp), an `Arc<dyn ChargeChallenger>`,
+/// or your own state type.
 ///
 /// # Example
 ///
-/// ```ignore
-/// use mpp::server::axum::{ChargeConfig, MppCharge, ChargeChallenger};
-/// use mpp::server::{Mpp, tempo, TempoConfig};
-/// use axum::{routing::get, Router, Json};
-/// use std::sync::Arc;
+#[cfg_attr(feature = "tempo", doc = "```no_run")]
+#[cfg_attr(not(feature = "tempo"), doc = "```ignore")]
+/// use axum::{routing::get, Json, Router};
+/// use mpp::server::axum::{ChargeConfig, MppCharge, WithReceipt};
+/// use mpp::server::{tempo, Mpp, TempoConfig};
 ///
 /// struct OneCent;
 /// impl ChargeConfig for OneCent {
 ///     fn amount() -> &'static str { "0.01" }
 /// }
 ///
-/// let mpp = Mpp::create(tempo(TempoConfig {
-///     recipient: "0xabc...",
-/// })).unwrap();
-///
-/// async fn handler(charge: MppCharge<OneCent>) -> Json<serde_json::Value> {
-///     Json(serde_json::json!({ "status": "paid", "ref": charge.receipt.reference }))
+/// async fn handler(charge: MppCharge<OneCent>) -> WithReceipt<Json<serde_json::Value>> {
+///     let reference = charge.receipt.reference.clone();
+///     WithReceipt {
+///         receipt: charge.receipt,
+///         body: Json(serde_json::json!({ "status": "paid", "ref": reference })),
+///     }
 /// }
 ///
-/// let app = Router::new()
+/// # fn main() -> mpp::Result<()> {
+/// let mpp = Mpp::create(tempo(TempoConfig {
+///     recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+/// }))?;
+///
+/// let app: Router = Router::new()
 ///     .route("/premium", get(handler))
-///     .with_state(Arc::new(mpp) as Arc<dyn ChargeChallenger>);
+///     .with_state(mpp);
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug)]
 pub struct MppCharge<C: ChargeConfig> {
@@ -455,7 +501,9 @@ impl IntoResponse for MppChargeRejection {
 /// the `tempo` feature is enabled. Can also be implemented manually
 /// for custom payment methods.
 ///
-/// The extractors require `Arc<dyn ChargeChallenger>` in router state.
+/// The extractors read an `Arc<dyn ChargeChallenger>` from router state
+/// through [`FromRef`], so a router can use an [`Mpp`](super::Mpp) as its
+/// state directly.
 pub trait ChargeChallenger: Send + Sync + 'static {
     /// Generate a charge challenge for the given dollar amount and options.
     fn challenge(
@@ -750,6 +798,21 @@ fn stringify_error(
     >,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Receipt, String>> + Send>> {
     Box::pin(async move { verified.await.map_err(|e| e.to_string()) })
+}
+
+/// Lets a router use an [`Mpp`](super::Mpp) as its state, so
+/// `Router::new().route(..).with_state(mpp)` works without casting it to
+/// `Arc<dyn ChargeChallenger>`.
+///
+/// Each extraction clones the `Mpp`, which shares its method, configuration
+/// and event handlers through reference counts.
+impl<M, S> FromRef<super::Mpp<M, S>> for Arc<dyn ChargeChallenger>
+where
+    super::Mpp<M, S>: ChargeChallenger + Clone,
+{
+    fn from_ref(mpp: &super::Mpp<M, S>) -> Self {
+        Arc::new(mpp.clone())
+    }
 }
 
 #[cfg(feature = "tempo")]
