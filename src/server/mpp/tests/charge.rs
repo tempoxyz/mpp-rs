@@ -69,7 +69,7 @@ fn test_default_fee_payer_charges_offer_ousd_first() {
     // Sponsorship no longer restricts the charge currency: the fee token is
     // chosen independently from the fee-token allowlist when co-signing.
     assert_eq!(request.currency, OUSD);
-    assert!(!FeePayerPolicy::default_allows_fee_token(
+    assert!(FeePayerPolicy::default_allows_fee_token(
         CHAIN_ID,
         request.currency_address().unwrap()
     ));
