@@ -377,3 +377,92 @@ async fn authorization_verifiers_need_requires_auth() {
         StatusCode::PAYMENT_REQUIRED
     );
 }
+
+/// Binds a `proof-request` header to the 402's Challenges, listing `allowed`.
+struct ProofRequestCheck {
+    requires: Vec<Requirement>,
+    allowed: Vec<http_types::HeaderName>,
+    header: &'static str,
+}
+
+impl PaymentCheck for ProofRequestCheck {
+    type Value = ();
+
+    fn requires(&self) -> &[Requirement] {
+        &self.requires
+    }
+
+    fn verify<'a>(&'a self, _input: PaymentCheckInput<'a>) -> BoxFuture<'a, Verification<()>> {
+        Box::pin(async { Verification::Valid(()) })
+    }
+
+    fn response_headers(&self) -> &[http_types::HeaderName] {
+        &self.allowed
+    }
+
+    fn challenge<'a>(
+        &'a self,
+        challenges: &'a [PaymentChallenge],
+    ) -> BoxFuture<'a, Option<http_types::HeaderMap>> {
+        let ids = challenges
+            .iter()
+            .map(|challenge| challenge.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        Box::pin(async move {
+            let mut headers = http_types::HeaderMap::new();
+            headers.insert(self.header, HeaderValue::from_str(&ids).unwrap());
+            Some(headers)
+        })
+    }
+}
+
+fn proof_request_check(
+    requires: Vec<Requirement>,
+    header: &'static str,
+) -> Handle<ProofRequestCheck> {
+    Handle::new(ProofRequestCheck {
+        requires,
+        allowed: vec![http_types::HeaderName::from_static("proof-request")],
+        header,
+    })
+}
+
+#[tokio::test]
+async fn payment_check_adds_its_headers_to_every_402() {
+    let identity = RouteIdentity::new().payment(proof_request_check(
+        vec![Requirement::new("kyc")],
+        "proof-request",
+    ));
+    let (result, _) = extract(Some(identity), "Authorization", &[]).await;
+    let response = result.unwrap_err().into_response();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(response.headers()["proof-request"], "mock-id");
+    assert_eq!(response.headers()["identity-required"], "kyc");
+    assert!(response.headers().get(WWW_AUTHENTICATE_HEADER).is_some());
+}
+
+#[tokio::test]
+async fn payment_check_adds_its_headers_without_requirements() {
+    let identity = RouteIdentity::new().payment(proof_request_check(Vec::new(), "proof-request"));
+    let (result, _) = extract(Some(identity), "Authorization", &[]).await;
+    let response = result.unwrap_err().into_response();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(response.headers()["proof-request"], "mock-id");
+    assert!(response.headers().get("identity-required").is_none());
+}
+
+#[tokio::test]
+async fn payment_check_headers_must_be_listed() {
+    let identity =
+        RouteIdentity::new().payment(proof_request_check(Vec::new(), "www-authenticate"));
+    let (result, _) = extract(Some(identity), "Authorization", &[]).await;
+    let rejection = result.unwrap_err();
+    assert!(
+        matches!(&rejection, MppChargeRejection::InternalError(reason) if reason.contains("www-authenticate")),
+        "{rejection:?}"
+    );
+    let response = rejection.into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response.headers().get(WWW_AUTHENTICATE_HEADER).is_none());
+}

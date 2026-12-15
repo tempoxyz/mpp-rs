@@ -14,7 +14,7 @@ use http_types::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
 
 use super::requirements::{self, ALTERNATIVE_HEADERS};
 use super::{BoxFuture, Rejection, RejectionStatus, Requirement, Verification};
-use crate::protocol::core::{ChallengeEcho, PaymentCredential};
+use crate::protocol::core::{ChallengeEcho, PaymentChallenge, PaymentCredential};
 
 type AnyValue = Arc<dyn Any + Send + Sync>;
 
@@ -202,6 +202,26 @@ pub trait PaymentCheck: Send + Sync + 'static {
         &'a self,
         input: PaymentCheckInput<'a>,
     ) -> BoxFuture<'a, Verification<Self::Value>>;
+
+    /// Response headers the check sends, as mppx's `headers.response`. Every
+    /// header [`challenge`](Self::challenge) returns must be listed here.
+    fn response_headers(&self) -> &[HeaderName] {
+        &[]
+    }
+
+    /// Returns headers to add to every 402 of the route, such as a proof
+    /// request bound to its Challenges, as mppx's `PaymentCheck.challenge`.
+    ///
+    /// Receives every Payment Challenge of the 402. Each returned header must
+    /// be listed in [`response_headers`](Self::response_headers), so a check
+    /// cannot overwrite `WWW-Authenticate` or other payment headers.
+    fn challenge<'a>(
+        &'a self,
+        challenges: &'a [PaymentChallenge],
+    ) -> BoxFuture<'a, Option<HeaderMap>> {
+        let _ = challenges;
+        Box::pin(async { None })
+    }
 }
 
 /// A shared verifier or payment check, and the key its verified value is
@@ -319,6 +339,11 @@ impl<V: Verifier> From<Handle<V>> for ErasedVerifier {
 trait DynCheck: Send + Sync {
     fn requires(&self) -> &[Requirement];
     fn reads_authorization(&self) -> bool;
+    fn response_headers(&self) -> &[HeaderName];
+    fn challenge<'a>(
+        &'a self,
+        challenges: &'a [PaymentChallenge],
+    ) -> BoxFuture<'a, Option<HeaderMap>>;
     fn verify_any<'a>(
         &'a self,
         input: PaymentCheckInput<'a>,
@@ -332,6 +357,17 @@ impl<C: PaymentCheck> DynCheck for C {
 
     fn reads_authorization(&self) -> bool {
         PaymentCheck::reads_authorization(self)
+    }
+
+    fn response_headers(&self) -> &[HeaderName] {
+        PaymentCheck::response_headers(self)
+    }
+
+    fn challenge<'a>(
+        &'a self,
+        challenges: &'a [PaymentChallenge],
+    ) -> BoxFuture<'a, Option<HeaderMap>> {
+        PaymentCheck::challenge(self, challenges)
     }
 
     fn verify_any<'a>(
@@ -1125,6 +1161,36 @@ impl IdentityCall {
             self.state = next;
         }
         self.route.required_header().cloned()
+    }
+
+    /// The payment check's own headers for a 402 carrying `challenges`, as
+    /// mppx's `PaymentCheck.challenge`: empty without a payment check, a
+    /// hook, or Payment Challenges.
+    ///
+    /// # Errors
+    ///
+    /// If the check returns a header it does not list in
+    /// [`PaymentCheck::response_headers`].
+    pub async fn challenge_headers(
+        &self,
+        challenges: &[PaymentChallenge],
+    ) -> Result<HeaderMap, String> {
+        let Some(check) = self.route.payment.as_ref() else {
+            return Ok(HeaderMap::new());
+        };
+        if challenges.is_empty() {
+            return Ok(HeaderMap::new());
+        }
+        let Some(headers) = check.inner.challenge(challenges).await else {
+            return Ok(HeaderMap::new());
+        };
+        let allowed = check.inner.response_headers();
+        if let Some(name) = headers.keys().find(|name| !allowed.contains(name)) {
+            return Err(format!(
+                "Payment check header \"{name}\" must be listed in its response headers."
+            ));
+        }
+        Ok(headers)
     }
 
     /// The gate a paid retry's Credential must pass before it settles, or
