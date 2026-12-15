@@ -781,6 +781,43 @@ async fn test_proof_root_key_accepted_on_empty_commitment_output() {
     assert_eq!(receipt.reference, challenge.id);
 }
 
+/// A credential for a request with `splits: []` or more than 10 splits is
+/// refused before the proof is checked, as mppx does (req-tempo-charge-010,
+/// req-tempo-charge-042).
+#[tokio::test]
+async fn test_proof_rejected_for_request_with_out_of_bound_splits() {
+    let split = serde_json::json!({
+        "amount": "1",
+        "recipient": "0x0000000000000000000000000000000000000001",
+    });
+    for (splits, expected) in [
+        (Vec::new(), "1 to 10 splits, not 0."),
+        (vec![split; 11], "1 to 10 splits, not 11."),
+    ] {
+        let mut request = test_charge_request_with_amount("0");
+        request.method_details = Some(serde_json::json!({ "chainId": 42431, "splits": splits }));
+        let challenge = test_proof_challenge(&request);
+        let credential = PaymentCredential::with_source(
+            challenge.to_echo(),
+            "did:pkh:eip155:42431:0x0000000000000000000000000000000000000001",
+            crate::protocol::core::PaymentPayload::proof("0x00"),
+        );
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(alloy::providers::mock::Asserter::new());
+        let method = ChargeMethod::new(provider);
+        method.cached_chain_id.set(42431).unwrap();
+
+        let err = method.verify(&credential, &request).await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        let err = method
+            .validate_local(&credential, &request)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn test_proof_root_key_rejected_when_account_has_config_commitment() {
     let signer = alloy::signers::local::PrivateKeySigner::random();
