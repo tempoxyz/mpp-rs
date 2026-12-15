@@ -87,11 +87,17 @@ pub(crate) async fn balance_of(
 /// the first unread token. Without any funded token, returns the fallback, or
 /// the first token whose balance could not be read when the fallback's was
 /// read as zero. Returns `None` only for an empty list.
+///
+/// `min_balance_is_estimate` marks `min_balance` as a fixed estimate made before
+/// gas estimation, not the transaction's computed fee: a funded balance below
+/// it may still pay the fee, so it is kept over an unread token, as mppx's
+/// `minBalanceIsEstimate`.
 pub(crate) async fn resolve_fee_token(
     provider: &impl Provider<tempo_alloy::TempoNetwork>,
     account: Address,
     tokens: &[Address],
     min_balance: U256,
+    min_balance_is_estimate: bool,
 ) -> Option<Address> {
     let mut funded = None;
     let mut unread = Vec::new();
@@ -116,7 +122,7 @@ pub(crate) async fn resolve_fee_token(
     let first_unread = unread.first().copied();
     match funded {
         // A short balance would fail, so an unread token beats it.
-        Some(_) if first_unread.is_some() => fallback
+        Some(_) if first_unread.is_some() && !min_balance_is_estimate => fallback
             .filter(|token| unread.contains(token))
             .or(first_unread),
         Some(funded) => Some(funded),

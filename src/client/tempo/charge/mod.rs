@@ -120,8 +120,10 @@ const DEFAULT_FEE_BUDGET: U256 = U256::from_limbs([50_000, 0, 0, 0]);
 /// (`machine_token`: a MACH charge or a MACH swapper route) pays gas in the
 /// first of OUSD, the network's default currency and pathUSD (for an access
 /// key: pathUSD, then the default currency) whose balance covers
-/// [`DEFAULT_FEE_BUDGET`], else the first held, else pathUSD. Otherwise the
-/// payer's own choice applies ([`payer_fee_token`]).
+/// [`DEFAULT_FEE_BUDGET`], else the first held (the budget is an estimate, so
+/// a balance below it may still pay), else as [`fee_token::resolve_fee_token`]
+/// falls back: pathUSD, or an unread token when pathUSD reads as zero.
+/// Otherwise the payer's own choice applies ([`payer_fee_token`]).
 ///
 /// mppx leaves the fee token unset for a sponsored charge (the fee payer
 /// picks it) and an access key (whose spending limits may not cover another
@@ -153,7 +155,7 @@ async fn resolve_fee_token(
         } else {
             fee_token::default_fee_tokens(chain_id)
         };
-        return fee_token::resolve_fee_token(provider, from, &tokens, DEFAULT_FEE_BUDGET)
+        return fee_token::resolve_fee_token(provider, from, &tokens, DEFAULT_FEE_BUDGET, true)
             .await
             .unwrap_or(currency);
     }
@@ -1665,11 +1667,6 @@ mod tests {
             mach_fee_token(&[Rpc::Balance(0), Rpc::Balance(0), Rpc::Balance(0)], false).await,
             token(PATH_USD)
         );
-        // OUSD dust below the gas budget loses to an unread pathUSD.
-        assert_eq!(
-            mach_fee_token(&[Rpc::Balance(1), Rpc::Balance(0), Rpc::Fail], false).await,
-            token(PATH_USD)
-        );
     }
 
     #[tokio::test]
@@ -1687,21 +1684,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mach_charge_prefers_unread_token_over_short_balance() {
-        use crate::protocol::methods::tempo::{DEFAULT_CURRENCY_MAINNET, OUSD};
-        // An unread OUSD beats a pathUSD fallback known to be short.
+    async fn test_mach_charge_keeps_funded_token_over_unread_token() {
+        use crate::protocol::methods::tempo::{OUSD, PATH_USD};
+        // The gas budget is an estimate, so a held balance below it may still
+        // pay: it beats an unread token.
         assert_eq!(
             mach_fee_token(&[Rpc::Fail, Rpc::Balance(0), Rpc::Balance(1)], false).await,
-            token(OUSD)
+            token(PATH_USD)
         );
-        // An unread USDC.e beats OUSD dust when pathUSD reads zero or is short.
         assert_eq!(
             mach_fee_token(&[Rpc::Balance(1), Rpc::Fail, Rpc::Balance(0)], false).await,
-            token(DEFAULT_CURRENCY_MAINNET)
+            token(OUSD)
         );
         assert_eq!(
             mach_fee_token(&[Rpc::Balance(1), Rpc::Fail, Rpc::Balance(1)], false).await,
-            token(DEFAULT_CURRENCY_MAINNET)
+            token(OUSD)
+        );
+        assert_eq!(
+            mach_fee_token(&[Rpc::Balance(1), Rpc::Balance(0), Rpc::Fail], false).await,
+            token(OUSD)
         );
     }
 

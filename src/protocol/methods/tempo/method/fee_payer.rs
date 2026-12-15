@@ -452,6 +452,7 @@ where
             fee_payer,
             &allowed_fee_tokens,
             min_balance,
+            false,
         )
         .await
         .ok_or_else(|| VerificationError::new("Fee payer policy does not allow any fee tokens"))
