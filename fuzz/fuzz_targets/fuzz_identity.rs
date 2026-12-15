@@ -38,7 +38,10 @@ fuzz_target!(|input: &str| {
         assert!(!group.is_empty());
         for requirement in group {
             let kind = requirement.attestation_type.as_bytes();
-            assert!(kind[0].is_ascii_alphabetic() || kind[0] == b'*', "{requirement:?}");
+            assert!(
+                kind[0].is_ascii_alphabetic() || kind[0] == b'*',
+                "{requirement:?}"
+            );
             if let Some(issuer) = &requirement.issuer {
                 assert!(is_issuer(issuer), "{requirement:?}");
             }
