@@ -1319,7 +1319,80 @@ async fn re_challenge_after_settled_payment_does_not_pay_again() {
     })
     .await
     .unwrap();
-    assert!(connect.connect().await.is_err());
+    let Err(error) = connect.connect().await else {
+        panic!("reconnected after the settled payment's outcome went unknown");
+    };
+    assert!(
+        error.to_string().contains("fatal error; not reconnecting"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn re_challenge_after_data_pays_again_and_keeps_the_connection() {
+    // The server serves the first (hash) payment with Data, then asks for
+    // another payment before sending the first payment's Receipt.
+    let url = spawn_server(|mut ws| {
+        Box::pin(async move {
+            send_text(&mut ws, challenge_frame()).await;
+            let first = recv_value(&mut ws).await;
+            assert_eq!(first["type"], "credential");
+            send_text(&mut ws, data_frame()).await;
+            let mut replacement = challenge_frame();
+            replacement["challenge"]["id"] = json!("replacement-id");
+            send_text(&mut ws, replacement).await;
+            let second = recv_value(&mut ws).await;
+            assert_eq!(second["type"], "credential");
+            send_text(&mut ws, receipt_frame()).await;
+
+            // The connection keeps serving requests.
+            let outbound = recv_value(&mut ws).await;
+            assert_eq!(outbound["type"], "message");
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": outbound["data"]["id"].clone(),
+                "result": "0x1234",
+            });
+            send_text(
+                &mut ws,
+                json!({ "type": "message", "data": response.to_string() }),
+            )
+            .await;
+            sleep(Duration::from_millis(100)).await;
+        })
+    })
+    .await;
+
+    let provider = LifecycleProvider::default();
+    let connect = MppWsConnect::new(url, provider.clone());
+    let mut events = connect.mpp_handle().events;
+    let frontend = connect.into_service().await.unwrap();
+
+    let mut credentials_sent = 0;
+    loop {
+        match timeout(TIMEOUT, events.recv()).await.unwrap().unwrap() {
+            MppEvent::CredentialSent => credentials_sent += 1,
+            MppEvent::Receipt(_) => break,
+            MppEvent::Error(error) => panic!("unexpected error: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(credentials_sent, 2);
+
+    let request = Request::new("eth_blockNumber", Id::Number(1), ())
+        .serialize()
+        .unwrap();
+    let response = timeout(TIMEOUT, frontend.send(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.payload.as_success().unwrap().get(), "\"0x1234\"");
+    assert_eq!(provider.pays.load(Ordering::SeqCst), 2);
+    // As before, the superseded payment is rolled back before paying again,
+    // and the Receipt commits the replacement.
+    assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.commits.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.abandons.load(Ordering::SeqCst), 0);
 }
 
 /// Waits for the next [`MppEvent::Error`] and returns its message.
