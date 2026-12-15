@@ -1431,3 +1431,208 @@ async fn test_sponsored_unbound_broadcast_read_fault_is_retryable() {
         "got: {error}"
     );
 }
+
+// ==================== Unsponsored transactions paying several challenges ====================
+
+/// Broadcast the unsponsored `tx_bytes` for `challenge_id` in `realm`, as an
+/// independent server with its own store would, and answer with its receipt
+/// carrying `logs` from `sender`. With `duplicate`, the node refuses the send
+/// as already known and the receipt lookup that follows finds the receipt.
+async fn broadcast_unsponsored_with_receipt(
+    tx_bytes: &[u8],
+    request: &ChargeRequest,
+    (challenge_id, realm): (&str, &str),
+    sender: Address,
+    logs: &[serde_json::Value],
+    duplicate: bool,
+) -> Result<B256, VerificationError> {
+    use alloy::providers::mock::Asserter;
+
+    let tx_hash = keccak256(tx_bytes);
+    let block_hash = B256::repeat_byte(0x22);
+    let logs: Vec<_> = logs
+        .iter()
+        .enumerate()
+        .map(|(index, log)| {
+            let mut log = log.clone();
+            log["blockHash"] = serde_json::json!(block_hash);
+            log["blockNumber"] = serde_json::json!("0x1");
+            log["transactionHash"] = serde_json::json!(tx_hash);
+            log["transactionIndex"] = serde_json::json!("0x0");
+            log["logIndex"] = serde_json::json!(format!("{index:#x}"));
+            log["removed"] = serde_json::json!(false);
+            log
+        })
+        .collect();
+    let currency: Address = request.currency.parse().unwrap();
+    let receipt = serde_json::json!({
+        "type": "0x76",
+        "status": "0x1",
+        "cumulativeGasUsed": "0x5208",
+        "logs": logs,
+        "logsBloom": alloy::primitives::Bloom::ZERO,
+        "transactionHash": tx_hash,
+        "transactionIndex": "0x0",
+        "blockHash": block_hash,
+        "blockNumber": "0x1",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x1",
+        "from": sender,
+        "to": currency,
+        "contractAddress": null,
+        "feePayer": sender,
+        "feeToken": currency,
+    });
+
+    // The simulation, then the send and, after a duplicate send, the
+    // receipt lookup.
+    let asserter = Asserter::new();
+    asserter.push_success(&Bytes::new());
+    if duplicate {
+        asserter.push_failure(already_known());
+    }
+    asserter.push_success(&receipt);
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+    let method = ChargeMethod::new(provider).with_store(Arc::new(crate::store::MemoryStore::new()));
+
+    let result = method
+        .broadcast_transaction(
+            &alloy::hex::encode_prefixed(tx_bytes),
+            request,
+            None,
+            CHAIN_ID,
+            challenge_id,
+            realm,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        asserter.read_q().is_empty(),
+        "all mocked RPC calls consumed"
+    );
+    result
+}
+
+/// One unsponsored transaction pays two challenges of independent servers
+/// with the same split: each its own primary transfer, but the split once.
+/// A plain split is tied to neither challenge, so neither server counts it,
+/// whichever one broadcast the transaction, as a push payment's receipt is
+/// checked. Without the other challenge's transfer, the split counts.
+#[tokio::test]
+async fn test_unsponsored_receipt_rejects_plain_split_shared_with_other_challenge() {
+    let currency = Address::repeat_byte(0x20);
+    let sender = Address::repeat_byte(0x44);
+    let split_recipient = Address::repeat_byte(0x55);
+    let primary_amount = U256::from(100u64);
+    let split_amount = U256::from(900u64);
+    // Challenge ID, realm and primary recipient of each server.
+    let servers = [
+        (
+            "challenge-first",
+            "api.example.com",
+            Address::repeat_byte(0x33),
+        ),
+        (
+            "challenge-second",
+            "other.example.com",
+            Address::repeat_byte(0x34),
+        ),
+    ];
+    let request = |recipient: Address| ChargeRequest {
+        amount: (primary_amount + split_amount).to_string(),
+        currency: format!("{currency:#x}"),
+        recipient: Some(format!("{recipient:#x}")),
+        method_details: Some(serde_json::json!({
+            "chainId": CHAIN_ID,
+            "splits": [{
+                "amount": split_amount.to_string(),
+                "recipient": format!("{split_recipient:#x}"),
+            }],
+        })),
+        ..Default::default()
+    };
+    let primary_call = |(id, realm, recipient): (&str, &str, Address)| {
+        tempo_alloy::primitives::transaction::Call {
+            to: TxKind::Call(currency),
+            value: U256::ZERO,
+            input: make_transfer_with_memo_input(
+                recipient,
+                primary_amount,
+                attribution::encode(id, realm, None),
+            ),
+        }
+    };
+    let primary_log = |(id, realm, recipient): (&str, &str, Address)| {
+        make_transfer_with_memo_log(
+            currency,
+            sender,
+            recipient,
+            primary_amount,
+            attribution::encode(id, realm, None),
+        )
+    };
+    let split_call = tempo_alloy::primitives::transaction::Call {
+        to: TxKind::Call(currency),
+        value: U256::ZERO,
+        input: make_transfer_input(split_recipient, split_amount),
+    };
+    let split_log = make_transfer_log(currency, sender, split_recipient, split_amount);
+
+    let shared_tx = encode_signed_tx(
+        vec![
+            primary_call(servers[0]),
+            primary_call(servers[1]),
+            split_call.clone(),
+        ],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    );
+    let shared_logs = [
+        primary_log(servers[0]),
+        primary_log(servers[1]),
+        split_log.clone(),
+    ];
+    // The first server's send lands; the second finds the node already
+    // holding the transaction and recovers its receipt.
+    for (server, duplicate) in [(servers[0], false), (servers[1], true)] {
+        let (id, realm, recipient) = server;
+        let error = broadcast_unsponsored_with_receipt(
+            &shared_tx,
+            &request(recipient),
+            (id, realm),
+            sender,
+            &shared_logs,
+            duplicate,
+        )
+        .await
+        .expect_err("a plain split shared with another challenge must not count");
+        assert_eq!(
+            error.message, "Payment verification failed: memo is not bound to this challenge.",
+            "{id}"
+        );
+        assert_eq!(
+            error.code,
+            Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+            "{id}"
+        );
+    }
+
+    let (id, realm, recipient) = servers[0];
+    let own_tx = encode_signed_tx(
+        vec![primary_call(servers[0]), split_call],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    );
+    let own_hash = broadcast_unsponsored_with_receipt(
+        &own_tx,
+        &request(recipient),
+        (id, realm),
+        sender,
+        &[primary_log(servers[0]), split_log],
+        false,
+    )
+    .await
+    .expect("a plain split counts when no other challenge is paid");
+    assert_eq!(own_hash, keccak256(&own_tx));
+}

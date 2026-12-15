@@ -20,10 +20,11 @@ use super::fee_payer::FeePayerPolicy;
 use super::matching::{match_transfers, TransferSource};
 use super::memo::{
     assert_challenge_bound_memo, assert_challenge_bound_memos, challenge_bound_memo_error,
-    is_challenge_bound_memo, reject_unbound_attribution,
+    is_challenge_bound_memo, reject_unbound_attribution, ChallengeBinding,
 };
 use super::receipt_logs::{
-    match_receipt_transfer_logs_with_settlement, MatchedTransferLog, ReceiptSenderPolicy,
+    match_receipt_transfer_logs_with_settlement, reject_unbound_logs_paying_other_challenge,
+    MatchedTransferLog, ReceiptSenderPolicy,
 };
 use super::{ensure_challenge_not_expired, ChargeMethod};
 
@@ -1077,6 +1078,16 @@ where
             )?;
             if !bound_memo_optional(charge, digest) {
                 assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+                // A transaction the server doesn't co-sign may hold calls
+                // beyond the expected transfers, so it may pay other
+                // challenges too, and a plain split matched here could count
+                // for them as well: check it as a push receipt is checked.
+                reject_unbound_logs_paying_other_challenge(
+                    receipt.logs(),
+                    currency,
+                    &matched_logs,
+                    &ChallengeBinding::new(challenge_id, realm),
+                )?;
             } else if submitted_elsewhere {
                 // Only this server's own broadcast ties a transfer without
                 // attribution to this Challenge. Another server with its own

@@ -150,9 +150,55 @@ pub(super) fn match_push_receipt_transfers(
     )
     .map_err(replayed)?;
 
-    let unbound_match = matched
-        .iter()
-        .any(|transfer| !transfer.memo.is_some_and(|memo| binding.is_bound(&memo)));
+    reject_unbound_match_paying_other_challenge(
+        &effects,
+        matched.iter().map(|transfer| transfer.memo.as_ref()),
+        currency,
+        binding,
+    )?;
+
+    Ok(matched)
+}
+
+/// Apply [`match_push_receipt_transfers`]' rule for transfers without this
+/// challenge's attribution memo to the transfers a pull payment's receipt
+/// matched: such a transfer counts only when the transaction pays no other
+/// challenge.
+///
+/// The receipt is settled, so a failure is a replayed credential.
+pub(super) fn reject_unbound_logs_paying_other_challenge(
+    logs: &[Log],
+    currency: Address,
+    matched_logs: &[MatchedTransferLog],
+    binding: &ChallengeBinding,
+) -> Result<(), VerificationError> {
+    reject_unbound_match_paying_other_challenge(
+        &receipt_transfer_effects(logs),
+        matched_logs.iter().map(|log| match log {
+            MatchedTransferLog::Transfer => None,
+            MatchedTransferLog::Memo(memo) => Some(memo),
+        }),
+        currency,
+        binding,
+    )
+}
+
+/// Reject the matched transfers, given by their memos, when one carries no
+/// attribution memo bound to the challenge `binding` names and `effects`, the
+/// transaction's transfers, pay another challenge in `currency`.
+///
+/// A transfer without this challenge's attribution memo (a plain split) is
+/// not tied to it, so another challenge paid in the same transaction could
+/// count it too.
+fn reject_unbound_match_paying_other_challenge<'a>(
+    effects: &[TransferEffect],
+    matched_memos: impl IntoIterator<Item = Option<&'a [u8; 32]>>,
+    currency: Address,
+    binding: &ChallengeBinding,
+) -> Result<(), VerificationError> {
+    let unbound_match = matched_memos
+        .into_iter()
+        .any(|memo| !memo.is_some_and(|memo| binding.is_bound(memo)));
     let pays_other_challenge = effects.iter().any(|effect| {
         effect.token == currency
             && effect
@@ -160,10 +206,11 @@ pub(super) fn match_push_receipt_transfers(
                 .is_some_and(|memo| attribution::is_mpp_memo(&memo) && !binding.is_bound(&memo))
     });
     if unbound_match && pays_other_challenge {
-        return Err(replayed(challenge_bound_memo_error()));
+        return Err(VerificationError::credential_replayed(
+            challenge_bound_memo_error().message,
+        ));
     }
-
-    Ok(matched)
+    Ok(())
 }
 
 /// Verify that all expected transfers are present in the receipt logs.
