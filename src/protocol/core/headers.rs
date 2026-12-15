@@ -290,6 +290,23 @@ fn is_valid_method_name(value: &str) -> bool {
     super::types::is_valid_method_id(value)
 }
 
+/// Validate that a header `request` is unpadded base64url, as mppx requires.
+///
+/// Only the `WWW-Authenticate` form is strict: credential echoes and JSON
+/// (MCP) Challenges still accept padding, as in mppx.
+fn validate_header_request(request_b64: &str) -> Result<()> {
+    if request_b64
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(MppError::invalid_challenge_reason(
+            "Invalid request encoding: expected unpadded base64url",
+        ))
+    }
+}
+
 /// Validate that a `request` parameter is a base64url-encoded JSON object.
 fn validate_request(request_b64: &str) -> Result<()> {
     let request_bytes = base64url_decode(request_b64)?;
@@ -481,7 +498,9 @@ fn read_challenge_flagged(tokens: &mut Tokenizer<'_>) -> Result<(PaymentChalleng
     }
     let method = MethodName::new(method_raw);
     let intent = IntentName::from_wire(require_param!(params, "intent"));
-    let request = Base64UrlJson::from_raw(require_param!(params, "request"));
+    let request_raw = require_param!(params, "request");
+    validate_header_request(request_raw)?;
+    let request = Base64UrlJson::from_raw(request_raw);
     let digest = params.get("digest").cloned();
     let expires = params.get("expires").cloned();
     let opaque = params.get("opaque").map(Base64UrlJson::from_raw);
@@ -693,7 +712,7 @@ fn decode_latin1(value: &[u8]) -> Cow<'_, str> {
 ///
 /// Returns an error for challenges that [`parse_www_authenticate`] would
 /// reject: an empty `id`, an invalid method or intent name, a `request` that
-/// is not a base64url-encoded JSON object, or a malformed `expires`, `digest`
+/// is not an unpadded base64url-encoded JSON object, or a malformed `expires`, `digest`
 /// or `opaque`. Quoted values containing CR or LF are rejected too.
 pub fn format_www_authenticate(challenge: &PaymentChallenge) -> Result<String> {
     // A parsed legacy-escaped Challenge would be sent on with values its
@@ -710,6 +729,7 @@ pub fn format_www_authenticate(challenge: &PaymentChallenge) -> Result<String> {
             challenge.method
         )));
     }
+    validate_header_request(challenge.request.raw())?;
     validate_challenge_fields(
         &challenge.id,
         challenge.intent.as_str(),
@@ -2178,29 +2198,35 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_www_authenticate_accepts_standard_base64_request() {
-        // Reproduces real-world interop issue: server sends the `request`
-        // field as standard base64 ('+', '/', '=' padding) instead of
-        // base64url (no padding). The parser should accept both variants,
-        // matching the mppx TypeScript SDK behavior.
-        use base64::engine::general_purpose::STANDARD;
-        use base64::Engine as _;
-
-        let payload = r#"{"amount":"94","currency":"0x20c000000000000000000000b9537d11c60e8b50","methodDetails":{"chainId":4217},"recipient":"0x8A739f3A6f40194C0128904bC387e63d9C0577A4"}"#;
-        let request_b64 = STANDARD.encode(payload.as_bytes());
-        // Verify it has padding
-        assert!(request_b64.ends_with('='));
+    fn test_parse_www_authenticate_rejects_padded_or_standard_base64_request() {
+        // Unpadded base64url of {"amount":"9","memo":"??>"} contains `_`, so its
+        // standard-alphabet form differs only by `/` and still decodes to JSON.
+        let unpadded = "eyJhbW91bnQiOiI5IiwibWVtbyI6Ij8_PiJ9";
+        let standard = unpadded.replace('_', "/");
+        let padded = "eyJhbW91bnQiOiI5In0=";
+        for request_b64 in [standard.as_str(), padded, "eyJhbW91bnQiOiI5In0=="] {
+            let header = format!(
+                r#"Payment id="test-123", realm="api.example.com", method="tempo", intent="charge", request="{request_b64}""#,
+            );
+            let error = parse_www_authenticate(&header).unwrap_err().to_string();
+            assert!(
+                error.contains("Invalid request encoding"),
+                "{request_b64}: {error}"
+            );
+        }
 
         let header = format!(
-            r#"Payment id="test-123", realm="mpp-hosting", method="tempo", intent="charge", request="{request_b64}", description="VPS provisioning", expires="2026-03-24T21:20:34Z""#,
+            r#"Payment id="test-123", realm="api.example.com", method="tempo", intent="charge", request="{unpadded}""#,
         );
-        let challenge = parse_www_authenticate(&header).unwrap();
-        assert_eq!(challenge.id, "test-123");
-        assert_eq!(challenge.method.to_string(), "tempo");
-        assert_eq!(challenge.intent.to_string(), "charge");
+        assert!(parse_www_authenticate(&header).is_ok());
+    }
 
-        let decoded: serde_json::Value = challenge.request.decode().unwrap();
-        assert_eq!(decoded["amount"], "94");
+    #[test]
+    fn test_format_www_authenticate_rejects_padded_request() {
+        let mut challenge = test_challenge();
+        challenge.request = Base64UrlJson::from_raw("eyJhbW91bnQiOiI5In0=");
+        let error = format_www_authenticate(&challenge).unwrap_err().to_string();
+        assert!(error.contains("Invalid request encoding"), "{error}");
     }
 
     #[test]

@@ -13,13 +13,14 @@
 use libfuzzer_sys::fuzz_target;
 use mpp::{format_www_authenticate, parse_www_authenticate};
 use mpp_fuzz::{
-    assert_same, has_formattable_header, has_quoted_text_values, is_header_safe, is_well_formed,
-    read_back, wire_header, ChallengeInput,
+    assert_same, has_formattable_header, has_header_request, has_quoted_text_values,
+    is_header_safe, is_well_formed, read_back, wire_header, ChallengeInput,
 };
 
 fuzz_target!(|input: ChallengeInput| {
     let mut challenge = input.build();
     let formattable = is_well_formed(&challenge)
+        && has_header_request(&challenge)
         && has_formattable_header(challenge.header.as_deref())
         && has_quoted_text_values(&challenge);
 

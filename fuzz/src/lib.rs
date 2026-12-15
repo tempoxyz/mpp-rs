@@ -140,8 +140,8 @@ impl JsonObject {
 }
 
 /// The `request` auth-param: canonical (what `Base64UrlJson::from_value`
-/// emits) or the same JSON in the padded standard alphabet, which the parser
-/// also accepts.
+/// emits) or the same JSON in the padded standard alphabet, which JSON (MCP)
+/// Challenges and credential echoes accept but `WWW-Authenticate` rejects.
 #[derive(Debug, Clone, Arbitrary)]
 pub enum RequestInput {
     Canonical(JsonObject),
@@ -531,4 +531,14 @@ mod tests {
             );
         }
     }
+}
+
+/// Whether a challenge's `request` is unpadded base64url, which
+/// `WWW-Authenticate` requires.
+pub fn has_header_request(challenge: &PaymentChallenge) -> bool {
+    challenge
+        .request
+        .raw()
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
