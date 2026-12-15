@@ -517,12 +517,9 @@ fn test_server_memo_does_not_disable_challenge_binding() {
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let amount = U256::from(100);
-    for (memo, should_accept) in [
-        (
-            attribution::encode("challenge-123", "api.example.com", None),
-            true,
-        ),
-        ([0xab; 32], false),
+    for memo in [
+        attribution::encode("challenge-123", "api.example.com", None),
+        [0xab; 32],
     ] {
         let tx_bytes = encode_signed_tx(
             vec![tempo_alloy::primitives::transaction::Call {
@@ -549,7 +546,7 @@ fn test_server_memo_does_not_disable_challenge_binding() {
             "api.example.com",
             None,
         );
-        assert_eq!(result.is_ok(), should_accept);
+        assert!(result.is_err());
     }
 }
 
@@ -972,9 +969,7 @@ fn test_policy_override_adjusts_fee_payer_gas_limit() {
         .expect("override should raise ceiling above default");
 }
 
-/// An unsponsored pull for a request with a server memo is matched as the
-/// mppx server matches it: the server memo is not required, and some matched
-/// transfer must carry this Challenge's attribution memo, a split included.
+/// A split can carry attribution, but cannot replace the requested primary memo.
 #[test]
 fn test_server_memo_unsponsored_pull_needs_challenge_attribution() {
     let provider =
@@ -1000,8 +995,8 @@ fn test_server_memo_unsponsored_pull_needs_challenge_attribution() {
     for (primary, split_memo, should_accept) in [
         (Some([0xab; 32]), None, false),
         (Some([0xab; 32]), Some(bound), true),
-        (Some(bound), None, true),
-        (None, Some(bound), true),
+        (Some(bound), None, false),
+        (None, Some(bound), false),
         (Some([0xab; 32]), Some(other), false),
         (Some(bound), Some(other), false),
     ] {
@@ -1040,11 +1035,11 @@ fn test_server_memo_unsponsored_pull_needs_challenge_attribution() {
     }
 }
 
-/// A sponsored pull for a request with a server memo, for a Challenge
+/// A sponsored pull without a requested memo, for a Challenge
 /// without a body digest, needs no attribution memo, as in the mppx server;
 /// its matched transfers still carry no other Challenge's attribution.
 #[test]
-fn test_server_memo_sponsored_pull_rejects_only_other_attribution() {
+fn test_sponsored_pull_without_requested_memo_rejects_other_attribution() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
@@ -1101,9 +1096,9 @@ fn test_server_memo_sponsored_pull_rejects_only_other_attribution() {
 }
 
 /// The attribution memo is optional only for a sponsored request with a
-/// server memo and a Challenge without a body digest.
+/// Challenge without a body digest.
 #[test]
-fn test_bound_memo_optional_needs_fee_payer_server_memo_and_no_digest() {
+fn test_bound_memo_optional_needs_fee_payer_and_no_digest() {
     let memo = alloy::hex::encode_prefixed([0xab; 32]);
     let request = |details: serde_json::Value| ChargeRequest {
         amount: "100".into(),
@@ -1124,15 +1119,10 @@ fn test_bound_memo_optional_needs_fee_payer_server_memo_and_no_digest() {
         Some("sha-256=:abc=:")
     ));
     assert!(!optional(serde_json::json!({ "memo": memo }), None));
-    assert!(!optional(serde_json::json!({ "feePayer": true }), None));
-    // An empty memo is a server memo, as everywhere it is read.
-    assert!(optional(
-        serde_json::json!({ "feePayer": true, "memo": "" }),
-        None
-    ));
+    assert!(optional(serde_json::json!({ "feePayer": true }), None));
     assert!(!optional(
-        serde_json::json!({ "feePayer": true, "memo": null }),
-        None
+        serde_json::json!({ "feePayer": true }),
+        Some("sha-256=:abc=:")
     ));
 }
 
@@ -1218,13 +1208,9 @@ fn test_stock_client_server_memo_transaction_meets_the_verifier() {
     }
 }
 
-/// An older mpp-rs client paid a server-memo Challenge with the Challenge's
-/// attribution memo (with its client ID) in place of the server memo. The
-/// verifier keeps accepting that transaction, sponsored or not and with or
-/// without a body digest, as the mppx server does: it ignores the server
-/// memo and accepts this Challenge's attribution on the primary transfer.
+/// Attribution cannot substitute for the memo the request sets.
 #[test]
-fn test_older_client_attribution_memo_pays_a_server_memo_charge() {
+fn test_older_client_attribution_memo_does_not_replace_server_memo() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
@@ -1272,7 +1258,7 @@ fn test_older_client_attribution_memo_pays_a_server_memo_charge() {
             },
         );
         assert!(
-            result.is_ok(),
+            result.is_err(),
             "sponsored {sponsored}, digest {digest:?}: {result:?}"
         );
         if !sponsored {
@@ -1284,7 +1270,7 @@ fn test_older_client_attribution_memo_pays_a_server_memo_charge() {
                 "api.example.com",
                 digest,
             );
-            assert!(result.is_ok(), "digest {digest:?}: {result:?}");
+            assert!(result.is_err(), "digest {digest:?}: {result:?}");
         }
     }
 }

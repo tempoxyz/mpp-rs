@@ -34,7 +34,7 @@ enum Scheme {
     Canonical,
     Lower,
     UpperTwoSpaces,
-    MixedTab,
+    MixedThreeSpaces,
 }
 
 impl Scheme {
@@ -43,7 +43,7 @@ impl Scheme {
             Self::Canonical => "Payment ",
             Self::Lower => "payment ",
             Self::UpperTwoSpaces => "PAYMENT  ",
-            Self::MixedTab => "pAyMeNt\t",
+            Self::MixedThreeSpaces => "pAyMeNt   ",
         }
     }
 }

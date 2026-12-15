@@ -550,7 +550,9 @@ async fn run_translator<P, V>(
         let frontend_open = handshake_complete && !payment_in_flight;
         let can_flush = frontend_open && !pending_outbound.is_empty();
         let receipt_deadline_armed = receipt_deadline_state.is_armed();
-
+        // Progress allows a long-lived stream, not an unbounded socket write.
+        // Keep a separate write budget without arming the idle Receipt timer.
+        let bound_write = payment_awaiting_receipt.is_some();
         select! {
             biased;
 
@@ -563,7 +565,8 @@ async fn run_translator<P, V>(
                 let sent = until_receipt_deadline(
                     send_jsonrpc(&mut socket, rpc),
                     receipt_deadline.as_mut(),
-                    receipt_deadline_armed,
+                    bound_write,
+                    (!receipt_deadline_armed).then_some(handshake_timeout),
                 ).await;
                 match sent {
                     Some(Ok(())) => {}
@@ -606,6 +609,7 @@ async fn run_translator<P, V>(
                             send_credential(&mut socket, payment.credential(), &events_tx, false),
                             receipt_deadline.as_mut(),
                             true,
+                            None,
                         ).await;
                         match sent {
                             Some(Ok(())) => {}
@@ -656,7 +660,8 @@ async fn run_translator<P, V>(
                         let sent = until_receipt_deadline(
                             send_credential(&mut socket, &cred, &events_tx, true),
                             receipt_deadline.as_mut(),
-                            receipt_deadline_armed,
+                            bound_write,
+                            (!receipt_deadline_armed).then_some(handshake_timeout),
                         ).await;
                         match sent {
                             Some(Ok(())) => {}
@@ -702,7 +707,8 @@ async fn run_translator<P, V>(
                 let sent = until_receipt_deadline(
                     socket.send(Message::Ping(Default::default())),
                     receipt_deadline.as_mut(),
-                    receipt_deadline_armed,
+                    bound_write,
+                    (!receipt_deadline_armed).then_some(handshake_timeout),
                 ).await;
                 match sent {
                     Some(Ok(())) => {}
@@ -863,9 +869,14 @@ async fn run_translator<P, V>(
 /// deadline fired first.
 async fn until_receipt_deadline<F: Future>(
     write: F,
-    deadline: Pin<&mut Sleep>,
+    mut deadline: Pin<&mut Sleep>,
     armed: bool,
+    write_budget: Option<Duration>,
 ) -> Option<F::Output> {
+    // Start a fresh budget only when writing, not while waiting for a frame.
+    if let Some(budget) = write_budget.filter(|_| armed) {
+        deadline.as_mut().reset(Instant::now() + budget);
+    }
     select! {
         biased;
         out = write => Some(out),
@@ -1125,6 +1136,20 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
                         .into(),
                 ));
                 return Err(TerminationReason::Fatal);
+            }
+
+            // Respect the same provider preferences as the application connector.
+            if let Some(accept) = payment_provider.accept_payment_header() {
+                if let Ok(entries) = mpp::accept_payment::parse(&accept) {
+                    if mpp::accept_payment::select(std::slice::from_ref(&parsed), &entries)
+                        .is_none()
+                    {
+                        let _ = events_tx.send(MppEvent::Error(
+                            "Accept-Payment excludes this challenge".into(),
+                        ));
+                        return Err(TerminationReason::Fatal);
+                    }
+                }
             }
 
             // Skip `pay()` if the provider doesn't support (method, intent).

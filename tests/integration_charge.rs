@@ -2330,7 +2330,7 @@ async fn test_unbound_memo_rejected_without_moving_funds() {
 }
 
 #[tokio::test]
-async fn test_sponsored_unbound_memo_rejected_without_moving_funds() {
+async fn test_sponsored_pull_rejects_foreign_attribution_and_accepts_optional_memos() {
     assert_unbound_memo_rejected_without_moving_funds(true).await;
 }
 
@@ -2363,8 +2363,6 @@ async fn assert_unbound_memo_rejected_without_moving_funds(sponsored: bool) {
     let currency: Address = request.currency.parse().unwrap();
     assert_eq!(currency, PATH_USD);
     let gas_price = provider.get_gas_price().await.unwrap();
-    let payer_before = tip20_balance(&provider, payer.address()).await;
-    let merchant_before = tip20_balance(&provider, merchant.address()).await;
     let cases = [
         (
             "wrong challenge",
@@ -2384,8 +2382,10 @@ async fn assert_unbound_memo_rejected_without_moving_funds(sponsored: bool) {
             )),
             false,
         ),
-        ("non-MPP memo", Some([0xab; 32]), false),
-        ("plain transfer", None, false),
+        // A sponsored pull without a body digest can omit attribution.
+        // A memo naming another Challenge or realm still fails above.
+        ("non-MPP memo", Some([0xab; 32]), sponsored),
+        ("plain transfer", None, sponsored),
         (
             "valid memo",
             Some(attribution::encode(&challenge.id, &challenge.realm, None)),
@@ -2393,6 +2393,8 @@ async fn assert_unbound_memo_rejected_without_moving_funds(sponsored: bool) {
         ),
     ];
     for (name, memo, valid) in cases {
+        let payer_before = tip20_balance(&provider, payer.address()).await;
+        let merchant_before = tip20_balance(&provider, merchant.address()).await;
         let input = match memo {
             Some(memo) => {
                 ITIP20::transferWithMemoCall::new((merchant.address(), amount, memo.into()))

@@ -204,9 +204,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // Snapshot any caller-set Accept-Payment header before injection.
         let caller_accept = request
             .headers()
-            .get(ACCEPT_PAYMENT_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
+            .get_all(ACCEPT_PAYMENT_HEADER)
+            .iter()
+            .map(|v| v.to_str().ok())
+            .collect::<Option<Vec<_>>>()
+            .filter(|fields| !fields.is_empty())
+            .map(|fields| fields.join(", "));
         let payment_allowed = !matches!(self.policy, AcceptPaymentPolicy::Disabled)
             && if request.headers().contains_key(ACCEPT_PAYMENT_HEADER) {
                 caller_accept.as_deref().is_some_and(|value| {
@@ -221,7 +224,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // Inject only if the caller didn't set their own header AND the
         // policy permits it. Caller-set headers are never overwritten.
         let mut injected = false;
-        if caller_accept.is_none() && self.policy.allows(request.url()) {
+        if !request.headers().contains_key(ACCEPT_PAYMENT_HEADER)
+            && self.policy.allows(request.url())
+        {
             if let Some(value) = provider_accept
                 .as_deref()
                 .and_then(|header| HeaderValue::from_str(header).ok())
@@ -790,6 +795,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             let receipt = paid_receipt(&resp, &challenge, &credential);
             let session_receipt_valid = !session || receipt.is_some();
             if status.is_success() {
+                #[cfg(feature = "forward-proxy")]
+                bind_stream(&mut resp, &challenge, &credential);
                 let amount = self.charged(&payment_context, &challenge, receipt.as_ref(), session);
                 let funding_currency = self.provider.funding_currency(&challenge);
                 self.events
@@ -1045,7 +1052,11 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 .map(Prepaid::Unpaid)
                 .map_err(FlowError::Send);
         }
+        #[cfg(feature = "forward-proxy")]
+        let mut resp = resp;
         if status.is_success() {
+            #[cfg(feature = "forward-proxy")]
+            bind_stream(&mut resp, &challenge, &credential);
             let receipt = paid_receipt(&resp, &challenge, &credential);
             let session = challenge.intent.as_str() == "session";
             let amount = self.charged(context, &challenge, receipt.as_ref(), session);
@@ -1156,6 +1167,34 @@ pub fn is_cross_realm_proof_with_trust(
     binds_realm
         && !requested_host.is_some_and(|host| challenge.realm.eq_ignore_ascii_case(&host))
         && trusted_realm != Some(challenge.realm.as_str())
+}
+
+/// Bind event handling to the payment that produced this response.
+#[cfg(feature = "forward-proxy")]
+#[derive(Clone)]
+pub(super) enum PaidStream {
+    TempoSession(String),
+    Other(String, String),
+}
+
+#[cfg(feature = "forward-proxy")]
+fn bind_stream(
+    response: &mut Response,
+    challenge: &PaymentChallenge,
+    credential: &PaymentCredential,
+) {
+    if challenge.method.as_str() == "tempo" && challenge.intent.as_str() == "session" {
+        if let Some(channel) = credential.payload.get("channelId").and_then(|v| v.as_str()) {
+            response
+                .extensions_mut()
+                .insert(PaidStream::TempoSession(channel.to_owned()));
+        }
+    } else {
+        response.extensions_mut().insert(PaidStream::Other(
+            challenge.method.as_str().to_owned(),
+            challenge.intent.as_str().to_owned(),
+        ));
+    }
 }
 
 /// The receipt answering a session `credential`, when the response carries a valid one.

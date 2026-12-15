@@ -11,6 +11,7 @@ use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ErrorCode, VerificationError};
 
 use super::super::{zone, TempoChargeExt, METHOD_NAME};
+use super::hash_credential::ensure_no_server_memo;
 use super::memo::assert_challenge_bound_memos;
 use super::ChargeMethod;
 
@@ -174,6 +175,10 @@ where
                 "Payment verification failed: Zone credentials do not support split payments.",
             ));
         }
+        // A withdrawal's memo binds it to this challenge, so it can't carry
+        // the server's memo: refuse, as the client never pays such a
+        // challenge from a Zone.
+        ensure_no_server_memo(charge, challenge, "Zone")?;
 
         let recipient = charge.recipient_address().map_err(|e| {
             VerificationError::new(format!("Invalid recipient address in request: {e}"))

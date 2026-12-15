@@ -50,18 +50,20 @@ pub(super) fn parse_hash_credential_source(
 /// A server memo is shared by every payer of a route, so it can't bind a
 /// pushed transfer to the client that claims it. Reads the signed
 /// Challenge's request as well as the one being verified, which can differ.
-fn ensure_no_server_memo(
+/// `kind` names the refused credential in the error.
+pub(super) fn ensure_no_server_memo(
     charge: &ChargeRequest,
     challenge: &ChallengeEcho,
+    kind: &str,
 ) -> Result<(), VerificationError> {
     let signed = challenge.request.decode_value().ok();
     let signed_details = signed
         .as_ref()
         .and_then(|request| request.get("methodDetails"));
     if sets_server_memo(charge.method_details.as_ref()) || sets_server_memo(signed_details) {
-        return Err(VerificationError::new(
-            "Hash credentials are not supported for a challenge with a memo.",
-        ));
+        return Err(VerificationError::new(format!(
+            "{kind} credentials are not supported for a challenge with a memo."
+        )));
     }
     Ok(())
 }
@@ -116,7 +118,7 @@ where
         challenge: &ChallengeEcho,
         reserve: bool,
     ) -> Result<(Receipt, Option<Address>), VerificationError> {
-        ensure_no_server_memo(charge, challenge)?;
+        ensure_no_server_memo(charge, challenge, "Hash")?;
         ensure_not_fee_sponsored(charge, challenge)?;
 
         // Validate the source before reserving the hash.
