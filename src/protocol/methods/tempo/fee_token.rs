@@ -90,8 +90,8 @@ pub(crate) async fn balance_of(
 ///
 /// `min_balance_is_estimate` marks `min_balance` as a fixed estimate made before
 /// gas estimation, not the transaction's computed fee: a funded balance below
-/// it may still pay the fee, so it is kept over an unread token other than the
-/// fallback, as mppx's `minBalanceIsEstimate`.
+/// it may still pay the fee, so the largest one is kept over an unread token
+/// other than the fallback, as mppx's `minBalanceIsEstimate`.
 pub(crate) async fn resolve_fee_token(
     provider: &impl Provider<tempo_alloy::TempoNetwork>,
     account: Address,
@@ -100,6 +100,8 @@ pub(crate) async fn resolve_fee_token(
     min_balance_is_estimate: bool,
 ) -> Option<Address> {
     let mut funded = None;
+    // The largest funded balance below an estimated budget: the likeliest to pay.
+    let mut largest: Option<(Address, U256)> = None;
     let mut unread = Vec::new();
     let mut empty = Vec::new();
     for &token in tokens {
@@ -115,11 +117,19 @@ pub(crate) async fn resolve_fee_token(
             return Some(token);
         }
         funded.get_or_insert(token);
+        if largest.is_none_or(|(_, most)| balance > most) {
+            largest = Some((token, balance));
+        }
     }
     let fallback = fallback_fee_token(tokens);
     // A fallback read as empty would fail, so a short or unread token beats it.
     let usable = fallback.filter(|token| !empty.contains(token));
     let first_unread = unread.first().copied();
+    let funded = if min_balance_is_estimate {
+        largest.map(|(token, _)| token).or(funded)
+    } else {
+        funded
+    };
     match funded {
         // A short balance would fail, so an unread token beats it, except that
         // an estimated budget keeps the funded token over any but the fallback.
