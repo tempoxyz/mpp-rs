@@ -40,13 +40,81 @@ MPP has official SDKs in multiple languages:
 
 ## Install
 
+The default build only selects reqwest's TLS backend. Turn on the [features](#feature-flags) for what you build:
+
 ```bash
-cargo add mpp
+# Axum server that charges with Tempo
+cargo add mpp --features tempo,server,axum
+cargo add axum serde_json
+cargo add tokio --features full
+
+# Client that pays Tempo charges
+cargo add mpp --features tempo,client
+cargo add reqwest
+cargo add tokio --features full
+
+# Both sides in one crate
+cargo add mpp --features tempo,client,server,axum
 ```
+
+The `tempo` feature pulls in [Alloy](https://github.com/alloy-rs/alloy), so the first build compiles several hundred crates and can take a few minutes.
 
 ## Quick Start
 
-### Server (Tempo)
+### Server (Axum + Tempo)
+
+Features: `tempo,server,axum`. The server signs Challenges with `MPP_SECRET_KEY`, which must be at least 32 bytes:
+
+```bash
+export MPP_SECRET_KEY=$(openssl rand -hex 32)
+```
+
+```rust
+use axum::{routing::get, Json, Router};
+use mpp::server::axum::{ChargeConfig, MppCharge, WithReceipt};
+use mpp::server::{tempo, Mpp, TempoConfig};
+
+struct OneCent;
+impl ChargeConfig for OneCent {
+    fn amount() -> &'static str { "0.01" }
+}
+
+// MppCharge answers 402 with a Challenge until the request carries a valid
+// Credential. WithReceipt adds the Payment-Receipt header to the response.
+async fn fortune(charge: MppCharge<OneCent>) -> WithReceipt<Json<serde_json::Value>> {
+    WithReceipt {
+        receipt: charge.receipt,
+        body: Json(serde_json::json!({ "fortune": "A good time to finish up old tasks." })),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // On the Moderato testnet, the server offers OUSD, then pathUSD.
+    // Without .rpc_url(...), it charges on Tempo mainnet: OUSD, then USDC.e.
+    let mpp = Mpp::create(
+        tempo(TempoConfig {
+            recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+        })
+        .rpc_url("https://rpc.moderato.tempo.xyz"),
+    )?;
+
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/v1/fortune", get(fortune))
+        .with_state(mpp);
+
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+```
+
+The extractors read the `Mpp` from the router state. If your router has its own state type, keep an `Arc<dyn ChargeChallenger>` in it and implement `FromRef<YourState>` for `Arc<dyn ChargeChallenger>`.
+
+### Server (Tempo, without a framework)
+
+Features: `tempo,server`. `charge` issues Challenges and `verify_charge` checks a Credential, for servers that build their own `402` responses:
 
 ```rust
 use mpp::server::{Mpp, tempo, TempoConfig};
@@ -55,11 +123,17 @@ let mpp = Mpp::create(tempo(TempoConfig {
     recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
 }))?;
 
+// No Authorization header: answer 402 with one WWW-Authenticate header per Challenge.
 let challenges = mpp.charge("1")?; // OUSD, then USDC.e on mainnet
+
+// Authorization: Payment ... header present: verify it for the same amount.
+let credential = mpp::parse_authorization(authorization_header)?;
 let receipt = mpp.verify_charge(&credential, "1").await?;
 ```
 
 ### Server (Stripe)
+
+Features: `stripe,server`.
 
 ```rust
 use mpp::server::{Mpp, stripe, StripeConfig};
@@ -88,22 +162,61 @@ let mpp = Mpp::create(tempo(config).requires_auth(true))?;
 
 ### Client (Tempo)
 
+Features: `tempo,client`. `send_with_payment` answers a `402` by paying one of its Challenges and retrying the request:
+
+```rust
+use mpp::client::{Fetch, ReceiptExt, TempoProvider};
+use mpp::PrivateKeySigner;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A hex private key, with or without 0x.
+    let signer: PrivateKeySigner = std::env::var("PRIVATE_KEY")?.parse()?;
+    let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")?;
+
+    let resp = reqwest::Client::new()
+        .get("http://localhost:3000/v1/fortune")
+        // Explicitly authorize payment for this request.
+        .header("Accept-Payment", "tempo/charge")
+        .send_with_payment(&provider)
+        .await?;
+
+    if let Some(receipt) = resp.payment_receipt() {
+        println!("paid in transaction {}", receipt?.reference);
+    }
+    println!("{}", resp.text().await?);
+    Ok(())
+}
+```
+
+Fund the payer's address on the Moderato testnet with the [faucet](https://tempo.com/developers/docs/quickstart/faucet), or from the command line with [Foundry](https://getfoundry.sh):
+
+```bash
+cast rpc tempo_fundAddress <address> --rpc-url https://rpc.moderato.tempo.xyz
+```
+
+To pay from every request a reqwest client sends, add the `middleware` feature and `cargo add reqwest-middleware`, then wrap the client in `PaymentMiddleware`:
+
 ```rust
 use mpp::client::{PaymentMiddleware, TempoProvider};
+use mpp::PrivateKeySigner;
 use reqwest_middleware::ClientBuilder;
 
+let signer: PrivateKeySigner = std::env::var("PRIVATE_KEY")?.parse()?;
 let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")?;
 let client = ClientBuilder::new(reqwest::Client::new())
     .with(PaymentMiddleware::new(provider))
     .build();
 
-// Explicitly authorize payment for this request.
-let resp = client.get("https://mpp.dev/api/ping/paid")
+// Payment still needs Accept-Payment on each request.
+let resp = client.get("http://localhost:3000/v1/fortune")
     .header("Accept-Payment", "tempo/charge")
     .send().await?;
 ```
 
 ### Client (Stripe)
+
+Features: `stripe,client`.
 
 ```rust
 use mpp::client::{Fetch, StripeProvider};
@@ -128,6 +241,8 @@ let resp = reqwest::Client::new()
 ```
 
 ### WebSocket
+
+Features: `ws` and a payment method such as `tempo`.
 
 ```rust
 use mpp::server::ws::{WsMessage, WsResponse};

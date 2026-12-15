@@ -6,16 +6,18 @@
 //!
 //! - [`PaymentProvider`]: Trait for payment providers
 //! - [`Fetch`]: Extension trait for reqwest with `.send_with_payment()` method
+//! - [`ReceiptExt`]: Extension trait for reqwest responses with `.payment_receipt()`
 //! - [`TempoProvider`]: Tempo blockchain provider (requires `tempo`)
 //!
 //! # Example
 //!
 //! ```ignore
-//! use mpp::client::{Fetch, TempoProvider};
+//! use mpp::client::{Fetch, ReceiptExt, TempoProvider};
 //!
 //! let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")?;
 //! let resp = client.get(url).header("Accept-Payment", "tempo/charge")
 //!     .send_with_payment(&provider).await?;
+//! let receipt = resp.payment_receipt().transpose()?;
 //! ```
 
 #[cfg(feature = "client")]
@@ -43,6 +45,8 @@ mod fetch;
 pub(crate) mod flow;
 #[cfg(feature = "forward-proxy")]
 mod forward_proxy;
+#[cfg(feature = "client")]
+mod receipt;
 #[cfg(feature = "client")]
 pub mod spend;
 
@@ -77,6 +81,9 @@ pub use events::{
 
 #[cfg(feature = "client")]
 pub use fetch::PaymentExt as Fetch;
+
+#[cfg(feature = "client")]
+pub use receipt::ReceiptExt;
 
 #[cfg(feature = "forward-proxy")]
 pub use forward_proxy::ForwardProxy;

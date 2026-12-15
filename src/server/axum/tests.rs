@@ -1885,6 +1885,111 @@ mod currency_offers {
         assert_eq!(offer.realm, "billing.example.test");
     }
 
+    /// Sends `request` to a router whose state is the `Mpp` itself, with one
+    /// `MppCharge` route and one `MppChargeWithBody` route.
+    async fn serve_with_mpp_state<M, S>(
+        mpp: Mpp<M, S>,
+        request: http_types::Request<axum::body::Body>,
+    ) -> axum::response::Response
+    where
+        Mpp<M, S>: ChargeChallenger + Clone,
+    {
+        use axum::routing::{get, post};
+        use tower::ServiceExt;
+
+        async fn paid(charge: MppCharge<OneCent>) -> WithReceipt<&'static str> {
+            WithReceipt {
+                receipt: charge.receipt,
+                body: "paid",
+            }
+        }
+        async fn paid_body(_charge: MppChargeWithBody<OneCent>) -> &'static str {
+            "paid"
+        }
+
+        let app: axum::Router = axum::Router::new()
+            .route("/paid", get(paid))
+            .route("/paid-body", post(paid_body))
+            .with_state(mpp);
+        app.oneshot(request).await.unwrap()
+    }
+
+    fn header_offers(resp: &axum::response::Response) -> Vec<PaymentChallenge> {
+        parse_www_authenticate_all(
+            resp.headers()
+                .get_all(WWW_AUTHENTICATE_HEADER)
+                .iter()
+                .map(|v| v.to_str().unwrap()),
+        )
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn test_tempo_mpp_works_as_router_state() {
+        let mpp = Mpp::create(
+            tempo(TempoConfig {
+                recipient: RECIPIENT,
+            })
+            .chain_id(CHAIN_ID)
+            .secret_key("test-secret-key-at-least-32-bytes"),
+        )
+        .unwrap();
+
+        let resp = serve_with_mpp_state(
+            mpp.clone(),
+            http_types::Request::builder()
+                .uri("/paid")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(currencies_of(&header_offers(&resp)), [OUSD, USDC]);
+
+        let resp = serve_with_mpp_state(
+            mpp,
+            http_types::Request::builder()
+                .method("POST")
+                .uri("/paid-body")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(!header_offers(&resp).is_empty());
+    }
+
+    #[cfg(feature = "stripe")]
+    #[tokio::test]
+    async fn test_stripe_mpp_works_as_router_state() {
+        let mpp = Mpp::create_stripe(
+            stripe(StripeConfig {
+                secret_key: "sk_test_not_sent",
+                network_id: "internal",
+                payment_method_types: &["card"],
+                currency: "usd",
+                decimals: 2,
+            })
+            .secret_key("test-secret-key-at-least-32-bytes"),
+        )
+        .unwrap();
+
+        let resp = serve_with_mpp_state(
+            mpp,
+            http_types::Request::builder()
+                .uri("/paid")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        let offers = header_offers(&resp);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].method.as_str(), "stripe");
+    }
+
     #[tokio::test]
     async fn test_tempo_challenger_offers_mainnet_defaults() {
         let mpp = Mpp::create(

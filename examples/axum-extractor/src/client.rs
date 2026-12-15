@@ -15,8 +15,8 @@
 
 use alloy::primitives::B256;
 use alloy::providers::{Provider, ProviderBuilder};
-use mpp::client::{Fetch, TempoProvider};
-use mpp::{parse_receipt, PrivateKeySigner};
+use mpp::client::{Fetch, ReceiptExt, TempoProvider};
+use mpp::PrivateKeySigner;
 use reqwest::Client;
 use tempo_alloy::TempoNetwork;
 
@@ -75,15 +75,11 @@ async fn fetch_fortune(client: &Client, provider: &TempoProvider, url: &str) {
 
     println!("Status: {}", resp.status());
 
-    if let Some(receipt_hdr) = resp.headers().get("payment-receipt") {
-        if let Ok(receipt_str) = receipt_hdr.to_str() {
-            if let Ok(receipt) = parse_receipt(receipt_str) {
-                println!(
-                    "Payment tx: https://explore.moderato.tempo.xyz/tx/{}",
-                    receipt.reference
-                );
-            }
-        }
+    if let Some(Ok(receipt)) = resp.payment_receipt() {
+        println!(
+            "Payment tx: https://explore.moderato.tempo.xyz/tx/{}",
+            receipt.reference
+        );
     }
 
     let body: serde_json::Value = resp.json().await.expect("failed to parse response");
