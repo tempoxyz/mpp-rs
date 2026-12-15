@@ -1095,6 +1095,20 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
                 ));
                 return Err(TerminationReason::Fatal);
             }
+            // As the HTTP payment flow does (and mppx), a Challenge answering a
+            // Credential whose payment already moved funds (a Tempo push hash
+            // or Zone withdrawal) is not paid: rolling it back cannot undo the
+            // transfer and paying again would pay twice, so hand back its
+            // transaction hash to reconcile and close instead.
+            if let Some(transaction_hash) = payment_awaiting_receipt
+                .as_ref()
+                .and_then(|payment| settled_transaction_hash(payment.credential()))
+            {
+                error!("server issued a new challenge after a settled payment");
+                let err = MppError::PaymentOutcomeUnknown { transaction_hash };
+                let _ = events_tx.send(MppEvent::Error(format!("{err}; not reconnecting")));
+                return Err(TerminationReason::Fatal);
+            }
             // A fresh challenge supersedes an unacknowledged credential. The
             // server has definitively declined to acknowledge it, so undo
             // optimistic provider state before paying the replacement.
@@ -1297,6 +1311,24 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
             Err(TerminationReason::Fatal)
         }
     }
+}
+
+/// The transaction hash of a Credential whose payment settled before it was
+/// sent (a Tempo push hash or Zone withdrawal), empty when it carries none, or
+/// `None` for a Credential the provider can still roll back.
+fn settled_transaction_hash(credential: &PaymentCredential) -> Option<String> {
+    matches!(
+        credential.payload.get("type").and_then(Value::as_str),
+        Some("hash" | "zone")
+    )
+    .then(|| {
+        credential
+            .payload
+            .get("hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    })
 }
 
 /// Whether a Receipt frame's body identifies the server's acceptance of the

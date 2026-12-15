@@ -52,6 +52,9 @@ impl PaymentProvider for StubProvider {
 
 #[derive(Clone, Default)]
 struct LifecycleProvider {
+    /// Pays with a signed transaction for the server to broadcast (pull
+    /// mode) instead of the hash of one the client already broadcast.
+    pull: bool,
     pays: Arc<AtomicUsize>,
     commits: Arc<AtomicUsize>,
     rollbacks: Arc<AtomicUsize>,
@@ -65,10 +68,12 @@ impl PaymentProvider for LifecycleProvider {
 
     async fn pay(&self, ch: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
         self.pays.fetch_add(1, Ordering::SeqCst);
-        Ok(PaymentCredential::new(
-            ch.to_echo(),
-            PaymentPayload::hash("0xlifecycle"),
-        ))
+        let payload = if self.pull {
+            PaymentPayload::transaction("0xsigned")
+        } else {
+            PaymentPayload::hash("0xlifecycle")
+        };
+        Ok(PaymentCredential::new(ch.to_echo(), payload))
     }
 
     async fn commit_payment(
@@ -1238,7 +1243,11 @@ async fn re_challenge_mid_session_pays_again() {
     })
     .await;
 
-    let connect = MppWsConnect::new(url, StubProvider);
+    let provider = LifecycleProvider {
+        pull: true,
+        ..Default::default()
+    };
+    let connect = MppWsConnect::new(url, provider.clone());
     let mut handle = connect.mpp_handle();
     let _conn = connect.connect().await.unwrap();
 
@@ -1256,6 +1265,61 @@ async fn re_challenge_mid_session_pays_again() {
     }
     assert_eq!(challenges, 2, "expected two challenges");
     assert_eq!(credentials_sent, 2, "expected two credentials sent");
+    assert_eq!(provider.pays.load(Ordering::SeqCst), 2);
+    // The superseded credential's payment is rolled back before paying again.
+    assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn re_challenge_after_settled_payment_does_not_pay_again() {
+    // The first credential carries the hash of a transaction the client
+    // already broadcast. A new challenge before its receipt must not be paid.
+    let (second_frame_tx, second_frame_rx) = oneshot::channel();
+    let url = spawn_server(|mut ws| {
+        Box::pin(async move {
+            send_text(&mut ws, challenge_frame()).await;
+            let first = recv_value(&mut ws).await;
+            assert_eq!(first["type"], "credential");
+            let mut replacement = challenge_frame();
+            replacement["challenge"]["id"] = json!("replacement-id");
+            send_text(&mut ws, replacement).await;
+            // The client closes instead of sending a second credential.
+            let next = timeout(TIMEOUT, ws.next()).await.unwrap();
+            let _ = second_frame_tx.send(match next {
+                Some(Ok(Message::Text(text))) => Some(text.to_string()),
+                _ => None,
+            });
+        })
+    })
+    .await;
+
+    let provider = LifecycleProvider::default();
+    let connect = MppWsConnect::new(url, provider.clone());
+    let mut events = connect.mpp_handle().events;
+    let _connection = connect.connect().await.unwrap();
+
+    let error = next_error(&mut events).await;
+    assert!(error.contains("outcome unknown"), "{error}");
+    assert!(error.contains("0xlifecycle"), "{error}");
+    assert_eq!(
+        timeout(TIMEOUT, second_frame_rx).await.unwrap().unwrap(),
+        None,
+        "no second credential is sent"
+    );
+    assert_eq!(provider.pays.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.commits.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 0);
+
+    // The settled payment's outcome is unknown, so it is abandoned, not
+    // rolled back, and the transport refuses to reconnect.
+    timeout(TIMEOUT, async {
+        while provider.abandons.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(connect.connect().await.is_err());
 }
 
 /// Waits for the next [`MppEvent::Error`] and returns its message.
