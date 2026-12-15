@@ -17,6 +17,7 @@ use super::types::{base64url_decode, base64url_encode, Base64UrlJson, IntentName
 use crate::error::{MppError, Result};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum length for base64url-encoded tokens to prevent memory exhaustion DoS.
 const MAX_TOKEN_LEN: usize = 16 * 1024;
@@ -818,15 +819,16 @@ fn is_base64url_nopad(value: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Logs `message` once per `once` at warn level, as mppx's `warnOnce` does
-/// when it accepts a legacy encoding.
-fn warn_legacy_once(once: &'static std::sync::Once, message: &'static str) {
-    once.call_once(|| {
-        #[cfg(feature = "server")]
-        tracing::warn!("mpp: {message}");
-        #[cfg(not(feature = "server"))]
-        let _ = message;
-    });
+/// Claim the warning before calling application code. A subscriber that re-enters
+/// the parser or unwinds must not block later requests.
+fn warn_legacy_once(warned: &AtomicBool, message: &'static str) {
+    if warned.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(feature = "server")]
+    tracing::warn!("mpp: {message}");
+    #[cfg(not(feature = "server"))]
+    let _ = message;
 }
 
 /// Parse a Payment credential into a PaymentCredential.
@@ -922,7 +924,7 @@ fn parse_credential(header: &str, allow_legacy: bool) -> Result<PaymentCredentia
     })?;
 
     if legacy {
-        static LEGACY_CREDENTIAL: std::sync::Once = std::sync::Once::new();
+        static LEGACY_CREDENTIAL: AtomicBool = AtomicBool::new(false);
         warn_legacy_once(
             &LEGACY_CREDENTIAL,
             "received a nonstandard Payment Credential; use spaces and unpadded base64url",
@@ -981,7 +983,7 @@ fn parse_receipt_inner(header: &str, allow_legacy: bool) -> Result<Receipt> {
     }
 
     if legacy {
-        static LEGACY_RECEIPT: std::sync::Once = std::sync::Once::new();
+        static LEGACY_RECEIPT: AtomicBool = AtomicBool::new(false);
         warn_legacy_once(
             &LEGACY_RECEIPT,
             "received a nonstandard Payment Receipt; use unpadded base64url",
@@ -1005,6 +1007,36 @@ mod tests {
     use crate::protocol::core::challenge::tests::test_challenge;
     use crate::protocol::core::types::{PayloadType, ReceiptStatus};
     use crate::protocol::core::PaymentPayload;
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn legacy_warning_survives_a_subscriber_panic() {
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct PanickingSubscriber;
+        impl Subscriber for PanickingSubscriber {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, _: &Event<'_>) {
+                panic!("subscriber failed")
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let warned = AtomicBool::new(false);
+        tracing::subscriber::with_default(PanickingSubscriber, || {
+            assert!(std::panic::catch_unwind(|| warn_legacy_once(&warned, "legacy")).is_err());
+            warn_legacy_once(&warned, "legacy");
+        });
+    }
 
     #[test]
     fn test_with_private_cache_control() {
