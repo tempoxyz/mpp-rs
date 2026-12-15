@@ -4,7 +4,7 @@
 
 ### Minor Changes
 
-- Updated the `sqlite-store` driver from `rusqlite` 0.41 to 0.43. Callers passing their own `rusqlite::Connection` must update to 0.43 too. (by @brendanjryan, [#855](https://github.com/tempoxyz/mpp-rs/pull/855))
+- Updated the `sqlite-store` driver from `rusqlite` 0.41 to 0.43. Callers passing their own `rusqlite::Connection` must update to 0.43 too. (by @brendanjryan, [#850](https://github.com/tempoxyz/mpp-rs/pull/850))
 - Fixed Challenge parsing and formatting to reject a padded or standard-alphabet base64 `request` in `WWW-Authenticate`, as mppx does. Clients now refuse servers that send such a `request`. (by @brendanjryan, [#855](https://github.com/tempoxyz/mpp-rs/pull/855))
 
 ## 0.24.6 (2026-12-14)
