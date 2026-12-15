@@ -83,8 +83,8 @@ pub(crate) async fn balance_of(
 /// read one at a time and the first covering token ends the search. When a
 /// balance known to be below the budget was found while another balance could
 /// not be read, the [fallback](fallback_fee_token) wins, since the short one
-/// would fail. Without any funded token, returns the fallback. Returns `None`
-/// only for an empty list.
+/// would fail, unless the fallback's own balance was read as zero. Without any
+/// funded token, returns the fallback. Returns `None` only for an empty list.
 pub(crate) async fn resolve_fee_token(
     provider: &impl Provider<tempo_alloy::TempoNetwork>,
     account: Address,
@@ -93,12 +93,14 @@ pub(crate) async fn resolve_fee_token(
 ) -> Option<Address> {
     let mut funded = None;
     let mut unread = false;
+    let mut empty = Vec::new();
     for &token in tokens {
         let Some(balance) = balance_of(provider, account, token).await else {
             unread = true;
             continue;
         };
         if balance.is_zero() {
+            empty.push(token);
             continue;
         }
         if balance >= min_balance {
@@ -108,7 +110,10 @@ pub(crate) async fn resolve_fee_token(
     }
     let fallback = fallback_fee_token(tokens);
     match funded {
-        Some(funded) if unread => fallback.or(Some(funded)),
+        // A fallback read as empty would fail too, so the short token stays.
+        Some(funded) if unread => fallback
+            .filter(|token| !empty.contains(token))
+            .or(Some(funded)),
         Some(funded) => Some(funded),
         None => fallback,
     }
