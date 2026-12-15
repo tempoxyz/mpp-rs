@@ -2,9 +2,13 @@
 
 use std::sync::Arc;
 
-use alloy::primitives::{Address, Bytes};
+use alloy::primitives::{Address, Bytes, B256};
 use alloy::providers::Provider;
-use tempo_alloy::contracts::precompiles::{IAccountKeychain, ACCOUNT_KEYCHAIN_ADDRESS};
+use alloy::sol_types::SolCall;
+use tempo_alloy::contracts::precompiles::{
+    IAccountKeychain, ISignatureVerifier, ACCOUNT_KEYCHAIN_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
+};
+use tempo_alloy::primitives::transaction::KeychainVersion;
 use tempo_alloy::TempoNetwork;
 
 use crate::protocol::core::PaymentCredential;
@@ -14,10 +18,18 @@ use crate::store::Store;
 use super::super::configurable_account::{
     get_config_commitment, ConfigurableAccountSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES,
 };
-use super::super::proof;
+use super::super::{pre_authorized, proof};
 use super::ChargeMethod;
 
 const AUTHENTICATED_PROOF_DOMAIN: &str = "mpp:charge:proof-domain:authenticated-expiry";
+
+alloy::sol! {
+    interface IKeyAuthorizationWitness {
+        /// TIP-1053: whether `witness` was burned for `account`, which voids
+        /// every key authorization that carries it.
+        function isKeyAuthorizationWitnessBurned(address account, bytes32 witness) external view returns (bool);
+    }
+}
 
 impl<P> ChargeMethod<P>
 where
@@ -55,6 +67,29 @@ where
         let sig_bytes: Bytes = signature
             .parse()
             .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
+
+        if pre_authorized::is_pre_authorized(sig_bytes.as_ref()) {
+            let proof_hash = proof::signing_hash(
+                parsed_source.address,
+                expected_chain_id,
+                &credential.challenge.id,
+                &credential.challenge.realm,
+            );
+            if !self
+                .verify_pre_authorized_proof(
+                    parsed_source.address,
+                    expected_chain_id,
+                    proof_hash,
+                    sig_bytes.as_ref(),
+                )
+                .await?
+            {
+                return Err(VerificationError::new(
+                    "Proof signature does not match source.",
+                ));
+            }
+            return Ok(parsed_source.address);
+        }
 
         if let Some(decoded) = ConfigurableAccountSignature::from_bytes(sig_bytes.as_ref()) {
             let configurable = decoded
@@ -132,6 +167,132 @@ where
         }
 
         Ok(parsed_source.address)
+    }
+
+    /// Verifies a TIP-1165 pre-authorized proof signature, as viem's Tempo
+    /// `verifyHash` does in `allowAccessKey` mode (mppx): an access key the
+    /// AccountKeychain lists as active verifies as a Keychain proof; one the
+    /// chain never registered verifies when the bundled key authorization would
+    /// still register it. Only primitive root key signatures are supported.
+    async fn verify_pre_authorized_proof(
+        &self,
+        account: Address,
+        chain_id: u64,
+        hash: B256,
+        signature: &[u8],
+    ) -> Result<bool, VerificationError> {
+        let Some(decoded) = pre_authorized::decode(signature) else {
+            return Ok(false);
+        };
+        let keychain = &decoded.keychain;
+        if keychain.user_address != account
+            || !proof::is_primitive_signature_type(keychain.signature.signature_type())
+        {
+            return Ok(false);
+        }
+        let Ok(access_key) = keychain.key_id(&hash) else {
+            return Ok(false);
+        };
+
+        let key_info = IAccountKeychain::new(ACCOUNT_KEYCHAIN_ADDRESS, &*self.provider)
+            .getKey(account, access_key)
+            .call()
+            .await
+            .map_err(|_| VerificationError::new("Proof signature does not match source."))?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        // Registered path: the key authorization plays no part.
+        if key_info.keyId != Address::ZERO {
+            return Ok(key_info.expiry != 0 && !key_info.isRevoked && key_info.expiry > now_secs);
+        }
+        if key_info.isRevoked {
+            return Ok(false);
+        }
+
+        // Unregistered path: the access key signed the Keychain V2 digest, and
+        // the bundled authorization would still register it on this chain.
+        let authorization = &decoded.key_authorization;
+        if keychain.version != KeychainVersion::V2
+            || access_key != authorization.key_id
+            || keychain.signature.signature_type() != authorization.key_type
+            || authorization.chain_id != chain_id
+            || authorization
+                .expiry
+                .is_some_and(|expiry| expiry.get() <= now_secs)
+            || !pre_authorized::is_registrable(authorization, account)
+        {
+            return Ok(false);
+        }
+
+        // The account's root key signed the authorization and is still active,
+        // and `authorizeKey` would not refuse the access key or its witness.
+        let root_signed = self
+            .read_bool(
+                SIGNATURE_VERIFIER_ADDRESS,
+                ISignatureVerifier::verifyCall {
+                    signer: account,
+                    hash: authorization.signature_hash(),
+                    signature: authorization.signature.to_bytes(),
+                },
+            )
+            .await?;
+        if !root_signed {
+            return Ok(false);
+        }
+        for key in [account, access_key] {
+            let active = self
+                .read_bool(
+                    ACCOUNT_KEYCHAIN_ADDRESS,
+                    IAccountKeychain::isAdminKeyCall {
+                        account: key,
+                        keyId: key,
+                    },
+                )
+                .await?;
+            if !active {
+                return Ok(false);
+            }
+        }
+        if let Some(witness) = authorization.witness {
+            let burned = self
+                .read_bool(
+                    ACCOUNT_KEYCHAIN_ADDRESS,
+                    IKeyAuthorizationWitness::isKeyAuthorizationWitnessBurnedCall {
+                        account,
+                        witness,
+                    },
+                )
+                .await?;
+            if burned {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Calls a view function that returns `bool`. A reverted call reads as
+    /// `false`.
+    async fn read_bool<C: SolCall<Return = bool>>(
+        &self,
+        to: Address,
+        call: C,
+    ) -> Result<bool, VerificationError> {
+        let mut request = tempo_alloy::rpc::TempoTransactionRequest::default();
+        request.inner = request
+            .inner
+            .to(to)
+            .input(alloy::rpc::types::TransactionInput::new(Bytes::from(
+                call.abi_encode(),
+            )));
+        match self.provider.call(request).await {
+            Ok(output) => Ok(C::abi_decode_returns(&output).unwrap_or(false)),
+            Err(error) if error.as_error_resp().is_some() => Ok(false),
+            Err(error) => Err(VerificationError::network_error(format!(
+                "failed to read access key state: {error}"
+            ))),
+        }
     }
 
     /// The configured proof store, else the default one, which only
