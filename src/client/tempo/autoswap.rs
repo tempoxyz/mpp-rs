@@ -10,7 +10,7 @@
 //! 2. If balance >= amount, no swap needed — proceed normally
 //! 3. Otherwise try each candidate input token in order: the configured
 //!    [`AutoswapConfig::token_in`], then (unless [`AutoswapConfig::fallback`]
-//!    is off) the default currencies pathUSD, USDC.e and OUSD, skipping
+//!    is off) the default currencies OUSD, USDC.e and pathUSD, skipping
 //!    duplicates and the challenge currency, as mppx does
 //! 4. Take the first candidate the payer holds that has a DEX route within the
 //!    spend limit, and prepend `approve` and `swapExactAmountOut` calls to the
@@ -22,7 +22,7 @@
 //! ```ignore
 //! use mpp::client::{AutoswapConfig, TempoProvider};
 //!
-//! // Swap from pathUSD, USDC.e or OUSD, in that order (mppx's `autoSwap: true`).
+//! // Swap from OUSD, USDC.e or pathUSD, in that order (mppx's `autoSwap: true`).
 //! let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")?
 //!     .with_autoswap(AutoswapConfig::default());
 //!
@@ -51,9 +51,9 @@ use crate::protocol::methods::tempo::{OUSD, PATH_USD, USDC};
 /// Maximum allowed slippage in basis points (50% = 5000 bps).
 const MAX_SLIPPAGE_BPS: u16 = 5_000;
 
-/// Default fallback currencies for autoswap, in priority order: pathUSD,
-/// USDC.e, then OUSD, as mppx's `defaultCurrencies`.
-pub const DEFAULT_AUTOSWAP_CURRENCIES: [&str; 3] = [PATH_USD, USDC, OUSD];
+/// Default fallback currencies for autoswap, in priority order: OUSD,
+/// USDC.e, then pathUSD, as mppx's `defaultCurrencies`.
+pub const DEFAULT_AUTOSWAP_CURRENCIES: [&str; 3] = [OUSD, USDC, PATH_USD];
 
 /// The [`DEFAULT_AUTOSWAP_CURRENCIES`] as addresses, in priority order.
 pub fn default_autoswap_currencies() -> Vec<Address> {
@@ -65,11 +65,6 @@ pub fn default_autoswap_currencies() -> Vec<Address> {
                 .expect("default autoswap currency is a valid address")
         })
         .collect()
-}
-
-/// Whether `token` can pay Tempo transaction fees. OUSD cannot.
-fn can_pay_fees(token: Address) -> bool {
-    OUSD.parse::<Address>().is_ok_and(|ousd| ousd != token)
 }
 
 /// Configuration for automatic token swaps.
@@ -136,37 +131,32 @@ impl AutoswapConfig {
     }
 
     /// The token to pay gas in when no other fee token is configured:
-    /// `token_in`, unless it cannot pay fees (OUSD).
+    /// `token_in`.
     pub fn fee_token(&self) -> Option<Address> {
-        Some(self.token_in).filter(|token| can_pay_fees(*token))
+        Some(self.token_in)
     }
 
     /// The gas token for a transaction paying in `currency` after autoswap
     /// resolved `route`, or `None` to let `currency` pay its own gas.
     ///
     /// `token_in` is only a candidate the payer may not hold, so without a
-    /// swap the charge currency pays gas when it can; `token_in` is used only
-    /// when the currency cannot pay fees (OUSD). With a swap, the swap's input
-    /// token pays gas, unless it is OUSD.
+    /// swap the charge currency pays its own gas. With a swap, the swap's
+    /// input token pays gas.
     pub fn fee_token_for(
         &self,
         route: Option<&AutoswapRoute>,
-        currency: Address,
+        _currency: Address,
     ) -> Option<Address> {
-        match route {
-            Some(route) => route.fee_token(self),
-            None if can_pay_fees(currency) => None,
-            None => self.fee_token(),
-        }
+        route.and_then(|route| route.fee_token(self))
     }
 }
 
 impl Default for AutoswapConfig {
-    /// Swap from the [`DEFAULT_AUTOSWAP_CURRENCIES`] (pathUSD, USDC.e, OUSD)
+    /// Swap from the [`DEFAULT_AUTOSWAP_CURRENCIES`] (OUSD, USDC.e, pathUSD)
     /// with 1% slippage, like mppx's `autoSwap: true`.
     fn default() -> Self {
         Self::new(
-            PATH_USD.parse().expect("pathUSD is a valid address"),
+            OUSD.parse().expect("OUSD is a valid address"),
             DEFAULT_SLIPPAGE_BPS,
         )
     }
@@ -183,12 +173,9 @@ pub struct AutoswapRoute {
 
 impl AutoswapRoute {
     /// The token to pay gas in for a transaction funded by this route: the
-    /// swap's input token, or `config`'s fee token when that is OUSD, which
-    /// cannot pay fees.
-    pub fn fee_token(&self, config: &AutoswapConfig) -> Option<Address> {
+    /// swap's input token, which the payer holds. `config` is unused.
+    pub fn fee_token(&self, _config: &AutoswapConfig) -> Option<Address> {
         Some(self.token_in)
-            .filter(|token| can_pay_fees(*token))
-            .or_else(|| config.fee_token())
     }
 }
 
@@ -644,7 +631,7 @@ mod tests {
     fn test_default_candidates_match_mppx() {
         assert_eq!(
             default_autoswap_currencies(),
-            vec![addr(PATH_USD), addr(USDC), addr(OUSD)]
+            vec![addr(OUSD), addr(USDC), addr(PATH_USD)]
         );
         let config = AutoswapConfig::default();
         assert!(config.fallback);
@@ -656,12 +643,12 @@ mod tests {
         assert!(config.fallback);
         assert_eq!(
             config.candidates(),
-            vec![addr(USDC), addr(PATH_USD), addr(OUSD)]
+            vec![addr(USDC), addr(OUSD), addr(PATH_USD)]
         );
         let custom = Address::repeat_byte(0x11);
         assert_eq!(
             AutoswapConfig::new(custom, 100).candidates(),
-            vec![custom, addr(PATH_USD), addr(USDC), addr(OUSD)]
+            vec![custom, addr(OUSD), addr(USDC), addr(PATH_USD)]
         );
         // fallback: false makes token_in an allowlist.
         assert_eq!(
@@ -673,18 +660,20 @@ mod tests {
     }
 
     #[test]
-    fn test_ousd_never_pays_fees() {
-        assert_eq!(AutoswapConfig::new(addr(OUSD), 100).fee_token(), None);
-        assert_eq!(AutoswapConfig::default().fee_token(), Some(addr(PATH_USD)));
+    fn test_ousd_pays_fees() {
+        assert_eq!(
+            AutoswapConfig::new(addr(OUSD), 100).fee_token(),
+            Some(addr(OUSD))
+        );
+        assert_eq!(AutoswapConfig::default().fee_token(), Some(addr(OUSD)));
         let route = AutoswapRoute {
             token_in: addr(OUSD),
             calls: Vec::new(),
         };
         assert_eq!(
-            route.fee_token(&AutoswapConfig::default()),
-            Some(addr(PATH_USD))
+            route.fee_token(&AutoswapConfig::new(addr(USDC), 100)),
+            Some(addr(OUSD))
         );
-        assert_eq!(route.fee_token(&AutoswapConfig::new(addr(OUSD), 100)), None);
         let route = AutoswapRoute {
             token_in: addr(USDC),
             calls: Vec::new(),
@@ -698,10 +687,9 @@ mod tests {
     #[test]
     fn test_fee_token_without_a_swap_is_the_currency() {
         let config = AutoswapConfig::default();
-        // No swap: a fee-capable currency pays its own gas, never the unheld token_in.
+        // No swap: the currency pays its own gas, never the unheld token_in.
         assert_eq!(config.fee_token_for(None, addr(USDC)), None);
-        // OUSD cannot pay fees, so token_in does.
-        assert_eq!(config.fee_token_for(None, addr(OUSD)), Some(addr(PATH_USD)));
+        assert_eq!(config.fee_token_for(None, addr(OUSD)), None);
         let route = AutoswapRoute {
             token_in: addr(USDC),
             calls: Vec::new(),
@@ -710,12 +698,20 @@ mod tests {
             config.fee_token_for(Some(&route), addr(OUSD)),
             Some(addr(USDC))
         );
+        let route = AutoswapRoute {
+            token_in: addr(OUSD),
+            calls: Vec::new(),
+        };
+        assert_eq!(
+            config.fee_token_for(Some(&route), addr(USDC)),
+            Some(addr(OUSD))
+        );
     }
 
     #[tokio::test]
     async fn test_falls_back_to_first_funded_default() {
-        // Pay in USDC.e holding no pathUSD: pathUSD is skipped without a quote
-        // and the swap comes from OUSD.
+        // Pay in USDC.e holding no OUSD: OUSD is skipped without a quote
+        // and the swap comes from pathUSD.
         let provider = mocked(&[balance(0), balance(0), balance(2_000_000), quote(1_000_000)]);
         let route = resolve_autoswap_route(
             &provider,
@@ -727,19 +723,19 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(route.token_in, addr(OUSD));
-        assert_eq!(route.calls[0].to, TxKind::Call(addr(OUSD)));
+        assert_eq!(route.token_in, addr(PATH_USD));
+        assert_eq!(route.calls[0].to, TxKind::Call(addr(PATH_USD)));
         let swap =
             IStablecoinDEX::swapExactAmountOutCall::abi_decode_raw(&route.calls[1].input[4..])
                 .unwrap();
-        assert_eq!(swap.tokenIn, addr(OUSD));
+        assert_eq!(swap.tokenIn, addr(PATH_USD));
         assert_eq!(swap.tokenOut, addr(USDC));
         assert_eq!(swap.maxAmountIn, 1_010_000);
     }
 
     #[tokio::test]
     async fn test_skips_candidate_that_cannot_cover_the_swap() {
-        // token_in holds too little; the next candidate (pathUSD) covers it.
+        // token_in holds too little; the next candidate (OUSD) covers it.
         let custom = Address::repeat_byte(0x22);
         let provider = mocked(&[
             balance(0),
@@ -758,7 +754,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(route.token_in, addr(PATH_USD));
+        assert_eq!(route.token_in, addr(OUSD));
     }
 
     #[tokio::test]

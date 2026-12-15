@@ -4,12 +4,11 @@
 use alloy::consensus::transaction::SignerRecoverable;
 use alloy::primitives::Address;
 use alloy::providers::Provider;
-use tempo_alloy::contracts::precompiles::ITIP20;
 use tempo_alloy::TempoNetwork;
 
 use crate::protocol::traits::VerificationError;
 
-use super::super::{network::TempoNetwork as KnownTempoNetwork, CHAIN_ID, PATH_USD};
+use super::super::{network::TempoNetwork as KnownTempoNetwork, CHAIN_ID};
 use super::simulate::{FeePayerSimulation, SPONSORED_SIMULATION_GAS_BUFFER};
 use super::ChargeMethod;
 
@@ -90,12 +89,13 @@ impl FeePayerPolicy {
 
     /// Return the default sponsor fee-token allowlist for a transaction chain.
     ///
-    /// pathUSD, then the chain's default currency when known (mainnet:
-    /// pathUSD and USDC.e; Moderato and unknown chains: pathUSD), matching
-    /// mppx. The allowlist is independent of the charge currency, so charges
-    /// in other tokens (for example OUSD) are sponsored with one of these.
+    /// OUSD, then the chain's default currency when known, then pathUSD
+    /// (mainnet: OUSD, USDC.e and pathUSD; Moderato and unknown chains: OUSD
+    /// and pathUSD), as mppx's `defaultAllowedFeeTokens`. The allowlist is
+    /// independent of the charge currency, and a local fee payer pays gas in
+    /// the first of these whose balance covers the transaction's gas.
     pub fn default_allowed_fee_tokens(chain_id: u64) -> Vec<Address> {
-        default_fee_payer_allowed_fee_tokens(chain_id)
+        crate::protocol::methods::tempo::fee_token::default_fee_tokens(chain_id)
     }
 
     /// Check whether the default sponsor allowlist accepts `fee_token`.
@@ -118,22 +118,6 @@ impl FeePayerPolicy {
         }
         policy
     }
-}
-
-fn default_fee_payer_allowed_fee_tokens(chain_id: u64) -> Vec<Address> {
-    let mut tokens = vec![PATH_USD
-        .parse::<Address>()
-        .expect("pathUSD is a valid address")];
-    if let Some(network) = KnownTempoNetwork::from_chain_id(chain_id) {
-        let token = network
-            .default_currency()
-            .parse()
-            .expect("default Tempo fee token is a valid address");
-        if !tokens.contains(&token) {
-            tokens.push(token);
-        }
-    }
-    tokens
 }
 
 /// Gas limit of a local fee payer's simulation-only copy: `gas_limit` plus
@@ -429,37 +413,47 @@ where
             .unwrap_or_else(|| FeePayerPolicy::default_allowed_fee_tokens(chain_id))
     }
 
-    /// Choose the token a local fee payer uses to pay gas, matching mppx.
+    /// Choose the token a local fee payer uses to pay gas, as mppx's
+    /// `resolveFeeToken`.
     ///
     /// Returns the configured fee token when set. Otherwise returns the first
-    /// allowlisted token the fee payer holds a nonzero balance of (in
-    /// allowlist order), falling back to the first allowlisted token. Balance
-    /// lookups that fail count as zero. The result is still checked against
-    /// the allowlist when co-signing.
+    /// allowlisted token (in allowlist order) whose balance covers the
+    /// transaction's gas budget: `max_fee_per_gas` times the gas of the
+    /// sponsored simulation ([`sponsored_simulation_gas_limit`]), so a small
+    /// balance of an earlier token, such as OUSD received as revenue, does not
+    /// take over from a token funded for gas. When none covers it, returns the
+    /// first token with a nonzero balance; when nothing is funded, or a funded
+    /// token falls short while another balance could not be read, returns
+    /// pathUSD over a leading OUSD, else the first allowlisted token. The
+    /// result is still checked against the allowlist when co-signing.
     pub(super) async fn resolve_fee_payer_fee_token(
         &self,
         chain_id: u64,
         fee_payer: Address,
+        gas_limit: u64,
+        max_fee_per_gas: u128,
     ) -> Result<Address, VerificationError> {
         if let Some(fee_token) = self.fee_payer_fee_token {
             return Ok(fee_token);
         }
         let allowed_fee_tokens = self.allowed_fee_tokens(chain_id);
-        let Some(&first) = allowed_fee_tokens.first() else {
+        if allowed_fee_tokens.is_empty() {
             return Err(VerificationError::new(
                 "Fee payer policy does not allow any fee tokens",
             ));
-        };
-        for &token in &allowed_fee_tokens {
-            let balance = ITIP20::new(token, &*self.provider)
-                .balanceOf(fee_payer)
-                .call()
-                .await
-                .unwrap_or_default();
-            if !balance.is_zero() {
-                return Ok(token);
-            }
         }
-        Ok(first)
+        let policy = FeePayerPolicy::resolve(chain_id, self.fee_payer_policy_override.as_ref());
+        let min_balance = tempo_alloy::primitives::transaction::calc_gas_balance_spending(
+            sponsored_simulation_gas_limit(&policy, gas_limit, max_fee_per_gas),
+            max_fee_per_gas,
+        );
+        crate::protocol::methods::tempo::fee_token::resolve_fee_token(
+            &*self.provider,
+            fee_payer,
+            &allowed_fee_tokens,
+            min_balance,
+        )
+        .await
+        .ok_or_else(|| VerificationError::new("Fee payer policy does not allow any fee tokens"))
     }
 }

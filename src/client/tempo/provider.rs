@@ -142,7 +142,9 @@ pub(super) async fn apply_funding(
 /// Funds a charge like [`apply_funding`] and returns the token the payer spends (MACH through
 /// the machine-token swapper, the autoswap input token, or the charge currency) and the gas
 /// token autoswap implies ([`AutoswapConfig::fee_token_for`]): the swap's input token, or
-/// `None` so the charge currency pays its own gas when no swap was needed. Never OUSD.
+/// the charge currency when autoswap needed no swap, unless that currency is the machine token,
+/// which cannot pay fees. Without autoswap it is `None`, so the charge resolves its own gas
+/// token.
 pub(super) async fn fund(
     charge: TempoCharge,
     autoswap: Option<&AutoswapConfig>,
@@ -220,7 +222,15 @@ async fn fund_routed(
             config,
         )
         .await?;
-        fee_token = config.fee_token_for(route.as_ref(), charge.currency());
+        // Without a swap, mppx leaves an autoswap's fee token to the chain: the
+        // charge currency pays its own gas, with no balance check. The machine
+        // token cannot pay fees, so a MACH charge leaves it unset and the charge
+        // resolves a funded stablecoin instead.
+        let machine_token =
+            crate::protocol::methods::tempo::machine_token::token(charge.chain_id());
+        fee_token = config
+            .fee_token_for(route.as_ref(), currency)
+            .or((machine_token != Some(currency)).then_some(currency));
         if let Some(route) = route {
             funding = route.token_in;
             for call in route.calls.into_iter().rev() {
@@ -510,18 +520,17 @@ impl TempoProvider {
     /// Enable autoswap: if the client doesn't hold enough of the challenge
     /// currency, automatically swap via the Tempo Stablecoin DEX before
     /// paying, from `config.token_in` or, unless `config.fallback` is off,
-    /// the first of pathUSD, USDC.e and OUSD the client holds, as mppx does.
+    /// the first of OUSD, USDC.e and pathUSD the client holds, as mppx does.
     ///
     /// The swap and payment execute atomically in a single AA transaction.
-    /// Gas is paid in the swap's input token, or `config.token_in` when that
-    /// is OUSD, which cannot pay fees.
+    /// Gas is paid in the swap's input token.
     ///
     /// # Example
     ///
     /// ```ignore
     /// use mpp::client::tempo::autoswap::AutoswapConfig;
     ///
-    /// // pathUSD, USDC.e, then OUSD with 1% slippage (mppx's `autoSwap: true`).
+    /// // OUSD, USDC.e, then pathUSD with 1% slippage (mppx's `autoSwap: true`).
     /// let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")?
     ///     .with_autoswap(AutoswapConfig::default());
     ///
@@ -1131,13 +1140,13 @@ mod tests {
 
         assert_eq!(provider.fee_token(), Some(token_in));
 
-        // OUSD cannot pay fees, so it is never the gas token.
+        // OUSD pays fees like any other USD stablecoin.
         let signer = alloy::signers::local::PrivateKeySigner::random();
         let ousd = crate::protocol::methods::tempo::OUSD.parse().unwrap();
         let provider = TempoProvider::new(signer, "https://rpc.example.com")
             .unwrap()
             .with_autoswap(AutoswapConfig::new(ousd, 100));
-        assert_eq!(provider.fee_token(), None);
+        assert_eq!(provider.fee_token(), Some(ousd));
     }
 
     #[test]
@@ -1672,7 +1681,49 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(funding, usdc.parse::<alloy::primitives::Address>().unwrap());
+        // No swap was needed: the currency pays its own gas, as mppx leaves it.
+        assert_eq!(fee_token, Some(funding));
+    }
+
+    /// MACH cannot pay fees, so a funded MACH charge with autoswap configured
+    /// implies no fee token and the charge resolves a funded stablecoin.
+    #[tokio::test]
+    async fn funded_machine_token_charge_without_swap_implies_no_fee_token() {
+        use alloy::providers::{mock::Asserter, ProviderBuilder};
+        use alloy::sol_types::SolCall;
+        use tempo_alloy::contracts::precompiles::ITIP20;
+
+        let mach = crate::protocol::methods::tempo::machine_token::MACH;
+        let request = crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({
+            "amount": "1000000",
+            "currency": mach.to_string(),
+            "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+            "methodDetails": { "chainId": 4217 }
+        }))
+        .unwrap();
+        let challenge =
+            PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request);
+        let charge = prepare_charge_request(&challenge, None, None).unwrap();
+
+        let asserter = Asserter::new();
+        asserter.push_success(&alloy::primitives::Bytes::from(
+            ITIP20::balanceOfCall::abi_encode_returns(&alloy::primitives::U256::from(5_000_000u64)),
+        ));
+        let provider = ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+
+        let config = AutoswapConfig::default();
+        let (_, funding, fee_token) = fund(
+            charge,
+            Some(&config),
+            &provider,
+            alloy::primitives::Address::repeat_byte(0x11),
+        )
+        .await
+        .unwrap();
+        assert_eq!(funding, mach);
         assert_eq!(fee_token, None);
+        assert_eq!(select_fee_token(None, fee_token, mach, false), None);
     }
 
     #[test]

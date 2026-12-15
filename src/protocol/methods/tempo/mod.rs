@@ -105,6 +105,8 @@ pub mod configurable_account;
 
 pub(crate) type DynSigner = dyn alloy::signers::Signer + Send + Sync;
 pub mod fee_payer_envelope;
+#[cfg(all(feature = "tempo", any(feature = "client", feature = "server")))]
+pub(crate) mod fee_token;
 pub mod machine_token;
 pub mod network;
 #[cfg(feature = "tempo")]

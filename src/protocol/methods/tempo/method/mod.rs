@@ -347,8 +347,8 @@ where
 
     /// Replace the default sponsor fee-token allowlist.
     ///
-    /// By default, fee-payer co-signing accepts pathUSD and the known default
-    /// currency for the transaction chain ID (see
+    /// By default, fee-payer co-signing accepts OUSD, the known default
+    /// currency for the transaction chain ID and pathUSD (see
     /// [`FeePayerPolicy::default_allowed_fee_tokens`]). Use this to restrict
     /// or widen the accepted fee tokens for a server.
     pub fn with_fee_payer_allowed_fee_tokens(mut self, allowed_fee_tokens: Vec<Address>) -> Self {
@@ -364,8 +364,9 @@ where
     /// Set the token the local fee payer uses to pay gas.
     ///
     /// When unset, the fee payer uses the first token in the fee-token
-    /// allowlist it holds a nonzero balance of, falling back to the first
-    /// allowed token. An explicit token must also be in the allowlist.
+    /// allowlist whose balance covers the transaction's gas, else the first
+    /// it holds, else pathUSD over a leading OUSD or the first allowed token,
+    /// as mppx. An explicit token must also be in the allowlist.
     pub fn with_fee_payer_fee_token(mut self, fee_token: Address) -> Self {
         self.fee_payer_fee_token = Some(fee_token);
         self
