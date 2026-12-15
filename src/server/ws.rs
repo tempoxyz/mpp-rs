@@ -130,7 +130,7 @@ impl Transport for WsTransport {
         match input {
             WsMessage::Credential { credential } => {
                 let parsed =
-                    crate::protocol::core::headers::parse_authorization_for_server(credential)?;
+                    crate::protocol::core::headers::parse_received_authorization(credential)?;
                 Ok(Some(parsed))
             }
             WsMessage::Data { .. } => Ok(None),

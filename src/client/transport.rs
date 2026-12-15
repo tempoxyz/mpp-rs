@@ -150,7 +150,7 @@ impl Transport for HttpTransport {
 /// Returns the field the challenge a serialized Payment credential echoes
 /// selects, or `Authorization` for any other value.
 fn credential_header(credential: &str) -> &'static str {
-    match crate::protocol::core::parse_authorization(credential) {
+    match crate::protocol::core::headers::parse_received_authorization(credential) {
         Ok(parsed)
             if crate::protocol::core::advertised_credential_header(
                 parsed.challenge.header.as_deref(),
@@ -181,6 +181,18 @@ mod tests {
 
     fn sent_headers(request: reqwest::RequestBuilder) -> reqwest::header::HeaderMap {
         request.build().unwrap().headers().clone()
+    }
+
+    #[test]
+    fn legacy_credential_preserves_bearer_and_selected_header() {
+        let credential =
+            serialized_credential(Some("Payment-Authorization")).replacen(' ', "\t", 1);
+        let request = reqwest::Client::new()
+            .get("http://localhost/")
+            .bearer_auth("app");
+        let headers = sent_headers(http().set_credential(request, &credential, None));
+        assert_eq!(headers["authorization"], "Bearer app");
+        assert_eq!(headers["payment-authorization"], credential.as_str());
     }
 
     #[test]

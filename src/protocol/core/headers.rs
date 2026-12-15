@@ -844,11 +844,12 @@ pub fn parse_authorization(header: &str) -> Result<PaymentCredential> {
     parse_credential(header, false)
 }
 
-/// Parse a Payment credential the way the SDK's servers ingest one: like
+/// Read a Credential already attached to a request or received by a server: like
 /// [`parse_authorization`], but also accepting the legacy encodings older
 /// clients send (a tab after the scheme, padding, the standard base64
-/// alphabet), with a one-time warning, as mppx's `deserializeForServer` does.
-pub(crate) fn parse_authorization_for_server(header: &str) -> Result<PaymentCredential> {
+/// alphabet), with a one-time warning, as mppx's `deserializeReceived` does.
+#[cfg(any(feature = "client", feature = "server", test))]
+pub(crate) fn parse_received_authorization(header: &str) -> Result<PaymentCredential> {
     parse_credential(header, true)
 }
 
@@ -1802,7 +1803,7 @@ mod tests {
         // A tab after the scheme is a legacy encoding only servers accept.
         let tab = format!("Payment\t{token}");
         assert!(parse_authorization(&tab).is_err());
-        assert!(parse_authorization_for_server(&tab).is_ok());
+        assert!(parse_received_authorization(&tab).is_ok());
         for rejected in [
             format!("{formatted}, Basic realm=\"x\""),
             format!("Bearer abc, {formatted}"),
@@ -2356,9 +2357,9 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_authorization_for_server_accepts_legacy_encodings() {
+    fn test_parse_received_authorization_accepts_legacy_encodings() {
         for value in legacy_credentials() {
-            let credential = parse_authorization_for_server(&value).unwrap();
+            let credential = parse_received_authorization(&value).unwrap();
             assert_eq!(credential.challenge.id, "abc123");
         }
     }

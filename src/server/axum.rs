@@ -78,7 +78,7 @@ use bytes::Bytes;
 use http_types::{header, HeaderValue, StatusCode};
 
 use crate::error::{MppError, PaymentError, PaymentErrorDetails};
-use crate::protocol::core::headers::parse_authorization_for_server as parse_authorization;
+use crate::protocol::core::headers::parse_received_authorization as parse_authorization;
 use crate::protocol::core::headers::{
     format_receipt, format_www_authenticate, with_private_cache_control, PAYMENT_RECEIPT_HEADER,
     WWW_AUTHENTICATE_HEADER,
