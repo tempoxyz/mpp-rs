@@ -139,7 +139,7 @@ impl Transport for HttpTransport {
         else {
             return Ok(None);
         };
-        crate::protocol::core::parse_authorization(&payment).map(Some)
+        crate::protocol::core::headers::parse_received_authorization(&payment).map(Some)
     }
 
     fn respond_challenge(&self, ctx: ChallengeContext<'_, Self::Input>) -> Self::ChallengeOutput {

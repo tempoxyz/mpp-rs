@@ -129,7 +129,8 @@ impl Transport for WsTransport {
     fn get_credential(&self, input: &Self::Input) -> Result<Option<PaymentCredential>, MppError> {
         match input {
             WsMessage::Credential { credential } => {
-                let parsed = crate::protocol::core::parse_authorization(credential)?;
+                let parsed =
+                    crate::protocol::core::headers::parse_received_authorization(credential)?;
                 Ok(Some(parsed))
             }
             WsMessage::Data { .. } => Ok(None),
