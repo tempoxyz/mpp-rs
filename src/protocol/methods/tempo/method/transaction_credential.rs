@@ -844,6 +844,7 @@ where
                         fee_payer_signer.address(),
                         signed.tx().gas_limit,
                         signed.tx().max_fee_per_gas,
+                        signed.tx().key_authorization.is_some(),
                     )
                     .await?;
                 let cosigned = self

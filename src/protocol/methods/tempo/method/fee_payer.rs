@@ -454,13 +454,17 @@ where
     /// first token with a nonzero balance; when nothing is funded, or a funded
     /// token falls short while another balance could not be read, returns
     /// pathUSD over a leading OUSD, else the first allowlisted token. The
-    /// result is still checked against the allowlist when co-signing.
+    /// result is still checked against the allowlist when co-signing. The
+    /// simulation's gas is capped as for the transaction itself, so
+    /// `has_key_authorization` applies the key authorization's default
+    /// `max_gas`, as mppx does.
     pub(super) async fn resolve_fee_payer_fee_token(
         &self,
         chain_id: u64,
         fee_payer: Address,
         gas_limit: u64,
         max_fee_per_gas: u128,
+        has_key_authorization: bool,
     ) -> Result<Address, VerificationError> {
         if let Some(fee_token) = self.fee_payer_fee_token {
             return Ok(fee_token);
@@ -471,7 +475,11 @@ where
                 "Fee payer policy does not allow any fee tokens",
             ));
         }
-        let policy = FeePayerPolicy::resolve(chain_id, self.fee_payer_policy_override.as_ref());
+        let policy = FeePayerPolicy::resolve_for_transaction(
+            chain_id,
+            self.fee_payer_policy_override.as_ref(),
+            has_key_authorization,
+        );
         let min_balance = tempo_alloy::primitives::transaction::calc_gas_balance_spending(
             sponsored_simulation_gas_limit(&policy, gas_limit, max_fee_per_gas),
             max_fee_per_gas,
