@@ -588,6 +588,76 @@ impl PaymentChallenge {
 
         Ok(())
     }
+
+    /// Whether `next` asks for the same payment as `self`, a Challenge the
+    /// payer already approved, so a Credential for `next` pays what the payer
+    /// approved, as mppx's `Challenge.isSamePayment`.
+    ///
+    /// Servers issue a new Challenge on every `402`, so its `id` and
+    /// `expires` change, and servers add issuance-only metadata to `opaque`
+    /// (the per-issuance nonce `_mpp_nonce`, mppx's legacy `_mppx_nonce` and
+    /// `_mppx_identity`, and the expiry grace marker). Tempo sessions also
+    /// advance `methodDetails.sessionSnapshot`. This ignores those and compares
+    /// everything else: realm, method, intent, request, description, digest,
+    /// credential header and the server's own metadata.
+    ///
+    /// Use it when a payer approves a Challenge, then fetches a fresh one
+    /// before paying.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mpp::protocol::core::PaymentChallenge;
+    ///
+    /// let approved = PaymentChallenge::from_header(
+    ///     r#"Payment id="a", realm="api", method="tempo", intent="charge", request="eyJhbW91bnQiOiIxMDAwIn0""#,
+    /// )
+    /// .unwrap();
+    /// let next = PaymentChallenge::from_header(
+    ///     r#"Payment id="b", realm="api", method="tempo", intent="charge", request="eyJhbW91bnQiOiIxMDAwIn0""#,
+    /// )
+    /// .unwrap();
+    /// assert!(approved.is_same_payment(&next));
+    /// ```
+    pub fn is_same_payment(&self, next: &PaymentChallenge) -> bool {
+        self.payment_terms() == next.payment_terms()
+    }
+
+    /// This Challenge's payment terms, without the fields that change on
+    /// every issuance.
+    fn payment_terms(&self) -> PaymentTerms {
+        PaymentTerms {
+            realm: self.realm.clone(),
+            method: self.method.as_str().to_string(),
+            intent: self.intent.as_str().to_string(),
+            request: self.stable_request(),
+            description: self.description.clone(),
+            digest: self.digest.clone(),
+            header: advertised_credential_header(self.header.as_deref()),
+            opaque: stable_opaque(self.opaque.as_ref()),
+        }
+    }
+
+    /// The request, without the session snapshot a Tempo session advances.
+    fn stable_request(&self) -> StableValue {
+        let Ok(mut request) = self.request.decode_value() else {
+            return StableValue::Raw(self.request.raw().to_string());
+        };
+        if self.method.as_str() == "tempo" && self.intent.is_session() {
+            // Snapshots advance session state; the session method validates
+            // them against the unchanged payment terms before authorizing the
+            // next Credential.
+            if let Some(serde_json::Value::Object(details)) = request.get_mut("methodDetails") {
+                details.remove("sessionSnapshot");
+                if details.is_empty() {
+                    if let Some(request) = request.as_object_mut() {
+                        request.remove("methodDetails");
+                    }
+                }
+            }
+        }
+        StableValue::Json(request)
+    }
 }
 
 /// Challenge echo in credential (echoes server challenge parameters).
@@ -702,6 +772,50 @@ where
         Some(Opaque::Legacy(meta)) => Base64UrlJson::from_typed(&meta)
             .map(Some)
             .map_err(serde::de::Error::custom),
+    }
+}
+
+/// Payment terms [`PaymentChallenge::is_same_payment`] compares.
+#[derive(PartialEq)]
+struct PaymentTerms {
+    realm: String,
+    method: String,
+    intent: String,
+    request: StableValue,
+    description: Option<String>,
+    digest: Option<String>,
+    header: Option<String>,
+    opaque: Option<StableValue>,
+}
+
+/// A decoded base64url JSON value, or its raw form when it doesn't decode.
+#[derive(PartialEq)]
+enum StableValue {
+    Json(serde_json::Value),
+    Raw(String),
+}
+
+/// Reserved `opaque` keys servers set on each issuance, which differ between
+/// Challenges for the same payment, as mppx's `ChallengeMeta.routeMeta`.
+const ISSUANCE_META_KEYS: [&str; 4] = [
+    "_mpp_nonce",
+    "_mppx_nonce",
+    "_mppx_identity",
+    super::expiry_grace::EXPIRY_GRACE_KEY,
+];
+
+/// A Challenge's `opaque` without its issuance-only metadata. Only metadata
+/// objects carry the reserved keys; any other value is kept as is.
+fn stable_opaque(opaque: Option<&Base64UrlJson>) -> Option<StableValue> {
+    let opaque = opaque?;
+    match opaque.decode_value() {
+        Ok(serde_json::Value::Object(mut meta)) => {
+            for key in ISSUANCE_META_KEYS {
+                meta.remove(key);
+            }
+            (!meta.is_empty()).then_some(StableValue::Json(serde_json::Value::Object(meta)))
+        }
+        Ok(_) | Err(_) => Some(StableValue::Raw(opaque.raw().to_string())),
     }
 }
 
@@ -1620,5 +1734,107 @@ pub(super) mod tests {
         let parsed = PaymentChallenge::from_header(&header).unwrap();
         assert_eq!(parsed.header.as_deref(), Some("Payment-Authorization"));
         assert_eq!(parsed.credential_header(), "Payment-Authorization");
+    }
+
+    fn same_payment_base() -> PaymentChallenge {
+        PaymentChallenge {
+            id: "ch_1".to_string(),
+            realm: "api.example.com".to_string(),
+            method: "tempo".into(),
+            intent: "charge".into(),
+            request: Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000001"
+            }))
+            .unwrap(),
+            expires: Some("2026-12-02T23:00:00.000Z".to_string()),
+            description: None,
+            digest: None,
+            opaque: Some(
+                Base64UrlJson::from_value(&serde_json::json!({"order": "one", "_mpp_nonce": "a"}))
+                    .unwrap(),
+            ),
+            header: None,
+            legacy_unicode_escape: false,
+        }
+    }
+
+    #[test]
+    fn is_same_payment_ignores_id_expires_and_issuance_metadata() {
+        let base = same_payment_base();
+        for nonce in [
+            "_mpp_nonce",
+            "_mppx_nonce",
+            "_mppx_identity",
+            "_mppx_expiry_grace",
+        ] {
+            let mut next = base.clone();
+            next.id = "ch_2".to_string();
+            next.expires = Some("2026-12-02T23:05:00.000Z".to_string());
+            next.opaque = Some(
+                Base64UrlJson::from_value(&serde_json::json!({"order": "one", nonce: "b"}))
+                    .unwrap(),
+            );
+            assert!(base.is_same_payment(&next), "{nonce}");
+        }
+    }
+
+    #[test]
+    fn is_same_payment_reads_challenges_as_received() {
+        let base = same_payment_base();
+        let mut next = base.clone();
+        next.id = "ch_2".to_string();
+        next.opaque = Some(
+            Base64UrlJson::from_value(&serde_json::json!({"order": "one", "_mpp_nonce": "b"}))
+                .unwrap(),
+        );
+        let received = PaymentChallenge::from_header(&base.to_header().unwrap()).unwrap();
+        let next = PaymentChallenge::from_header(&next.to_header().unwrap()).unwrap();
+        assert!(received.is_same_payment(&next));
+    }
+
+    #[test]
+    fn is_same_payment_ignores_tempo_session_snapshots() {
+        let session = |snapshot: &str| PaymentChallenge {
+            intent: "session".into(),
+            request: Base64UrlJson::from_value(&serde_json::json!({
+                "amount": "1000",
+                "methodDetails": {"sessionSnapshot": snapshot}
+            }))
+            .unwrap(),
+            ..same_payment_base()
+        };
+        assert!(session("a").is_same_payment(&session("b")));
+    }
+
+    #[test]
+    fn is_same_payment_rejects_changed_payment_terms() {
+        let base = same_payment_base();
+        let changes: [fn(&mut PaymentChallenge); 6] = [
+            |c| {
+                c.request = Base64UrlJson::from_value(&serde_json::json!({
+                    "amount": "2000",
+                    "currency": "0x20c0000000000000000000000000000000000001"
+                }))
+                .unwrap()
+            },
+            |c| c.realm = "other.example.com".to_string(),
+            |c| c.intent = "session".into(),
+            |c| c.description = Some("Something else".to_string()),
+            |c| c.digest = Some("sha-256=:abc:".to_string()),
+            |c| {
+                c.opaque = Some(
+                    Base64UrlJson::from_value(
+                        &serde_json::json!({"order": "two", "_mpp_nonce": "a"}),
+                    )
+                    .unwrap(),
+                )
+            },
+        ];
+        for change in changes {
+            let mut next = base.clone();
+            change(&mut next);
+            assert!(!base.is_same_payment(&next), "{next:?}");
+        }
     }
 }
