@@ -1687,7 +1687,7 @@ mod tests {
     async fn test_mach_charge_keeps_funded_token_over_unread_token() {
         use crate::protocol::methods::tempo::{OUSD, PATH_USD};
         // The gas budget is an estimate, so a held balance below it may still
-        // pay: it beats an unread token.
+        // pay: it beats an unread token other than the pathUSD fallback.
         assert_eq!(
             mach_fee_token(&[Rpc::Fail, Rpc::Balance(0), Rpc::Balance(1)], false).await,
             token(PATH_USD)
@@ -1700,9 +1700,10 @@ mod tests {
             mach_fee_token(&[Rpc::Balance(1), Rpc::Fail, Rpc::Balance(1)], false).await,
             token(OUSD)
         );
+        // An unread pathUSD fallback still beats a balance below the budget.
         assert_eq!(
             mach_fee_token(&[Rpc::Balance(1), Rpc::Balance(0), Rpc::Fail], false).await,
-            token(OUSD)
+            token(PATH_USD)
         );
     }
 

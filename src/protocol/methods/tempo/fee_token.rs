@@ -90,8 +90,8 @@ pub(crate) async fn balance_of(
 ///
 /// `min_balance_is_estimate` marks `min_balance` as a fixed estimate made before
 /// gas estimation, not the transaction's computed fee: a funded balance below
-/// it may still pay the fee, so it is kept over an unread token, as mppx's
-/// `minBalanceIsEstimate`.
+/// it may still pay the fee, so it is kept over an unread token other than the
+/// fallback, as mppx's `minBalanceIsEstimate`.
 pub(crate) async fn resolve_fee_token(
     provider: &impl Provider<tempo_alloy::TempoNetwork>,
     account: Address,
@@ -121,10 +121,15 @@ pub(crate) async fn resolve_fee_token(
     let usable = fallback.filter(|token| !empty.contains(token));
     let first_unread = unread.first().copied();
     match funded {
-        // A short balance would fail, so an unread token beats it.
-        Some(_) if first_unread.is_some() && !min_balance_is_estimate => fallback
+        // A short balance would fail, so an unread token beats it, except that
+        // an estimated budget keeps the funded token over any but the fallback.
+        Some(funded) if first_unread.is_some() => fallback
             .filter(|token| unread.contains(token))
-            .or(first_unread),
+            .or(if min_balance_is_estimate {
+                Some(funded)
+            } else {
+                first_unread
+            }),
         Some(funded) => Some(funded),
         None => usable.or(first_unread).or(fallback),
     }
