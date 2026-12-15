@@ -35,6 +35,27 @@ enum Via {
 const BOTH: [Via; 2] = [Via::Fetch, Via::Middleware];
 
 #[test]
+fn payment_credential_needs_a_payment_scheme_with_a_token() {
+    for (name, value, expected) in [
+        ("authorization", "Payment abc", true),
+        ("authorization", "Bearer t, Payment abc", true),
+        ("payment-authorization", "Payment abc", true),
+        ("payment-authorization", "", false),
+        ("authorization", "Bearer t", false),
+        ("authorization", r#"Custom realm="a, Payment b""#, false),
+        ("authorization", r#"Custom realm="a", Payment = "b""#, false),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_static(value));
+        assert_eq!(
+            super::carries_payment_credential(&headers),
+            expected,
+            "{name}: {value}"
+        );
+    }
+}
+
+#[test]
 fn caller_host_header_binds_proof_realm() {
     let challenge = PaymentChallenge::new(
         "proof-id",
@@ -2163,6 +2184,133 @@ mod new_challenge_rounds {
             assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
             assert_eq!(credentials(&seen).len(), 1, "{via:?}");
             assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+        }
+    }
+
+    async fn head(
+        via: Via,
+        url: &str,
+        authorization: Option<&str>,
+        provider: &CreditProvider,
+    ) -> Result<reqwest::Response, HttpError> {
+        let mut request = reqwest::Client::new().head(format!("{url}/paid"));
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        send(via, request, provider).await
+    }
+
+    #[tokio::test]
+    async fn paid_head_retry_does_not_pay_a_new_challenge() {
+        // A HEAD response has no body, so a replay cannot say invalid-challenge.
+        let (url, seen) = spawn_credit_server(|credential| match paid_id(credential).as_deref() {
+            None => challenged(&[charge("charge-1", "100")], None),
+            Some("charge-1") => challenged(&[charge("charge-2", "100")], None),
+            Some(other) => panic!("unexpected credential for {other}"),
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = head(via, &url, None, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .all(|seen| seen.method == "HEAD"),
+                "{via:?}"
+            );
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paid_head_retry_resends_the_credential_for_the_same_challenge() {
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (url, seen) = spawn_credit_server({
+            let answered = answered.clone();
+            move |credential| match credential {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some(_) if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    challenged(&[charge("charge-1", "100")], None)
+                }
+                Some(_) => (StatusCode::OK, "").into_response(),
+            }
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            answered.store(0, Ordering::SeqCst);
+            let provider = CreditProvider::new();
+            let response = head(via, &url, None, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            let credentials = credentials(&seen);
+            assert_eq!(credentials.len(), 2, "{via:?}");
+            assert_eq!(credentials[0], credentials[1], "{via:?}");
+            assert_eq!(provider.settled(), (1, 0), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paid_head_retry_after_a_receipt_does_not_pay_again() {
+        // The attempt settled on its receipt, so even the same Challenge is
+        // not answered with a new Credential.
+        let (url, seen) = spawn_credit_server(|credential| {
+            let mut response = challenged(&[charge("charge-1", "100")], None);
+            if credential.is_some() {
+                response
+                    .headers_mut()
+                    .insert("payment-receipt", "receipt".parse().unwrap());
+            }
+            response
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = head(via, &url, None, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn head_with_a_caller_credential_does_not_pay() {
+        let attached = PaymentCredential::new(
+            charge("earlier", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) =
+            spawn_credit_server(|_| challenged(&[charge("charge-1", "100")], None)).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = head(via, &url, Some(&authorization), &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(provider.paid().is_empty(), "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{via:?}");
         }
     }
 
