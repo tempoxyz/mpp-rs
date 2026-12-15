@@ -319,9 +319,24 @@ pub trait ChargeMethod: Clone + Send + Sync {
         }
     }
 
+    /// Validate a credential right before [`Self::broadcast`], as mppx's
+    /// `validate` for the `broadcast` operation.
+    ///
+    /// [`crate::server::Mpp`] calls it instead of [`Self::validate`] before
+    /// broadcasting. A method may skip checks here that its broadcast settles
+    /// anyway, such as a pre-broadcast simulation. The same rules as
+    /// [`Self::validate`] apply. The default calls [`Self::validate`].
+    fn validate_for_broadcast(
+        &self,
+        credential: &PaymentCredential,
+        request: &ChargeRequest,
+    ) -> impl Future<Output = Result<ChargeValidation, VerificationError>> + Send {
+        self.validate(credential, request)
+    }
+
     /// Perform the terminal payment operation.
     ///
-    /// [`crate::server::Mpp`] calls [`Self::validate`] first for split-lifecycle
+    /// [`crate::server::Mpp`] calls [`Self::validate_for_broadcast`] first for split-lifecycle
     /// methods. New methods should override this hook. The compatibility default
     /// invokes the legacy combined [`Self::verify`] hook.
     fn broadcast(

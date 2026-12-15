@@ -27,6 +27,7 @@ mod fee_payer;
 mod funding;
 mod hash_credential;
 mod hosted_fee_payer;
+mod prepare_broadcast;
 mod proof_credential;
 mod receipt_logs;
 mod simulate;
