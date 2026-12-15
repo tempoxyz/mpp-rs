@@ -759,6 +759,7 @@ async fn run_translator<P, V>(
                             &mut pending_voucher,
                             &mut payment_awaiting_receipt,
                             &mut credential_awaiting_receipt,
+                            receipt_deadline_state,
                             max_payments,
                             &mut payments_left,
                         ).await {
@@ -912,14 +913,21 @@ enum ReceiptDeadline {
     /// commits it.
     Progressing,
     /// Armed after a Receipt that does not acknowledge the payment; no later
-    /// frame disarms or extends it.
-    Final,
+    /// frame disarms or extends it. `progressed` records whether the server
+    /// had served the payment first.
+    Final { progressed: bool },
 }
 
 impl ReceiptDeadline {
     /// Whether the deadline can fire.
     const fn is_armed(self) -> bool {
-        matches!(self, Self::AwaitingProgress | Self::Final)
+        matches!(self, Self::AwaitingProgress | Self::Final { .. })
+    }
+
+    /// Whether a Data or `needVoucher` frame showed the server serving the
+    /// pending payment.
+    const fn progressed(self) -> bool {
+        matches!(self, Self::Progressing | Self::Final { progressed: true })
     }
 
     /// Apply an inbound frame. Returns `true` when the deadline must be
@@ -932,11 +940,11 @@ impl ReceiptDeadline {
                 false
             }
             (Self::AwaitingProgress, InboundFrame::UnacknowledgedReceipt) => {
-                *self = Self::Final;
+                *self = Self::Final { progressed: false };
                 false
             }
             (Self::Progressing, InboundFrame::UnacknowledgedReceipt) => {
-                *self = Self::Final;
+                *self = Self::Final { progressed: true };
                 true
             }
             _ => false,
@@ -1016,6 +1024,7 @@ async fn handle_message<P: PaymentProvider + 'static, V: VoucherProvider>(
     pending_voucher: &mut Option<JoinHandle<Result<PaymentCredential, MppError>>>,
     payment_awaiting_receipt: &mut Option<PendingPayment<P>>,
     credential_awaiting_receipt: &mut bool,
+    receipt_deadline_state: ReceiptDeadline,
     max_payments: usize,
     payments_left: &mut usize,
 ) -> Result<InboundFrame, TerminationReason> {
@@ -1033,6 +1042,7 @@ async fn handle_message<P: PaymentProvider + 'static, V: VoucherProvider>(
                 pending_voucher,
                 payment_awaiting_receipt,
                 credential_awaiting_receipt,
+                receipt_deadline_state,
                 max_payments,
                 payments_left,
             )
@@ -1071,6 +1081,7 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
     pending_voucher: &mut Option<JoinHandle<Result<PaymentCredential, MppError>>>,
     payment_awaiting_receipt: &mut Option<PendingPayment<P>>,
     credential_awaiting_receipt: &mut bool,
+    receipt_deadline_state: ReceiptDeadline,
     max_payments: usize,
     payments_left: &mut usize,
 ) -> Result<InboundFrame, TerminationReason> {
@@ -1093,6 +1104,23 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
                     "server issued a second challenge while a payment was in flight; not reconnecting"
                         .to_string(),
                 ));
+                return Err(TerminationReason::Fatal);
+            }
+            // As the HTTP payment flow does (and mppx), a Challenge answering a
+            // Credential whose payment already moved funds (a Tempo push hash
+            // or Zone withdrawal) is not paid: rolling it back cannot undo the
+            // transfer and paying again would pay twice, so hand back its
+            // transaction hash to reconcile and close instead. Once Data or
+            // `needVoucher` frames showed the server serving the payment, a
+            // Challenge asks for the next one and is paid as below.
+            if let Some(transaction_hash) = payment_awaiting_receipt
+                .as_ref()
+                .filter(|_| !receipt_deadline_state.progressed())
+                .and_then(|payment| settled_transaction_hash(payment.credential()))
+            {
+                let err = MppError::PaymentOutcomeUnknown { transaction_hash };
+                error!(%err, "server issued a new challenge after a settled payment");
+                let _ = events_tx.send(MppEvent::Error(format!("{err}; not reconnecting")));
                 return Err(TerminationReason::Fatal);
             }
             // A fresh challenge supersedes an unacknowledged credential. The
@@ -1299,6 +1327,24 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
     }
 }
 
+/// The transaction hash of a Credential whose payment settled before it was
+/// sent (a Tempo push hash or Zone withdrawal), empty when it carries none, or
+/// `None` for a Credential the provider can still roll back.
+fn settled_transaction_hash(credential: &PaymentCredential) -> Option<String> {
+    matches!(
+        credential.payload.get("type").and_then(Value::as_str),
+        Some("hash" | "zone")
+    )
+    .then(|| {
+        credential
+            .payload
+            .get("hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    })
+}
+
 /// Whether a Receipt frame's body identifies the server's acceptance of the
 /// pending payment: a `success` status, a `reference` string and the
 /// Challenge's method. The rest of the body may still be unreadable.
@@ -1344,24 +1390,28 @@ mod tests {
     fn receipt_deadline_is_disarmed_by_progress_and_never_extended() {
         let mut state = ReceiptDeadline::AwaitingProgress;
         assert!(state.is_armed());
+        assert!(!state.progressed());
         assert!(!state.observe(InboundFrame::Other));
         assert!(!state.observe(InboundFrame::Progress));
         assert_eq!(state, ReceiptDeadline::Progressing);
         assert!(!state.is_armed());
+        assert!(state.progressed());
         // The first unacknowledging Receipt re-arms it from now, once.
         assert!(state.observe(InboundFrame::UnacknowledgedReceipt));
-        assert_eq!(state, ReceiptDeadline::Final);
+        assert_eq!(state, ReceiptDeadline::Final { progressed: true });
         assert!(!state.observe(InboundFrame::UnacknowledgedReceipt));
         assert!(!state.observe(InboundFrame::Progress));
-        assert_eq!(state, ReceiptDeadline::Final);
+        assert_eq!(state, ReceiptDeadline::Final { progressed: true });
+        assert!(state.progressed());
 
         // An unacknowledging Receipt before any progress keeps the original
         // deadline.
         let mut state = ReceiptDeadline::AwaitingProgress;
         assert!(!state.observe(InboundFrame::UnacknowledgedReceipt));
-        assert_eq!(state, ReceiptDeadline::Final);
+        assert_eq!(state, ReceiptDeadline::Final { progressed: false });
         assert!(!state.observe(InboundFrame::Progress));
         assert!(state.is_armed());
+        assert!(!state.progressed());
     }
 
     #[test]
