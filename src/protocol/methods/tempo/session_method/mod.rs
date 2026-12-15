@@ -37,6 +37,10 @@ use crate::protocol::core::{PaymentCredential, Receipt};
 use crate::protocol::intents::SessionRequest;
 use crate::protocol::traits::{SessionMethod as SessionMethodTrait, VerificationError};
 
+/// Error for a close voucher below the channel's spent amount. It omits the
+/// amount, which only the payer may learn.
+const CLOSE_BELOW_SPENT: &str = "close voucher amount is below spent";
+
 /// Configuration for the Tempo session method.
 #[derive(Debug, Clone)]
 pub struct SessionMethodConfig {

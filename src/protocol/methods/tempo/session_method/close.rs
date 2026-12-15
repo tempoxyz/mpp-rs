@@ -53,24 +53,24 @@ pub(super) fn close_transaction_nonce_fields(
 /// public on-chain and must not close the channel when presented again
 /// (GHSA-mv9j-8jvg-j8mr). The one exception is a funded channel nothing was
 /// ever settled on, which can be closed at zero to refund the payer.
+///
+/// The settled check runs before the spent check, so a replayed settled
+/// voucher learns nothing about what the channel spent since.
 pub(super) fn validate_close_amount(
     cumulative_amount: u128,
     spent: u128,
     on_chain_settled: u128,
     on_chain_deposit: u128,
 ) -> Result<(), VerificationError> {
-    if cumulative_amount < spent {
-        return Err(VerificationError::new(format!(
-            "close voucher amount must be >= {} (spent)",
-            spent,
-        )));
-    }
     let refunds_untouched = cumulative_amount == 0 && on_chain_settled == 0 && on_chain_deposit > 0;
     if cumulative_amount <= on_chain_settled && !refunds_untouched {
         return Err(VerificationError::new(format!(
             "close voucher amount must be > {} (on-chain settled)",
             on_chain_settled,
         )));
+    }
+    if cumulative_amount < spent {
+        return Err(VerificationError::new(super::CLOSE_BELOW_SPENT));
     }
     if cumulative_amount > on_chain_deposit {
         return Err(VerificationError::amount_exceeds_deposit(
@@ -391,8 +391,8 @@ where
         let chain_id = self.resolve_chain_id(details);
 
         // Authenticate the voucher before comparing it against the channel:
-        // the amount checks report the channel's spent amount, which only the
-        // payer may learn.
+        // the amount checks reveal how the voucher compares with the channel's
+        // spent amount, which only the payer may learn.
         let sig_bytes = precompile::parse_signature_for::<P>(escrow, signature_str)?;
         let opening_commitment = self.resolve_opening_commitment(&channel).await?;
         let is_valid = precompile::verify_voucher_for(
