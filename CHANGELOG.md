@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.25.1 (2026-12-15)
+
+### Patch Changes
+
+- Changed Tempo fee-token resolution to prefer a token whose balance could not be read over one known to be too low for gas, and over a pathUSD fallback whose balance was read as zero. A MACH charge keeps a held token below its estimated gas budget unless the pathUSD fallback could not be read. (by @brendanjryan, [#857](https://github.com/tempoxyz/mpp-rs/pull/857))
+- Changed the Tempo client and fee payer to spend and pay gas in OUSD first, as mppx does: autoswap tries OUSD, USDC.e, then pathUSD, and the default fee tokens are OUSD, the network's default currency, then pathUSD. Gas is paid in the first of these whose balance covers the gas budget (pathUSD when no balance is known), and an unsponsored charge uses the payer's fee-token preference, else its currency unless that balance cannot cover the charge plus gas. (by @brendanjryan, [#857](https://github.com/tempoxyz/mpp-rs/pull/857))
+
 ## 0.25.0 (2026-12-15)
 
 ### Minor Changes
