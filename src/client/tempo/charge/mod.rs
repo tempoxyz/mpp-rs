@@ -1673,6 +1673,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_mach_charge_skips_path_usd_fallback_read_as_zero() {
+        use crate::protocol::methods::tempo::{DEFAULT_CURRENCY_MAINNET, OUSD};
+        // An unread OUSD beats a pathUSD read as zero.
+        assert_eq!(
+            mach_fee_token(&[Rpc::Fail, Rpc::Balance(0), Rpc::Balance(0)], false).await,
+            token(OUSD)
+        );
+        assert_eq!(
+            mach_fee_token(&[Rpc::Balance(0), Rpc::Fail, Rpc::Balance(0)], false).await,
+            token(DEFAULT_CURRENCY_MAINNET)
+        );
+    }
+
+    #[tokio::test]
     async fn test_access_key_mach_charge_never_pays_gas_in_ousd() {
         use crate::protocol::methods::tempo::{DEFAULT_CURRENCY_MAINNET, PATH_USD};
         // pathUSD, then USDC.e: OUSD is never read.
