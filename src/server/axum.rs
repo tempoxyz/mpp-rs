@@ -158,6 +158,8 @@ impl PaymentProblem {
             };
         }
         let problem = error.to_problem_details(offers.first().map(|offer| offer.id.as_str()));
+        // The hint quotes every offer and says how to recover, as mppx's does.
+        let problem = super::problem::with_payment_hint(problem, &offers);
         Self { problem, offers }
     }
 }

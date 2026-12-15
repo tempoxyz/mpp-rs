@@ -36,6 +36,7 @@ mod events;
 #[cfg(feature = "tempo")]
 mod metered;
 mod mpp;
+mod problem;
 pub mod sse;
 pub mod transport;
 

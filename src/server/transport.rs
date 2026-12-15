@@ -172,6 +172,9 @@ impl Transport for HttpTransport {
         // Name the challenge only when it is sent in `WWW-Authenticate`.
         if www_auth.is_some() && retryable {
             problem = problem.with_challenge_id(ctx.challenge.id.as_str());
+            // The hint quotes the offer and says how to recover, as mppx's does.
+            problem =
+                super::problem::with_payment_hint(problem, std::slice::from_ref(ctx.challenge));
         }
 
         let body = serde_json::to_string(&problem).unwrap_or_default();
@@ -466,11 +469,18 @@ mod tests {
         assert!(resp
             .headers()
             .contains_key(http_types::header::WWW_AUTHENTICATE));
-        // Retry-After is a header, never a problem details member.
-        let body: serde_json::Value = serde_json::from_str(resp.body()).unwrap();
+        // Retry-After is a header, never a problem details member; the hint
+        // says how long to wait.
+        let mut body: serde_json::Value = serde_json::from_str(resp.body()).unwrap();
+        assert!(body["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Wait at least 5 seconds"));
         let plain = MppError::verification_failed("settlement pending");
-        let plain_body: serde_json::Value =
+        let mut plain_body: serde_json::Value =
             serde_json::from_str(respond(Some(&plain)).body()).unwrap();
+        body.as_object_mut().unwrap().remove("hint");
+        plain_body.as_object_mut().unwrap().remove("hint");
         assert_eq!(body, plain_body);
 
         let internal = MppError::Internal("rpc unavailable".into())
