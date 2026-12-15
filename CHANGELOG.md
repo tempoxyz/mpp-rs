@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.26.0 (2026-12-15)
+
+### Minor Changes
+
+- Tightened `parse_authorization` and `parse_receipt` to reject a tab after the Payment scheme, `=` padding and the standard base64 alphabet, as mppx's `Credential.deserialize` and `Receipt.deserialize` do. Kept accepting those legacy encodings, with a one-time warning, in the server's credential ingestion and in `Receipt::from_response`. (by @brendanjryan, [#876](https://github.com/tempoxyz/mpp-rs/pull/876))
+
+### Patch Changes
+
+- Fixed `MppWsConnect` paying a new Challenge that arrived before any Data, `needVoucher` frame or Receipt answered a Tempo push (`hash`) or Zone payment: it now ends the connection with `PaymentOutcomeUnknown` carrying the transaction hash instead of paying again, as mppx's HTTP client does for a `402` after a push payment. A Challenge that arrives after the server served the payment is still paid. (by @brendanjryan, [#876](https://github.com/tempoxyz/mpp-rs/pull/876))
+
 ## 0.25.2 (2026-12-15)
 
 ### Patch Changes
