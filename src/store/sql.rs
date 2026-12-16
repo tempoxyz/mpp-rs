@@ -8,7 +8,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{validate_ttl, Store, StoreError};
+use super::atomic::{now_ms, update_conflict};
+use super::{
+    validate_ttl, AtomicStore, BoxFuture, Change, ReplayMarker, Store, StoreError, UpdateFn,
+    DEFAULT_MAX_UPDATE_ATTEMPTS,
+};
 
 /// Placeholder style of a [`SqlDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +54,13 @@ pub trait SqlDriver: Send + Sync {
 ///
 /// The table has columns `key TEXT PRIMARY KEY, value TEXT NOT NULL, expires DOUBLE
 /// PRECISION` (`expires` in milliseconds since the Unix epoch, set only by
-/// [`Store::put_if_absent_with_ttl`] and [`Store::put_with_ttl`]). Rows past their `expires` read as absent
+/// [`Store::put_if_absent_with_ttl`], [`Store::put_with_ttl`] and replay markers that
+/// [`try_claim`](super::try_claim) writes, as mppx does).
+///
+/// [`AtomicStoreExt::update`](super::AtomicStoreExt::update) commits with a
+/// compare-and-swap on the stored text and retries a conflict after a jittered backoff,
+/// up to [`with_max_attempts`](Self::with_max_attempts) times (32 by default).
+/// [`try_claim`](super::try_claim) claims in one statement. Rows past their `expires` read as absent
 /// and are replaced by the next insert. Needs `ON CONFLICT` and `RETURNING`
 /// (Postgres, SQLite 3.35+).
 ///
@@ -64,6 +74,7 @@ pub struct SqlStore<D> {
     table: String,
     create_table: bool,
     ready: AtomicBool,
+    max_attempts: usize,
 }
 
 impl<D: SqlDriver> SqlStore<D> {
@@ -74,7 +85,15 @@ impl<D: SqlDriver> SqlStore<D> {
             table: "mppx_store".to_owned(),
             create_table: true,
             ready: AtomicBool::new(false),
+            max_attempts: DEFAULT_MAX_UPDATE_ATTEMPTS,
         }
+    }
+
+    /// Attempts an update makes before it fails with an update conflict, as mppx's
+    /// `maxAttempts` (default [`DEFAULT_MAX_UPDATE_ATTEMPTS`], at least 1).
+    pub fn with_max_attempts(mut self, max_attempts: usize) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self
     }
 
     /// Uses `table`, optionally schema-qualified (`schema.table`).
@@ -189,20 +208,28 @@ impl<D: SqlDriver> SqlStore<D> {
         Ok(!rows.is_empty())
     }
 
-    /// Writes `value` (or deletes, for `None`) only if `key` still holds the live raw `expected`.
+    /// Writes `value` with `expires` (or deletes, for `None`) only if `key` still holds the
+    /// live raw `expected`.
     async fn swap(
         &self,
         key: &str,
         expected: &str,
         value: Option<&str>,
+        expires: Option<f64>,
     ) -> Result<bool, StoreError> {
         let now = SqlParam::Float(Some(now_ms()));
         let rows = match value {
             Some(value) => {
                 self.query(
-                    "UPDATE {table} SET value = ?, expires = NULL WHERE key = ? AND value = ? \
+                    "UPDATE {table} SET value = ?, expires = ? WHERE key = ? AND value = ? \
                      AND (expires IS NULL OR expires > ?) RETURNING key",
-                    &[text(value), text(key), text(expected), now],
+                    &[
+                        text(value),
+                        SqlParam::Float(expires),
+                        text(key),
+                        text(expected),
+                        now,
+                    ],
                 )
                 .await?
             }
@@ -280,14 +307,17 @@ impl<D: SqlDriver> Store for SqlStore<D> {
                 };
             };
             let expected_raw = serialize(&expected)?;
-            if self.swap(&key, &expected_raw, value.as_deref()).await? {
+            if self
+                .swap(&key, &expected_raw, value.as_deref(), None)
+                .await?
+            {
                 return Ok(true);
             }
             // The stored text may encode an equal value differently (another writer's
             // key order or number format): compare values, then swap against that text.
             match self.read(&key).await? {
                 Some(current) if current != expected_raw && parse(&current)? == expected => {
-                    self.swap(&key, &current, value.as_deref()).await
+                    self.swap(&key, &current, value.as_deref(), None).await
                 }
                 _ => Ok(false),
             }
@@ -319,6 +349,109 @@ impl<D: SqlDriver> Store for SqlStore<D> {
     }
 }
 
+impl<D: SqlDriver> AtomicStore for SqlStore<D> {
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut UpdateFn<'a>,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut raw = self.read(key).await?;
+            for attempt in 0..self.max_attempts {
+                let current = raw.as_deref().map(parse).transpose()?;
+                let value = match f(current) {
+                    Change::Noop { .. } => return Ok(()),
+                    Change::Set { value, .. } => Some(serialize(&value)?),
+                    Change::Delete { .. } => None,
+                };
+                let expires = value.as_deref().and_then(marker_expires);
+                let applied = match (&raw, value) {
+                    // Deleting a missing key changes nothing.
+                    (None, None) => true,
+                    // Inserts unless a live value appeared, replacing an expired one.
+                    (None, Some(value)) => self.claim(key, value, expires).await?,
+                    (Some(expected), value) => {
+                        self.swap(key, expected, value.as_deref(), expires).await?
+                    }
+                };
+                if applied {
+                    return Ok(());
+                }
+                if attempt + 1 < self.max_attempts {
+                    backoff(attempt).await;
+                    raw = self.read(key).await?;
+                }
+            }
+            Err(update_conflict("SQL store", key, self.max_attempts))
+        })
+    }
+
+    /// One statement: inserts the marker, or replaces one whose expiry has passed, as
+    /// mppx's `Store.sql()` does.
+    fn try_claim<'a>(
+        &'a self,
+        key: &'a str,
+        expires: u64,
+        owner: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let expires_ms = expires as f64;
+            if expires_ms <= now_ms() {
+                return Ok(false);
+            }
+            let marker = serialize(&ReplayMarker::new(expires, owner).to_value())?;
+            let claimed = self.claim(key, marker, Some(expires_ms)).await?;
+            // The claim's own expiry may have passed while the statement ran.
+            Ok(claimed && expires_ms > now_ms())
+        })
+    }
+
+    fn release_claim<'a>(
+        &'a self,
+        key: &'a str,
+        owner: &'a str,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let Some(raw) = self.read(key).await? else {
+                return Ok(());
+            };
+            let owned = ReplayMarker::from_value(&parse(&raw)?)
+                .is_some_and(|marker| marker.owner.as_deref() == Some(owner));
+            if owned {
+                self.swap(key, &raw, None, None).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The `expires` column for a serialized value: a replay marker's expiry, else `None`.
+fn marker_expires(raw: &str) -> Option<f64> {
+    let value = serde_json::from_str(raw).ok()?;
+    ReplayMarker::from_value(&value).map(|marker| marker.expires as f64)
+}
+
+/// Waits a random time below `min(2^(attempt + 1), 200)` milliseconds before retrying
+/// a conflicted update, as mppx does.
+async fn backoff(attempt: usize) {
+    use std::sync::atomic::AtomicU64;
+    static SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    // SplitMix64 over a shared counter and the clock: cheap jitter, not cryptographic.
+    let mut z = SEED
+        .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+        .wrapping_add(nanos);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
+    let cap_ms = 2f64.powi(attempt.min(8) as i32 + 1).min(200.0);
+    tokio::time::sleep(std::time::Duration::from_secs_f64(unit * cap_ms / 1000.0)).await;
+}
+
 /// An identifier, optionally schema-qualified: `[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?`.
 fn is_valid_table(table: &str) -> bool {
     let identifier = |part: &str| {
@@ -346,13 +479,6 @@ fn number_placeholders(text: &str) -> String {
         }
     }
     out
-}
-
-fn now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0)
 }
 
 fn text(value: &str) -> SqlParam {
@@ -510,6 +636,59 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert!(seen[0].contains(values), "{}", seen[0]);
         }
+    }
+
+    #[tokio::test]
+    async fn sql_store_update_fails_after_max_attempts_conflicts() {
+        use crate::store::{AtomicStoreExt, Change};
+        // Every read finds a value and every swap loses to another writer.
+        let respond = |sql: &str| {
+            Ok(if sql.starts_with("SELECT value") {
+                vec!["1".to_owned()]
+            } else {
+                vec![]
+            })
+        };
+        let swaps = |store: &SqlStore<FakeDriver>| {
+            let seen = store.driver.seen.lock().unwrap();
+            seen.iter().filter(|sql| sql.starts_with("UPDATE")).count()
+        };
+
+        let store = SqlStore::new(FakeDriver::new(SqlDialect::Sqlite, respond))
+            .with_create_table(false)
+            .with_max_attempts(4);
+        let mut calls = 0;
+        let error = store
+            .update("k", |current| {
+                calls += 1;
+                assert_eq!(current, Some(json!(1)));
+                Change::set(json!(2), ())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Store error: SQL store update of \"k\" conflicted 4 times."
+        );
+        assert_eq!(calls, 4);
+        assert_eq!(swaps(&store), 4);
+
+        // mppx's default: 32 attempts.
+        let store =
+            SqlStore::new(FakeDriver::new(SqlDialect::Sqlite, respond)).with_create_table(false);
+        let error = store
+            .update("k", |_| Change::set(json!(2), ()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("conflicted 32 times"), "{error}");
+        assert_eq!(swaps(&store), 32);
+
+        // A noop never writes, so it cannot conflict.
+        let store = SqlStore::new(FakeDriver::new(SqlDialect::Sqlite, respond))
+            .with_create_table(false)
+            .with_max_attempts(1);
+        assert_eq!(store.update("k", |_| Change::noop(7)).await.unwrap(), 7);
+        assert_eq!(swaps(&store), 0);
     }
 
     #[test]

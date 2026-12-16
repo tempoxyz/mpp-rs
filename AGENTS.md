@@ -27,7 +27,7 @@ A bare `cargo test` builds only the default features and skips most of the suite
 - `src/protocol/intents/`, `src/protocol/methods/{tempo,stripe}/`, `src/protocol/traits/`: intent requests, method schemas (Tempo transactions, vouchers, fee payers, proofs) and the `ChargeMethod`/session traits.
 - `src/server/`: the `Mpp` server (`mpp/issue.rs`, `mpp/verify.rs`, `mpp/session.rs`), Tempo and Stripe methods, Axum extractors, Tower middleware, SSE, metering and WebSocket sessions.
 - `src/client/`: `PaymentProvider`s for Tempo and Stripe, the `Fetch` extension, reqwest `PaymentMiddleware`, Challenge selection, `AcceptPaymentPolicy`, the forward proxy and the WebSocket client.
-- `src/mcp.rs`, `src/mcp/`: the MCP transport. `src/proxy/`: the paid-API proxy service. `src/store.rs`: `Store`, `MemoryStore`, `FileStore`; the client session store, with SQLite behind `sqlite`, is in `src/client/tempo/session/store.rs`.
+- `src/mcp.rs`, `src/mcp/`: the MCP transport. `src/proxy/`: the paid-API proxy service. `src/store.rs`, `src/store/`: the key-value stores (see Stores below); the client session store, with SQLite behind `sqlite`, is in `src/client/tempo/session/store.rs`.
 - `crates/alloy-transport-mpp/`: Alloy HTTP and WebSocket transports that pay for RPC (`publish = false`).
 - `examples/`: workspace example crates (basic, axum-extractor, catalog-client, charge-relay, session, stripe, ws).
 - `tests/`: integration tests; `tests/fixtures/` holds binary fixtures. Unit tests live next to the code (`#[cfg(test)]` and `tests.rs` modules).
@@ -54,6 +54,16 @@ A bare `cargo test` builds only the default features and skips most of the suite
   Bump with `patch` for fixes and additive changes and `minor` for breaking ones while the crate is pre-1.0. Docs-only and CI-only changes need none.
 - Commits and pull request titles use Conventional Commits (`feat(tempo): ...`, `fix: ...`, `!` for breaking); the release workflow reads them.
 - mpp-tools' daily SDK Conformance Monitor runs the cross-SDK conformance suite against `main` with the `rust` adapter and opens a `conformance-failure` issue in tempoxyz/mpp-tools when it fails; this repository's CI does not run it. Protocol changes add or update vectors there.
+
+## Stores
+
+The store interface matches mppx's `Store.ts`, and the same interface ships in pympp and mpp-go:
+
+- `Store`: `get`, `put`, `put_with_ttl` (mppx's `put` with `ttlMs`; reads return `None` after expiry, and a later `put` or update replaces the value and expiry) and `delete`.
+- `AtomicStore` (`src/store/atomic.rs`): optional, so custom stores without atomics keep compiling. Implementors write `update_raw`; callers use `AtomicStoreExt::update(key, |current| Change::...)`, whose function may run again on a conflict and must be pure. Compare-and-swap backends retry with jittered backoff up to `DEFAULT_MAX_UPDATE_ATTEMPTS` (32), then fail with mppx's "update of ... conflicted N times" error.
+- `try_claim`/`release_claim`: mppx's replay claims (`{"expires", "owner"?, "type": "mppx:replay"}`) built on `update`; a store overrides the `AtomicStore::try_claim`/`release_claim` hooks only with a single-statement primitive, as `SqlStore` does.
+- `MemoryStore`, `FileStore` (an exclusive `.mpp-store.lock` for writes, TTL values as mppx's `mppx:expiring` record) and `SqlStore` (TTL in its `expires` column) implement both. `compare_exchange`, `put_if_absent` and `put_if_absent_with_ttl` stay for existing callers but are superseded by `update` and `try_claim`.
+- Every store runs the shared contract suite in `src/store/contract.rs`; a new store adds a test there. Postgres runs when `MPP_TEST_POSTGRES_URL` is set.
 
 ## Releases
 
