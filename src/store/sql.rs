@@ -292,74 +292,6 @@ impl<D: SqlDriver> Store for SqlStore<D> {
             Ok(())
         })
     }
-
-    fn compare_exchange(
-        &self,
-        key: &str,
-        expected: Option<serde_json::Value>,
-        value: Option<serde_json::Value>,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        let key = key.to_owned();
-        Box::pin(async move {
-            let value = value.map(encode).transpose()?;
-            let expires = value.as_deref().and_then(expires_of);
-            let Some(expected) = expected else {
-                return match value {
-                    Some(value) => self.claim(&key, value, expires).await,
-                    None => Ok(self.read(&key).await?.is_none()),
-                };
-            };
-            let expected_raw = encode(expected.clone())?;
-            if self
-                .swap(&key, &expected_raw, value.as_deref(), expires)
-                .await?
-            {
-                return Ok(true);
-            }
-            // The stored text may encode an equal value differently (another writer's
-            // key order or number format): compare values, then swap against that text.
-            match self.read(&key).await? {
-                Some(current) if current != expected_raw && decode(&current)? == Some(expected) => {
-                    self.swap(&key, &current, value.as_deref(), expires).await
-                }
-                _ => Ok(false),
-            }
-        })
-    }
-
-    fn put_if_absent(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        let key = key.to_owned();
-        Box::pin(async move {
-            let raw = encode(value)?;
-            let expires = expires_of(&raw);
-            self.claim(&key, raw, expires).await
-        })
-    }
-
-    fn put_if_absent_with_ttl(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-        ttl: std::time::Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        let key = key.to_owned();
-        Box::pin(async move {
-            // A reservation that expires before it is recorded is refused.
-            if ttl.is_zero() {
-                return Ok(false);
-            }
-            let expires = expires_after(ttl);
-            let raw = serialize(&expiring(value, expires))?;
-            let expires = expires as f64;
-            let claimed = self.claim(&key, raw, Some(expires)).await?;
-            // The reservation's own expiry may have passed while the statement ran.
-            Ok(claimed && expires > now_ms())
-        })
-    }
 }
 
 impl<D: SqlDriver> AtomicStore for SqlStore<D> {
@@ -413,7 +345,7 @@ impl<D: SqlDriver> AtomicStore for SqlStore<D> {
                 return Ok(false);
             }
             let marker = serialize(&ReplayMarker::new(expires, owner).to_value())?;
-            let claimed = self.claim(key, marker, Some(expires_ms)).await?;
+            let claimed = self.claim(key, marker.clone(), expires_of(&marker)).await?;
             // The claim's own expiry may have passed while the statement ran.
             Ok(claimed && expires_ms > now_ms())
         })
@@ -444,7 +376,8 @@ impl<D: SqlDriver> AtomicStore for SqlStore<D> {
 fn expires_of(raw: &str) -> Option<f64> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     if let Some(marker) = ReplayMarker::from_value(&value) {
-        return Some(marker.expires as f64);
+        // A claim that never expires keeps no expiry, as a permanent value.
+        return (marker.expires < NEVER_EXPIRES).then_some(marker.expires as f64);
     }
     if !is_expiring(&value) {
         return None;
@@ -815,8 +748,7 @@ mod tests {
         Fut: Future<Output = SqlStore<D>>,
     {
         get_put_delete(&make("get_put_delete").await).await;
-        compare_exchange(&make("compare_exchange").await).await;
-        put_if_absent(&make("put_if_absent").await).await;
+        legacy_replay_rows(&make("legacy_replay_rows").await).await;
         expiring_claims(&make("expiring_claims").await).await;
         expiring_puts(&make("expiring_puts").await).await;
         concurrent_claims(&make("concurrent_claims").await).await;
@@ -829,14 +761,22 @@ mod tests {
             .put("permanent", json!(1), PutOptions::default())
             .await
             .unwrap();
-        assert!(store
-            .put_if_absent_with_ttl("short", json!(2), Duration::from_millis(100))
+        store
+            .put(
+                "short",
+                json!(2),
+                PutOptions::with_ttl(Duration::from_millis(100)),
+            )
             .await
-            .unwrap());
-        assert!(store
-            .put_if_absent_with_ttl("live", json!(3), Duration::from_secs(60))
+            .unwrap();
+        store
+            .put(
+                "live",
+                json!(3),
+                PutOptions::with_ttl(Duration::from_secs(60)),
+            )
             .await
-            .unwrap());
+            .unwrap();
         assert_eq!(store.purge_expired().await.unwrap(), 0);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(store.purge_expired().await.unwrap(), 1);
@@ -867,129 +807,86 @@ mod tests {
     }
 
     #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
-    async fn compare_exchange(store: &dyn Store) {
-        // Absent key: (None, None) reports absence, (None, Some) inserts once.
-        assert!(store.compare_exchange("k", None, None).await.unwrap());
-        assert!(store
-            .compare_exchange("k", None, Some(json!(1)))
-            .await
-            .unwrap());
-        assert!(!store
-            .compare_exchange("k", None, Some(json!(2)))
-            .await
-            .unwrap());
-        assert!(!store.compare_exchange("k", None, None).await.unwrap());
-        assert_eq!(store.get("k").await.unwrap(), Some(json!(1)));
+    fn in_ms(ms: u64) -> u64 {
+        now_ms() as u64 + ms
+    }
 
-        // Swap succeeds only from the expected value.
-        assert!(store
-            .compare_exchange("k", Some(json!(1)), Some(json!(2)))
+    /// Rows as mpp-rs 0.26's `put_if_absent` and `put_if_absent_with_ttl` wrote them: the
+    /// value (`true`) as plain JSON, with the reservation's expiry only in the `expires`
+    /// column, or none. They stay claimed until that expiry, or forever without one.
+    #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
+    async fn legacy_replay_rows<D: SqlDriver>(store: &SqlStore<D>) {
+        use crate::store::{release_claim, try_claim};
+        let insert = |key: &'static str, expires: Option<f64>| async move {
+            store
+                .query(
+                    "INSERT INTO {table} (key, value, expires) VALUES (?, 'true', ?)",
+                    &[text(key), SqlParam::Float(expires)],
+                )
+                .await
+                .unwrap();
+        };
+        insert("permanent", None).await;
+        insert("live", Some(in_ms(60_000) as f64)).await;
+        insert("expired", Some(1.0)).await;
+        let expires = in_ms(120_000);
+        assert!(!try_claim(store, "permanent", expires, None).await.unwrap());
+        assert!(!try_claim(store, "live", expires, None).await.unwrap());
+        assert!(try_claim(store, "expired", expires, None).await.unwrap());
+        // A release never deletes a row that isn't this owner's replay marker.
+        release_claim(store, "permanent", "owner").await.unwrap();
+        release_claim(store, "live", "owner").await.unwrap();
+        assert_eq!(store.get("permanent").await.unwrap(), Some(json!(true)));
+        assert_eq!(store.get("live").await.unwrap(), Some(json!(true)));
+        // The update fallback agrees with the single-statement claim.
+        assert!(!AtomicStore::try_claim(store, "permanent", expires, None)
             .await
             .unwrap());
-        assert!(!store
-            .compare_exchange("k", Some(json!(1)), Some(json!(3)))
-            .await
-            .unwrap());
-        assert_eq!(store.get("k").await.unwrap(), Some(json!(2)));
+    }
 
-        // Expected value on an absent key conflicts.
-        assert!(!store
-            .compare_exchange("missing", Some(json!(1)), Some(json!(2)))
-            .await
-            .unwrap());
-        assert_eq!(store.get("missing").await.unwrap(), None);
+    #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
+    async fn expiring_claims<D: SqlDriver>(store: &SqlStore<D>) {
+        use crate::store::try_claim;
+        assert!(try_claim(store, "n", in_ms(300), None).await.unwrap());
+        // Refused while live, and the live claim is kept.
+        assert!(!try_claim(store, "n", in_ms(60_000), None).await.unwrap());
+        let marker = store.get("n").await.unwrap().unwrap();
+        assert!(ReplayMarker::from_value(&marker).is_some());
 
-        // Delete by swap.
-        assert!(!store
-            .compare_exchange("k", Some(json!(1)), None)
-            .await
-            .unwrap());
-        assert!(store
-            .compare_exchange("k", Some(json!(2)), None)
-            .await
-            .unwrap());
-        assert_eq!(store.get("k").await.unwrap(), None);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Expired: reads as missing and can be claimed again.
+        assert_eq!(store.get("n").await.unwrap(), None);
+        assert!(try_claim(store, "n", in_ms(60_000), None).await.unwrap());
 
-        // An equal value stored with another key order still matches.
+        // A claim never evicts a permanent value.
         store
-            .put("obj", json!({"b": 1, "a": 2}), PutOptions::default())
+            .put("k", json!("first"), PutOptions::default())
             .await
             .unwrap();
-        assert!(store
-            .compare_exchange("obj", Some(json!({"a": 2, "b": 1})), Some(json!({"c": 3})))
-            .await
-            .unwrap());
-        assert_eq!(store.get("obj").await.unwrap(), Some(json!({"c": 3})));
-    }
-
-    #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
-    async fn put_if_absent(store: &dyn Store) {
-        assert!(store.put_if_absent("k", json!("first")).await.unwrap());
-        assert!(!store.put_if_absent("k", json!("second")).await.unwrap());
+        assert!(!try_claim(store, "k", in_ms(60_000), None).await.unwrap());
         assert_eq!(store.get("k").await.unwrap(), Some(json!("first")));
-
-        // A reservation never evicts a permanent entry.
-        assert!(!store
-            .put_if_absent_with_ttl("k", json!("claim"), Duration::from_secs(60))
-            .await
-            .unwrap());
-        assert_eq!(store.get("k").await.unwrap(), Some(json!("first")));
-    }
-
-    #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
-    async fn expiring_claims(store: &dyn Store) {
-        let ttl = Duration::from_millis(300);
-        assert!(store
-            .put_if_absent_with_ttl("n", json!(1), ttl)
-            .await
-            .unwrap());
-        // Refused while live, and the live claim is kept.
-        assert!(!store
-            .put_if_absent_with_ttl("n", json!(2), ttl)
-            .await
-            .unwrap());
-        assert!(!store.put_if_absent("n", json!(2)).await.unwrap());
-        assert!(!store
-            .compare_exchange("n", None, Some(json!(2)))
-            .await
-            .unwrap());
-        assert_eq!(store.get("n").await.unwrap(), Some(json!(1)));
-
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        // Expired: reads as missing, no longer matches, and can be claimed again.
-        assert_eq!(store.get("n").await.unwrap(), None);
-        assert!(!store
-            .compare_exchange("n", Some(json!(1)), Some(json!(3)))
-            .await
-            .unwrap());
-        assert!(store
-            .put_if_absent_with_ttl("n", json!(4), Duration::from_secs(60))
-            .await
-            .unwrap());
-        assert_eq!(store.get("n").await.unwrap(), Some(json!(4)));
-
-        // Plain inserts also replace an expired claim, and keep it permanently.
-        assert!(store
-            .put_if_absent_with_ttl("m", json!(1), ttl)
-            .await
-            .unwrap());
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(store.put_if_absent("m", json!(2)).await.unwrap());
-        assert!(!store
-            .put_if_absent_with_ttl("m", json!(3), ttl)
-            .await
-            .unwrap());
-        assert_eq!(store.get("m").await.unwrap(), Some(json!(2)));
 
         // A claim that expires before it is recorded is refused.
-        assert!(!store
-            .put_if_absent_with_ttl("zero", json!(1), Duration::ZERO)
+        assert!(!try_claim(store, "past", in_ms(0).saturating_sub(1), None)
             .await
             .unwrap());
+
+        // A claim that never expires keeps no `expires` column.
+        assert!(try_claim(store, "forever", NEVER_EXPIRES, None)
+            .await
+            .unwrap());
+        let column = store
+            .query(
+                "SELECT CAST(COALESCE(expires, -1) AS TEXT) FROM {table} WHERE key = ?",
+                &[text("forever")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(column[0].parse::<f64>().unwrap(), -1.0);
     }
 
     #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
-    async fn expiring_puts(store: &dyn Store) {
+    async fn expiring_puts<D: SqlDriver>(store: &SqlStore<D>) {
         let ttl = Duration::from_millis(300);
         store
             .put("n", json!(1), PutOptions::with_ttl(ttl))
@@ -1004,7 +901,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.get("n").await.unwrap(), Some(json!(1)));
-        assert!(!store.put_if_absent("n", json!(2)).await.unwrap());
+        assert!(!crate::store::try_claim(store, "n", in_ms(60_000), None)
+            .await
+            .unwrap());
         assert!(store
             .put("zero", json!(1), PutOptions::with_ttl(Duration::ZERO))
             .await
@@ -1015,15 +914,16 @@ mod tests {
         // Expired: reads as missing and can be claimed again; a plain put dropped the expiry.
         assert_eq!(store.get("n").await.unwrap(), None);
         assert_eq!(store.get("replaced").await.unwrap(), Some(json!(2)));
-        assert!(store.put_if_absent("n", json!(3)).await.unwrap());
-        assert_eq!(store.get("n").await.unwrap(), Some(json!(3)));
+        assert!(crate::store::try_claim(store, "n", in_ms(60_000), None)
+            .await
+            .unwrap());
     }
 
     #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
-    async fn concurrent_claims(store: &dyn Store) {
+    async fn concurrent_claims<D: SqlDriver>(store: &SqlStore<D>) {
+        let expires = in_ms(60_000);
         let results = futures_util::future::join_all(
-            (0..20)
-                .map(|i| store.put_if_absent_with_ttl("nonce", json!(i), Duration::from_secs(60))),
+            (0..20).map(|_| crate::store::try_claim(store, "nonce", expires, None)),
         )
         .await;
         let claimed = results.into_iter().filter(|r| *r.as_ref().unwrap()).count();
@@ -1218,25 +1118,27 @@ mod tests {
                 .unwrap()
         }))
         .await;
-        let results =
-            futures_util::future::join_all(stores.iter().enumerate().map(|(i, s)| {
-                s.put_if_absent_with_ttl("nonce", json!(i), Duration::from_secs(60))
-            }))
-            .await;
-        assert_eq!(
-            results.into_iter().filter(|r| *r.as_ref().unwrap()).count(),
-            1
-        );
+        let expires = in_ms(60_000);
         let results = futures_util::future::join_all(
             stores
                 .iter()
-                .map(|s| s.compare_exchange("cas", None, Some(json!(1)))),
+                .map(|s| crate::store::try_claim(s, "nonce", expires, None)),
         )
         .await;
         assert_eq!(
             results.into_iter().filter(|r| *r.as_ref().unwrap()).count(),
             1
         );
+        // Concurrent increments from separate backends lose no write.
+        let results = futures_util::future::join_all(stores.iter().map(|s| {
+            crate::store::AtomicStoreExt::update(s, "count", |current| {
+                let next = current.and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+                crate::store::Change::set(next.into(), ())
+            })
+        }))
+        .await;
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(stores[0].get("count").await.unwrap(), Some(json!(10)));
 
         let without_create = SqlStore::new(postgres_client().await.unwrap())
             .with_table(format!("{schema}.missing"))

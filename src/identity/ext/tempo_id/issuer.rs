@@ -18,7 +18,7 @@ use crate::identity::ext::attestation::{
     IdentityError, SignParameters, SigningKey,
 };
 use crate::identity::{IdentityRequest, RejectionStatus, Verification, Verifier};
-use crate::store::Store;
+use crate::store::AtomicStore;
 
 /// The largest request body the issuer reads, in bytes.
 pub const MAX_BODY: usize = 4_096;
@@ -29,7 +29,7 @@ pub struct IssuerConfig {
     url: String,
     signing_key: SigningKey,
     client_ids: Vec<String>,
-    store: Arc<dyn Store>,
+    store: Arc<dyn AtomicStore>,
     types: Vec<String>,
     ttl: Option<u64>,
     allow: Option<AllowFn>,
@@ -59,12 +59,12 @@ impl IssuerConfig {
     /// An issuer at `url` (which attestations carry as `iss`) that signs with
     /// `signing_key`, exchanges tokens of the app `client_id`, and accepts each
     /// DPoP proof once with `store`, so a captured proof cannot be exchanged
-    /// again. The store must implement `put_if_absent_with_ttl` atomically.
+    /// again, as a replay claim ([`try_claim`](crate::store::try_claim)).
     pub fn new(
         url: impl Into<String>,
         signing_key: SigningKey,
         client_id: impl Into<String>,
-        store: Arc<dyn Store>,
+        store: Arc<dyn AtomicStore>,
     ) -> Self {
         Self {
             url: url.into(),
