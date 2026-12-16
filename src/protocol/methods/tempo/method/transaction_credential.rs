@@ -981,9 +981,12 @@ where
             if let (Some(store), Some(key), Some(fill)) =
                 (&self.store, &hosted_record, hosted_fill.take())
             {
-                store.put(key, fill).await.map_err(|e| {
-                    VerificationError::internal(format!("Failed to record sponsorship: {e}"))
-                })?;
+                store
+                    .put(key, fill, crate::store::PutOptions::default())
+                    .await
+                    .map_err(|e| {
+                        VerificationError::internal(format!("Failed to record sponsorship: {e}"))
+                    })?;
             }
 
             // Use eth_sendRawTransactionSync (EIP-7966) for single-call broadcast +

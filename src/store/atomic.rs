@@ -81,7 +81,7 @@ pub trait AtomicStore: Store {
     /// `f` and performs the [`Change`] it returns.
     ///
     /// Backends that commit with compare-and-swap call `f` again on a conflict, after
-    /// a jittered backoff, and fail with an update-conflict error after
+    /// a jittered backoff, and fail with [`StoreError::UpdateConflict`] after
     /// [`DEFAULT_MAX_UPDATE_ATTEMPTS`] attempts. A `Set` replaces any expiry the key had.
     fn update_raw<'a>(
         &'a self,
@@ -152,8 +152,8 @@ pub trait AtomicStoreExt: AtomicStore {
     ///
     /// `f` receives the current value (`None` when missing or expired) and returns a
     /// [`Change`]; `update` performs it and returns the change's result. `f` may run
-    /// more than once, so it must be free of side effects. Fails with an
-    /// update-conflict error when other writers win [`DEFAULT_MAX_UPDATE_ATTEMPTS`]
+    /// more than once, so it must be free of side effects. Fails with
+    /// [`StoreError::UpdateConflict`] when other writers win [`DEFAULT_MAX_UPDATE_ATTEMPTS`]
     /// times in a row.
     ///
     /// ```
@@ -290,10 +290,12 @@ pub async fn release_claim<S: AtomicStore + ?Sized>(
 /// The error for an update that lost `attempts` compare-and-swaps in a row, with
 /// mppx's message.
 #[cfg_attr(not(feature = "sql-store"), allow(dead_code))]
-pub(crate) fn update_conflict(label: &str, key: &str, attempts: usize) -> StoreError {
-    StoreError::Internal(format!(
-        "{label} update of \"{key}\" conflicted {attempts} times."
-    ))
+pub(crate) fn update_conflict(store: &str, key: &str, attempts: usize) -> StoreError {
+    StoreError::UpdateConflict {
+        store: store.to_owned(),
+        key: key.to_owned(),
+        attempts,
+    }
 }
 
 /// Milliseconds since the Unix epoch.

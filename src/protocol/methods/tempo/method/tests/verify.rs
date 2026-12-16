@@ -213,6 +213,7 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
             &self,
             _key: &str,
             _value: serde_json::Value,
+            _options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             Box::pin(async { Ok(()) })
         }

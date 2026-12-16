@@ -228,10 +228,11 @@ impl crate::store::Store for ClaimProbeStore {
         &self,
         key: &str,
         value: serde_json::Value,
+        options: crate::store::PutOptions,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
     > {
-        self.inner.put(key, value)
+        self.inner.put(key, value, options)
     }
 
     fn delete(

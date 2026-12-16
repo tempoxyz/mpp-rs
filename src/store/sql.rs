@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::atomic::{now_ms, update_conflict};
 use super::{
-    validate_ttl, AtomicStore, BoxFuture, Change, ReplayMarker, Store, StoreError, UpdateFn,
-    DEFAULT_MAX_UPDATE_ATTEMPTS,
+    escape, expires_after, expiring, is_expiring, unwrap_expiring, validate_ttl, AtomicStore,
+    BoxFuture, Change, PutOptions, ReplayMarker, Store, StoreError, UpdateFn,
+    DEFAULT_MAX_UPDATE_ATTEMPTS, NEVER_EXPIRES,
 };
 
 /// Placeholder style of a [`SqlDriver`].
@@ -53,15 +54,17 @@ pub trait SqlDriver: Send + Sync {
 /// Atomic [`Store`] on a SQL database, as mppx's `Store.sql()`.
 ///
 /// The table has columns `key TEXT PRIMARY KEY, value TEXT NOT NULL, expires DOUBLE
-/// PRECISION` (`expires` in milliseconds since the Unix epoch, set only by
-/// [`Store::put_if_absent_with_ttl`], [`Store::put_with_ttl`] and replay markers that
-/// [`try_claim`](super::try_claim) writes, as mppx does).
+/// PRECISION`, as mppx's. A value put with a TTL is stored as mppx's expiring record,
+/// `{"expires": <Unix ms>, "type": "mppx:expiring", "value": ...}`, and `expires` (milliseconds
+/// since the Unix epoch) mirrors the expiry of that record or of a replay marker that
+/// [`try_claim`](super::try_claim) writes, so tables are shared with mppx both ways.
 ///
 /// [`AtomicStoreExt::update`](super::AtomicStoreExt::update) commits with a
 /// compare-and-swap on the stored text and retries a conflict after a jittered backoff,
 /// up to [`with_max_attempts`](Self::with_max_attempts) times (32 by default).
-/// [`try_claim`](super::try_claim) claims in one statement. Rows past their `expires` read as absent
-/// and are replaced by the next insert. Needs `ON CONFLICT` and `RETURNING`
+/// [`try_claim`](super::try_claim) claims in one statement. Rows past their `expires` read as
+/// absent (rows written by mpp-rs 0.26 keep their expiry only in that column) and are replaced
+/// by the next insert. Needs `ON CONFLICT` and `RETURNING`
 /// (Postgres, SQLite 3.35+).
 ///
 /// ```ignore
@@ -209,7 +212,7 @@ impl<D: SqlDriver> SqlStore<D> {
     }
 
     /// Writes `value` with `expires` (or deletes, for `None`) only if `key` still holds the
-    /// live raw `expected`.
+    /// raw `expected`. Like mppx's, the statement compares only the text, not the expiry.
     async fn swap(
         &self,
         key: &str,
@@ -217,27 +220,24 @@ impl<D: SqlDriver> SqlStore<D> {
         value: Option<&str>,
         expires: Option<f64>,
     ) -> Result<bool, StoreError> {
-        let now = SqlParam::Float(Some(now_ms()));
         let rows = match value {
             Some(value) => {
                 self.query(
                     "UPDATE {table} SET value = ?, expires = ? WHERE key = ? AND value = ? \
-                     AND (expires IS NULL OR expires > ?) RETURNING key",
+                     RETURNING key",
                     &[
                         text(value),
                         SqlParam::Float(expires),
                         text(key),
                         text(expected),
-                        now,
                     ],
                 )
                 .await?
             }
             None => {
                 self.query(
-                    "DELETE FROM {table} WHERE key = ? AND value = ? \
-                     AND (expires IS NULL OR expires > ?) RETURNING key",
-                    &[text(key), text(expected), now],
+                    "DELETE FROM {table} WHERE key = ? AND value = ? RETURNING key",
+                    &[text(key), text(expected)],
                 )
                 .await?
             }
@@ -253,29 +253,31 @@ impl<D: SqlDriver> Store for SqlStore<D> {
     ) -> Pin<Box<dyn Future<Output = Result<Option<serde_json::Value>, StoreError>> + Send + '_>>
     {
         let key = key.to_owned();
-        Box::pin(async move { self.read(&key).await?.as_deref().map(parse).transpose() })
+        Box::pin(async move {
+            Ok(self
+                .read(&key)
+                .await?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .flatten())
+        })
     }
 
     fn put(
         &self,
         key: &str,
         value: serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-        let key = key.to_owned();
-        Box::pin(async move { self.upsert(&key, serialize(&value)?, None).await })
-    }
-
-    fn put_with_ttl(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-        ttl: std::time::Duration,
+        options: PutOptions,
     ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
         let key = key.to_owned();
         Box::pin(async move {
-            validate_ttl(ttl)?;
-            let expires = now_ms() + ttl.as_secs_f64() * 1000.0;
-            self.upsert(&key, serialize(&value)?, Some(expires)).await
+            let raw = match validate_ttl(options)? {
+                Some(ttl) => serialize(&expiring(value, expires_after(ttl)))?,
+                None => encode(value)?,
+            };
+            let expires = expires_of(&raw);
+            self.upsert(&key, raw, expires).await
         })
     }
 
@@ -299,16 +301,17 @@ impl<D: SqlDriver> Store for SqlStore<D> {
     ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
         let key = key.to_owned();
         Box::pin(async move {
-            let value = value.as_ref().map(serialize).transpose()?;
+            let value = value.map(encode).transpose()?;
+            let expires = value.as_deref().and_then(expires_of);
             let Some(expected) = expected else {
                 return match value {
-                    Some(value) => self.claim(&key, value, None).await,
+                    Some(value) => self.claim(&key, value, expires).await,
                     None => Ok(self.read(&key).await?.is_none()),
                 };
             };
-            let expected_raw = serialize(&expected)?;
+            let expected_raw = encode(expected.clone())?;
             if self
-                .swap(&key, &expected_raw, value.as_deref(), None)
+                .swap(&key, &expected_raw, value.as_deref(), expires)
                 .await?
             {
                 return Ok(true);
@@ -316,8 +319,8 @@ impl<D: SqlDriver> Store for SqlStore<D> {
             // The stored text may encode an equal value differently (another writer's
             // key order or number format): compare values, then swap against that text.
             match self.read(&key).await? {
-                Some(current) if current != expected_raw && parse(&current)? == expected => {
-                    self.swap(&key, &current, value.as_deref(), None).await
+                Some(current) if current != expected_raw && decode(&current)? == Some(expected) => {
+                    self.swap(&key, &current, value.as_deref(), expires).await
                 }
                 _ => Ok(false),
             }
@@ -330,7 +333,11 @@ impl<D: SqlDriver> Store for SqlStore<D> {
         value: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
         let key = key.to_owned();
-        Box::pin(async move { self.claim(&key, serialize(&value)?, None).await })
+        Box::pin(async move {
+            let raw = encode(value)?;
+            let expires = expires_of(&raw);
+            self.claim(&key, raw, expires).await
+        })
     }
 
     fn put_if_absent_with_ttl(
@@ -341,8 +348,14 @@ impl<D: SqlDriver> Store for SqlStore<D> {
     ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
         let key = key.to_owned();
         Box::pin(async move {
-            let expires = now_ms() + ttl.as_secs_f64() * 1000.0;
-            let claimed = self.claim(&key, serialize(&value)?, Some(expires)).await?;
+            // A reservation that expires before it is recorded is refused.
+            if ttl.is_zero() {
+                return Ok(false);
+            }
+            let expires = expires_after(ttl);
+            let raw = serialize(&expiring(value, expires))?;
+            let expires = expires as f64;
+            let claimed = self.claim(&key, raw, Some(expires)).await?;
             // The reservation's own expiry may have passed while the statement ran.
             Ok(claimed && expires > now_ms())
         })
@@ -358,13 +371,13 @@ impl<D: SqlDriver> AtomicStore for SqlStore<D> {
         Box::pin(async move {
             let mut raw = self.read(key).await?;
             for attempt in 0..self.max_attempts {
-                let current = raw.as_deref().map(parse).transpose()?;
+                let current = raw.as_deref().map(decode).transpose()?.flatten();
                 let value = match f(current) {
                     Change::Noop { .. } => return Ok(()),
-                    Change::Set { value, .. } => Some(serialize(&value)?),
+                    Change::Set { value, .. } => Some(encode(value)?),
                     Change::Delete { .. } => None,
                 };
-                let expires = value.as_deref().and_then(marker_expires);
+                let expires = value.as_deref().and_then(expires_of);
                 let applied = match (&raw, value) {
                     // Deleting a missing key changes nothing.
                     (None, None) => true,
@@ -415,6 +428,7 @@ impl<D: SqlDriver> AtomicStore for SqlStore<D> {
             let Some(raw) = self.read(key).await? else {
                 return Ok(());
             };
+            // A SELECT, then a DELETE only if the text is unchanged, as mppx's `Store.sql()`.
             let owned = ReplayMarker::from_value(&parse(&raw)?)
                 .is_some_and(|marker| marker.owner.as_deref() == Some(owner));
             if owned {
@@ -425,10 +439,30 @@ impl<D: SqlDriver> AtomicStore for SqlStore<D> {
     }
 }
 
-/// The `expires` column for a serialized value: a replay marker's expiry, else `None`.
-fn marker_expires(raw: &str) -> Option<f64> {
-    let value = serde_json::from_str(raw).ok()?;
-    ReplayMarker::from_value(&value).map(|marker| marker.expires as f64)
+/// The `expires` column for a serialized value: the expiry of a replay marker or an
+/// expiring record, else `None`, as mppx's `expiresOf`.
+fn expires_of(raw: &str) -> Option<f64> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Some(marker) = ReplayMarker::from_value(&value) {
+        return Some(marker.expires as f64);
+    }
+    if !is_expiring(&value) {
+        return None;
+    }
+    value["expires"]
+        .as_f64()
+        .filter(|expires| *expires != NEVER_EXPIRES as f64)
+}
+
+/// The stored text for a value written without an expiry: its JSON, escaped when it has an
+/// expiring record's shape, as mppx's `Store.sql()` writes it.
+fn encode(value: serde_json::Value) -> Result<String, StoreError> {
+    serialize(&escape(value))
+}
+
+/// A stored text as callers see it: `None` for an expired expiring record.
+fn decode(raw: &str) -> Result<Option<serde_json::Value>, StoreError> {
+    parse(raw).map(unwrap_expiring)
 }
 
 /// Waits a random time below `min(2^(attempt + 1), 200)` milliseconds before retrying
@@ -449,7 +483,22 @@ async fn backoff(attempt: usize) {
     z ^= z >> 31;
     let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
     let cap_ms = 2f64.powi(attempt.min(8) as i32 + 1).min(200.0);
-    tokio::time::sleep(std::time::Duration::from_secs_f64(unit * cap_ms / 1000.0)).await;
+    sleep(std::time::Duration::from_secs_f64(unit * cap_ms / 1000.0)).await;
+}
+
+/// Sleeps on Tokio's timer when a Tokio runtime is running, and otherwise on a short-lived
+/// thread, so a custom [`SqlDriver`] on another runtime can retry without Tokio.
+async fn sleep(duration: std::time::Duration) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::sleep(duration).await;
+        return;
+    }
+    let (done, wait) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        let _ = done.send(());
+    });
+    let _ = wait.await;
 }
 
 /// An identifier, optionally schema-qualified: `[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?`.
@@ -631,7 +680,10 @@ mod tests {
         ] {
             let store =
                 SqlStore::new(FakeDriver::new(dialect, |_| Ok(vec![]))).with_create_table(false);
-            store.put("k", json!(1)).await.unwrap();
+            store
+                .put("k", json!(1), PutOptions::default())
+                .await
+                .unwrap();
             let seen = store.driver.seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
             assert!(seen[0].contains(values), "{}", seen[0]);
@@ -666,9 +718,13 @@ mod tests {
             })
             .await
             .unwrap_err();
+        assert!(
+            matches!(&error, StoreError::UpdateConflict { store, key, attempts: 4 } if store == "SQL store" && key == "k"),
+            "{error:?}"
+        );
         assert_eq!(
             error.to_string(),
-            "Store error: SQL store update of \"k\" conflicted 4 times."
+            "SQL store update of \"k\" conflicted 4 times."
         );
         assert_eq!(calls, 4);
         assert_eq!(swaps(&store), 4);
@@ -769,7 +825,10 @@ mod tests {
 
     #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
     async fn purge_expired<D: SqlDriver>(store: &SqlStore<D>) {
-        store.put("permanent", json!(1)).await.unwrap();
+        store
+            .put("permanent", json!(1), PutOptions::default())
+            .await
+            .unwrap();
         assert!(store
             .put_if_absent_with_ttl("short", json!(2), Duration::from_millis(100))
             .await
@@ -790,14 +849,17 @@ mod tests {
     async fn get_put_delete(store: &dyn Store) {
         assert_eq!(store.get("k").await.unwrap(), None);
         store
-            .put("k", json!({"amount": "1", "n": 2}))
+            .put("k", json!({"amount": "1", "n": 2}), PutOptions::default())
             .await
             .unwrap();
         assert_eq!(
             store.get("k").await.unwrap(),
             Some(json!({"amount": "1", "n": 2}))
         );
-        store.put("k", json!("v2")).await.unwrap();
+        store
+            .put("k", json!("v2"), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(store.get("k").await.unwrap(), Some(json!("v2")));
         store.delete("k").await.unwrap();
         assert_eq!(store.get("k").await.unwrap(), None);
@@ -849,7 +911,10 @@ mod tests {
         assert_eq!(store.get("k").await.unwrap(), None);
 
         // An equal value stored with another key order still matches.
-        store.put("obj", json!({"b": 1, "a": 2})).await.unwrap();
+        store
+            .put("obj", json!({"b": 1, "a": 2}), PutOptions::default())
+            .await
+            .unwrap();
         assert!(store
             .compare_exchange("obj", Some(json!({"a": 2, "b": 1})), Some(json!({"c": 3})))
             .await
@@ -926,13 +991,22 @@ mod tests {
     #[cfg(any(feature = "sqlite-store", feature = "postgres-store"))]
     async fn expiring_puts(store: &dyn Store) {
         let ttl = Duration::from_millis(300);
-        store.put_with_ttl("n", json!(1), ttl).await.unwrap();
-        store.put_with_ttl("replaced", json!(1), ttl).await.unwrap();
-        store.put("replaced", json!(2)).await.unwrap();
+        store
+            .put("n", json!(1), PutOptions::with_ttl(ttl))
+            .await
+            .unwrap();
+        store
+            .put("replaced", json!(1), PutOptions::with_ttl(ttl))
+            .await
+            .unwrap();
+        store
+            .put("replaced", json!(2), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(store.get("n").await.unwrap(), Some(json!(1)));
         assert!(!store.put_if_absent("n", json!(2)).await.unwrap());
         assert!(store
-            .put_with_ttl("zero", json!(1), Duration::ZERO)
+            .put("zero", json!(1), PutOptions::with_ttl(Duration::ZERO))
             .await
             .is_err());
         assert_eq!(store.get("zero").await.unwrap(), None);
@@ -982,6 +1056,120 @@ mod tests {
             .get("k")
             .await
             .is_err());
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[tokio::test]
+    async fn sqlite_store_writes_ttl_values_as_mppx_expiring_records() {
+        let store = sqlite_store();
+        store
+            .put(
+                "k",
+                json!({"n": 1}),
+                PutOptions::with_ttl(Duration::from_secs(60)),
+            )
+            .await
+            .unwrap();
+        let row = |sql: &'static str| {
+            let driver = Arc::clone(&store.driver);
+            async move { driver.query(sql, &[]).await.unwrap().remove(0) }
+        };
+        let raw: serde_json::Value =
+            serde_json::from_str(&row("SELECT value FROM mppx_store WHERE key = 'k'").await)
+                .unwrap();
+        assert_eq!(raw["type"], "mppx:expiring");
+        assert_eq!(raw["value"], json!({"n": 1}));
+        // The `expires` column mirrors the record's expiry, as mppx's `Store.sql()` writes it.
+        let column: f64 = row("SELECT CAST(expires AS TEXT) FROM mppx_store WHERE key = 'k'")
+            .await
+            .parse()
+            .unwrap();
+        assert_eq!(column, raw["expires"].as_f64().unwrap());
+        assert_eq!(store.get("k").await.unwrap(), Some(json!({"n": 1})));
+
+        // An expired record reads as missing, and update sees it as absent.
+        store
+            .driver
+            .query(
+                "UPDATE mppx_store SET value = ? WHERE key = 'k'",
+                &[text(r#"{"expires":1,"type":"mppx:expiring","value":1}"#)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get("k").await.unwrap(), None);
+        use crate::store::{AtomicStoreExt, Change};
+        let seen = store
+            .update("k", |current| Change::set(json!(2), current))
+            .await
+            .unwrap();
+        assert_eq!(seen, None);
+        assert_eq!(store.get("k").await.unwrap(), Some(json!(2)));
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[tokio::test]
+    async fn sqlite_store_reads_rows_with_their_expiry_only_in_the_column_as_expired() {
+        use crate::store::{AtomicStoreExt, Change};
+        // mpp-rs 0.26 wrote TTL values as plain JSON with only the `expires` column.
+        let store = sqlite_store();
+        store.get("init").await.unwrap();
+        store
+            .driver
+            .query(
+                "INSERT INTO mppx_store (key, value, expires) VALUES ('old', '1', ?)",
+                &[SqlParam::Float(Some(1.0))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get("old").await.unwrap(), None);
+        let seen = store
+            .update("old", |current| Change::set(json!(2), current))
+            .await
+            .unwrap();
+        assert_eq!(seen, None);
+        assert_eq!(store.get("old").await.unwrap(), Some(json!(2)));
+    }
+
+    #[test]
+    fn sql_store_update_retries_without_a_tokio_runtime() {
+        use crate::store::{AtomicStoreExt, Change};
+        use std::sync::atomic::AtomicUsize;
+        // The first two swaps lose; the third applies.
+        let swaps = Arc::new(AtomicUsize::new(0));
+        let counter = swaps.clone();
+        let store = SqlStore::new(FakeDriver::new(SqlDialect::Sqlite, move |sql| {
+            Ok(if sql.starts_with("SELECT value") {
+                vec!["1".to_owned()]
+            } else if sql.starts_with("UPDATE") && counter.fetch_add(1, Ordering::SeqCst) >= 2 {
+                vec!["k".to_owned()]
+            } else {
+                vec![]
+            })
+        }))
+        .with_create_table(false);
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let result = block_on(store.update("k", |_| Change::set(json!(2), "done"))).unwrap();
+        assert_eq!(result, "done");
+        assert_eq!(swaps.load(Ordering::SeqCst), 3);
+    }
+
+    /// Polls `future` to completion on this thread, outside any async runtime.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(output) => return output,
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
     }
 
     // ==================== Postgres ====================

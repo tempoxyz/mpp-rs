@@ -312,7 +312,11 @@ async fn test_store_rejects_replayed_hash() {
     // Simulate first successful verification: record the hash
     let key = format!("mpp:charge:{hash}");
     store
-        .put(&key, serde_json::Value::Bool(true))
+        .put(
+            &key,
+            serde_json::Value::Bool(true),
+            crate::store::PutOptions::default(),
+        )
         .await
         .unwrap();
 
@@ -352,7 +356,11 @@ async fn test_store_dedup_case_insensitive() {
     let hash = mixed_case.parse::<B256>().unwrap();
     let key1 = format!("mpp:charge:{:#x}", hash);
     store
-        .put(&key1, serde_json::Value::Bool(true))
+        .put(
+            &key1,
+            serde_json::Value::Bool(true),
+            crate::store::PutOptions::default(),
+        )
         .await
         .unwrap();
 
@@ -419,7 +427,11 @@ async fn test_store_dedup_different_hashes_independent() {
 
     // Record one hash
     store
-        .put("mpp:charge:0xhash_a", serde_json::Value::Bool(true))
+        .put(
+            "mpp:charge:0xhash_a",
+            serde_json::Value::Bool(true),
+            crate::store::PutOptions::default(),
+        )
         .await
         .unwrap();
 

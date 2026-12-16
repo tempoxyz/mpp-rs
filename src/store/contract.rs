@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{atomic::now_ms, release_claim, try_claim, AtomicStore, AtomicStoreExt, Change, Store};
+use super::{
+    atomic::now_ms, release_claim, try_claim, AtomicStore, AtomicStoreExt, Change, PutOptions,
+    Store,
+};
 
 /// Runs every check against `store`.
 pub(crate) async fn run<S: AtomicStore + 'static>(store: Arc<S>) {
@@ -29,9 +32,15 @@ fn in_ms(ms: u64) -> u64 {
 
 async fn base(store: &dyn Store) {
     assert_eq!(store.get("base").await.unwrap(), None);
-    store.put("base", json!({"a": 1})).await.unwrap();
+    store
+        .put("base", json!({"a": 1}), PutOptions::default())
+        .await
+        .unwrap();
     assert_eq!(store.get("base").await.unwrap(), Some(json!({"a": 1})));
-    store.put("base", json!("second")).await.unwrap();
+    store
+        .put("base", json!("second"), PutOptions::default())
+        .await
+        .unwrap();
     assert_eq!(store.get("base").await.unwrap(), Some(json!("second")));
     store.delete("base").await.unwrap();
     assert_eq!(store.get("base").await.unwrap(), None);
@@ -40,19 +49,28 @@ async fn base(store: &dyn Store) {
 
 async fn ttl<S: AtomicStore>(store: &S) {
     let ttl = Duration::from_millis(300);
-    store.put_with_ttl("ttl", json!(1), ttl).await.unwrap();
+    store
+        .put("ttl", json!(1), PutOptions::with_ttl(ttl))
+        .await
+        .unwrap();
     assert_eq!(store.get("ttl").await.unwrap(), Some(json!(1)));
     assert!(store
-        .put_with_ttl("ttl-zero", json!(1), Duration::ZERO)
+        .put("ttl-zero", json!(1), PutOptions::with_ttl(Duration::ZERO))
         .await
         .is_err());
     assert_eq!(store.get("ttl-zero").await.unwrap(), None);
 
     // A later put or update replaces the value and its expiry.
-    store.put_with_ttl("ttl-put", json!(1), ttl).await.unwrap();
-    store.put("ttl-put", json!(2)).await.unwrap();
     store
-        .put_with_ttl("ttl-update", json!(1), ttl)
+        .put("ttl-put", json!(1), PutOptions::with_ttl(ttl))
+        .await
+        .unwrap();
+    store
+        .put("ttl-put", json!(2), PutOptions::default())
+        .await
+        .unwrap();
+    store
+        .put("ttl-update", json!(1), PutOptions::with_ttl(ttl))
         .await
         .unwrap();
     let seen = store
@@ -61,11 +79,19 @@ async fn ttl<S: AtomicStore>(store: &S) {
         .unwrap();
     assert_eq!(seen, Some(json!(1)));
     store
-        .put_with_ttl("ttl-renew", json!(1), Duration::from_millis(50))
+        .put(
+            "ttl-renew",
+            json!(1),
+            PutOptions::with_ttl(Duration::from_millis(50)),
+        )
         .await
         .unwrap();
     store
-        .put_with_ttl("ttl-renew", json!(2), Duration::from_secs(60))
+        .put(
+            "ttl-renew",
+            json!(2),
+            PutOptions::with_ttl(Duration::from_secs(60)),
+        )
         .await
         .unwrap();
 
@@ -127,7 +153,10 @@ async fn update_changes<S: AtomicStore>(store: &S) {
 async fn escaped_values<S: AtomicStore>(store: &S) {
     // A value shaped like mppx's expiring record reads back as written.
     let shaped = json!({"expires": 1, "type": "mppx:expiring", "value": 1});
-    store.put("escaped", shaped.clone()).await.unwrap();
+    store
+        .put("escaped", shaped.clone(), PutOptions::default())
+        .await
+        .unwrap();
     assert_eq!(store.get("escaped").await.unwrap(), Some(shaped.clone()));
     store
         .update("escaped-update", |_| Change::set(shaped.clone(), ()))
@@ -145,7 +174,10 @@ async fn claims<S: AtomicStore>(store: &S) {
         .await
         .unwrap());
     // A permanent value is never claimed over.
-    store.put("claim-taken", json!(true)).await.unwrap();
+    store
+        .put("claim-taken", json!(true), PutOptions::default())
+        .await
+        .unwrap();
     assert!(!try_claim(store, "claim-taken", in_ms(60_000), None)
         .await
         .unwrap());

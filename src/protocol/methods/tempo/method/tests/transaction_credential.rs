@@ -254,6 +254,7 @@ async fn test_unsponsored_simulation_answers_a_used_transaction_as_replayed() {
                 .put(
                     &format!("mpp:charge:{hash:#x}"),
                     serde_json::Value::Bool(true),
+                    crate::store::PutOptions::default(),
                 )
                 .await
                 .unwrap();
@@ -1089,10 +1090,11 @@ impl crate::store::Store for FailFirstClaimStore {
         &self,
         key: &str,
         value: serde_json::Value,
+        options: crate::store::PutOptions,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
     > {
-        self.inner.put(key, value)
+        self.inner.put(key, value, options)
     }
 
     fn delete(
@@ -1308,6 +1310,7 @@ async fn test_sponsored_unbound_expired_broadcast_record_is_not_own() {
         .put(
             &own_broadcast,
             serde_json::json!({ "challengeId": "challenge-123", "expires": 1 }),
+            crate::store::PutOptions::default(),
         )
         .await
         .unwrap();
@@ -1387,10 +1390,11 @@ impl crate::store::Store for FailBroadcastReadStore {
         &self,
         key: &str,
         value: serde_json::Value,
+        options: crate::store::PutOptions,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
     > {
-        self.inner.put(key, value)
+        self.inner.put(key, value, options)
     }
 
     fn delete(

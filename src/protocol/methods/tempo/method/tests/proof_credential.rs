@@ -276,8 +276,9 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.inner.put(key, value)
+            self.inner.put(key, value, options)
         }
         fn delete(
             &self,
@@ -372,8 +373,9 @@ async fn proof_expiring_during_reservation_is_rejected() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.inner.put(key, value)
+            self.inner.put(key, value, options)
         }
         fn delete(
             &self,
@@ -450,8 +452,9 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.0.put(key, value)
+            self.0.put(key, value, options)
         }
         fn delete(
             &self,
