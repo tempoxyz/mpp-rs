@@ -195,6 +195,8 @@ async fn claims<S: AtomicStore>(store: &S) {
         .await
         .unwrap());
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // An expired claim reads as missing.
+    assert_eq!(store.get("claim-expiring").await.unwrap(), None);
     assert!(try_claim(store, "claim-expiring", in_ms(60_000), None)
         .await
         .unwrap());
