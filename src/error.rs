@@ -237,16 +237,15 @@ pub fn code_from_problem_type(problem_type: &str) -> Option<String> {
     let slug = match core {
         Some(slug) => slug,
         None => {
-            // The path after an authority, or the whole relative reference.
-            let path = match uri.split_once("://") {
-                Some((_, rest)) => rest.split_once('/')?.1,
-                None => uri,
+            // The path after an authority (`scheme://host` or `//host`), else the
+            // reference itself; a scheme without an authority, as in `about:blank` or a
+            // URN, has no path segment to name the problem.
+            let path = match uri.split_once("//") {
+                Some((before, rest)) if !before.contains('/') => rest.split_once('/')?.1,
+                _ if uri.contains(':') && !uri.contains('/') => return None,
+                _ => uri,
             };
-            match path.rsplit_once('/') {
-                Some((_, last)) => last,
-                None if uri.contains("://") => path,
-                None => return None,
-            }
+            path.rsplit('/').next().unwrap_or(path)
         }
     };
     if slug.is_empty() || slug.ends_with('/') {
@@ -265,11 +264,62 @@ pub fn code_from_problem_type(problem_type: &str) -> Option<String> {
 fn lenient_code<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
-    use serde::Deserialize;
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(code) => Some(code),
-        _ => None,
-    })
+    struct Code;
+    impl<'de> serde::de::Visitor<'de> for Code {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E>(self, code: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Some(code.to_owned()))
+        }
+        fn visit_string<E>(self, code: String) -> std::result::Result<Self::Value, E> {
+            Ok(Some(code))
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+        // Skip a nested value without building it, as an unknown member is skipped.
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(Code)
 }
 
 /// The stable [`code`](MppError::code) of the first error with one in
@@ -316,6 +366,7 @@ fn code_within(
         {
             return Some(code);
         }
+        #[cfg(feature = "server")]
         if let Some(verification) =
             error.downcast_ref::<crate::protocol::traits::VerificationError>()
         {
@@ -1488,6 +1539,7 @@ mod tests {
             "about:blank",
             "urn:example:quota",
             "https://example.com",
+            "//billing.example",
             "https://example.com/problems/",
             "https://paymentauth.org/problems/",
         ] {
@@ -1514,11 +1566,16 @@ mod tests {
             code_from_problem_type("https://example.test/problems/Quota-Exceeded").as_deref(),
             Some("quota_exceeded")
         );
+        assert_eq!(
+            code_from_problem_type("quota-exceeded").as_deref(),
+            Some("quota_exceeded")
+        );
     }
 
     #[test]
     fn test_problem_details_with_a_non_string_code_deserialize() {
-        for code in ["4021", r#"{"n":1}"#, "null"] {
+        let nested = format!("{}1{}", "[".repeat(126), "]".repeat(126));
+        for code in ["4021", r#"{"n":1}"#, "null", nested.as_str()] {
             let problem: PaymentErrorDetails = serde_json::from_str(&format!(
                 r#"{{"type":"https://paymentauth.org/problems/verification-failed","title":"t","status":402,"detail":"d","code":{code}}}"#
             ))
@@ -1527,6 +1584,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn test_code_reads_verification_errors() {
         use crate::protocol::traits::VerificationError;
