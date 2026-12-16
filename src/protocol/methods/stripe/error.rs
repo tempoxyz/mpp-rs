@@ -171,7 +171,10 @@ pub(crate) fn classify(stripe: &StripeErrorFields) -> StripeChargeCode {
     if stripe
         .param
         .as_deref()
-        .is_some_and(|param| param.contains("shared_payment_granted_token"))
+        // A metadata key of that name is the merchant's field, not the token.
+        .is_some_and(|param| {
+            param.contains("shared_payment_granted_token") && !param.starts_with("metadata[")
+        })
     {
         return StripeChargeCode::TokenRejected;
     }
@@ -225,6 +228,11 @@ mod tests {
             ..fields(Some(400), Some("invalid_request_error"))
         };
         assert_eq!(classify(&token), StripeChargeCode::TokenRejected);
+        let metadata = StripeErrorFields {
+            param: Some("metadata[shared_payment_granted_token]".into()),
+            ..fields(Some(400), Some("invalid_request_error"))
+        };
+        assert_eq!(classify(&metadata), StripeChargeCode::RequestRejected);
 
         for status in [400, 401, 403, 404, 429] {
             let other = fields(Some(status), Some("invalid_request_error"));
