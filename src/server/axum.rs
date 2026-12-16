@@ -418,6 +418,11 @@ pub enum MppChargeRejection {
     /// with this `Identity-Required` header when it answers 402.
     #[cfg(feature = "identity")]
     IdentityRequired(Box<MppChargeRejection>, HeaderValue),
+    /// A 402 of a route whose payment check adds headers
+    /// ([`PaymentCheck::challenge`](crate::identity::PaymentCheck::challenge)):
+    /// the inner rejection, with these headers when it carries Payment Challenges.
+    #[cfg(feature = "identity")]
+    IdentityHeaders(Box<MppChargeRejection>, http_types::HeaderMap),
 }
 
 impl MppChargeRejection {
@@ -488,6 +493,20 @@ impl IntoResponse for MppChargeRejection {
                     response
                         .headers_mut()
                         .insert(crate::identity::requirements::HEADER, required);
+                }
+                response
+            }
+            #[cfg(feature = "identity")]
+            MppChargeRejection::IdentityHeaders(inner, headers) => {
+                let mut response = inner.into_response();
+                if response.headers().contains_key(WWW_AUTHENTICATE_HEADER) {
+                    // Replace each name the check returns, keeping all of its values.
+                    for name in headers.keys() {
+                        response.headers_mut().remove(name);
+                    }
+                    for (name, value) in &headers {
+                        response.headers_mut().append(name.clone(), value.clone());
+                    }
                 }
                 response
             }
@@ -1355,18 +1374,37 @@ fn route_offers(
     }
 }
 
-/// Adds the route's `Identity-Required` header to a 402 rejection.
+/// Adds the route's `Identity-Required` header and its payment check's own
+/// headers to a 402 rejection.
 #[cfg(feature = "identity")]
-fn identity_required(
+async fn identity_required(
     rejection: MppChargeRejection,
     call: &mut Option<crate::identity::server::IdentityCall>,
 ) -> MppChargeRejection {
-    match call
-        .as_mut()
-        .and_then(crate::identity::server::IdentityCall::challenge)
-    {
+    let Some(call) = call.as_mut() else {
+        return rejection;
+    };
+    let required = call.challenge();
+    // The payment check's headers cover every Payment Challenge of the 402,
+    // even when the check lists no identity requirements.
+    let challenges: &[PaymentChallenge] = match &rejection {
+        MppChargeRejection::Challenge(required) => std::slice::from_ref(&required.0),
+        MppChargeRejection::Offers(offers) => &offers.0,
+        MppChargeRejection::Problem(problem) => &problem.offers,
+        _ => &[],
+    };
+    let headers = match call.challenge_headers(challenges).await {
+        Ok(headers) => headers,
+        Err(reason) => return MppChargeRejection::InternalError(reason),
+    };
+    let rejection = match required {
         Some(required) => MppChargeRejection::IdentityRequired(Box::new(rejection), required),
         None => rejection,
+    };
+    if headers.is_empty() {
+        rejection
+    } else {
+        MppChargeRejection::IdentityHeaders(Box::new(rejection), headers)
     }
 }
 
@@ -1433,7 +1471,7 @@ async fn verify_route(
             .map_err(MppChargeRejection::InternalError)?;
         let rejection = MppChargeRejection::from_offers(offers);
         #[cfg(feature = "identity")]
-        let rejection = identity_required(rejection, &mut call);
+        let rejection = identity_required(rejection, &mut call).await;
         return Err(rejection);
     };
 
@@ -1449,7 +1487,7 @@ async fn verify_route(
                 let rejection = MppChargeRejection::from_error(error, || {
                     route_offers(challenger.as_ref(), amount, options, body_bound)
                 });
-                return Err(identity_required(rejection, &mut call));
+                return Err(identity_required(rejection, &mut call).await);
             }
         },
     };
@@ -1501,7 +1539,7 @@ async fn verify_route(
                 route_offers(challenger.as_ref(), amount, options, body_bound)
             });
             #[cfg(feature = "identity")]
-            let rejection = identity_required(rejection, &mut call);
+            let rejection = identity_required(rejection, &mut call).await;
             return Err(rejection);
         }
     };
