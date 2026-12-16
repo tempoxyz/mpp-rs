@@ -23,6 +23,7 @@ use super::events::{
 use super::provider::{PaymentContext, PaymentProvider, PendingPayment};
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
+use crate::protocol::core::challenge::constant_time_eq;
 use crate::protocol::core::{
     extract_payment_scheme, format_authorization, parse_authorization, parse_payable_challenges,
     parse_receipt, PaymentChallenge, PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
@@ -525,7 +526,11 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // final unless it offers again the Challenge of the Credential this
             // flow sent, which is resent below: it may answer a replay, so
             // paying a new Challenge could pay twice.
-            if head_credential_sent && previous.as_ref().is_none_or(|(id, _)| *id != challenge.id) {
+            if head_credential_sent
+                && previous
+                    .as_ref()
+                    .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
+            {
                 reject(previous.take()).await?;
                 return Ok(resp);
             }
@@ -535,7 +540,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // Challenge is a new attempt, so the previous one was refused.
             let selected_id = challenge.id.clone();
             let reused = match previous.take() {
-                Some((id, pending)) if id == selected_id => Some(pending),
+                Some((id, pending)) if constant_time_eq(&id, &selected_id) => Some(pending),
                 Some((id, pending)) => {
                     pending.rollback().await.map_err(HttpError::Payment)?;
                     unvoided_challenge_ids.remove(&id);
