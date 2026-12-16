@@ -41,7 +41,7 @@ use crate::protocol::traits::{
 };
 use crate::store::Store;
 
-use super::transfers::{get_request_transfers, Transfer};
+use super::transfers::{get_request_transfers, Transfer, MAX_SPLITS};
 use super::{
     proof, relay::Relay, RelayConfig, TempoChargeExt, CHAIN_ID, INTENT_CHARGE, METHOD_NAME,
 };
@@ -89,6 +89,26 @@ fn reject_relayed_zone_credential(credential: &PaymentCredential) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// Reject a credential for a request with `splits: []` or more than
+/// [`MAX_SPLITS`] splits, whatever the credential type, as mppx does
+/// (req-tempo-charge-010, req-tempo-charge-042). Requests are issued with 1 to
+/// [`MAX_SPLITS`] splits; this refuses one built by hand before any transfer
+/// is matched or proof is checked.
+fn ensure_split_count(charge: &ChargeRequest) -> Result<(), VerificationError> {
+    let count = charge
+        .method_details
+        .as_ref()
+        .and_then(|details| details.get("splits"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len);
+    match count {
+        Some(count) if count == 0 || count > MAX_SPLITS => Err(VerificationError::new(format!(
+            "Challenges with splits must have 1 to {MAX_SPLITS} splits, not {count}."
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Reject a credential whose submission mode the challenge does not allow.
@@ -496,6 +516,7 @@ where
                 "Zero-amount challenges require a proof credential.",
             ));
         }
+        ensure_split_count(request)?;
         ensure_submission_mode_allowed(request, &payload)?;
 
         let mut transaction_sender = None;
@@ -755,6 +776,7 @@ where
                     "Zero-amount challenges require a proof credential.",
                 ));
             }
+            ensure_split_count(&request)?;
             ensure_submission_mode_allowed(&request, &charge_payload)?;
 
             if charge_payload.is_hash() {
