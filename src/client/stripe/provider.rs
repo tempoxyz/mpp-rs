@@ -29,10 +29,6 @@ pub struct CreateTokenParams {
     /// Optional metadata from the challenge's methodDetails.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<std::collections::HashMap<String, String>>,
-    /// Whether the seller's Stripe account is in live mode, when the
-    /// Challenge says (`methodDetails.livemode`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub livemode: Option<bool>,
     /// The full challenge as JSON, for advanced use cases.
     #[serde(skip)]
     pub challenge: serde_json::Value,
@@ -73,7 +69,6 @@ type CreateTokenFn = dyn Fn(
 #[derive(Clone)]
 pub struct StripeProvider {
     create_token: Arc<CreateTokenFn>,
-    livemode: Option<bool>,
 }
 
 impl StripeProvider {
@@ -93,26 +88,7 @@ impl StripeProvider {
     {
         Self {
             create_token: Arc::new(create_token),
-            livemode: None,
         }
-    }
-
-    /// Pay with live (`true`) or test (`false`) SPTs, as mppx's `livemode`
-    /// option does. A Challenge whose `methodDetails.livemode` says it is for
-    /// the other mode is refused before `create_token` runs; a Challenge
-    /// that does not say is paid as before.
-    pub fn with_livemode(mut self, livemode: bool) -> Self {
-        self.livemode = Some(livemode);
-        self
-    }
-}
-
-/// Names a Stripe mode in errors.
-fn mode(livemode: bool) -> &'static str {
-    if livemode {
-        "live"
-    } else {
-        "test"
     }
 }
 
@@ -141,15 +117,6 @@ impl PaymentProvider for StripeProvider {
                 "networkId is required in challenge methodDetails".into(),
             ));
         }
-        if let (Some(client), Some(challenge)) = (self.livemode, details.livemode) {
-            if client != challenge {
-                return Err(MppError::InvalidConfig(format!(
-                    "This client pays in {} mode, but the challenge is for {} mode.",
-                    mode(client),
-                    mode(challenge)
-                )));
-            }
-        }
 
         let expires_at = challenge
             .expires
@@ -172,7 +139,6 @@ impl PaymentProvider for StripeProvider {
             network_id: details.network_id,
             expires_at,
             metadata: details.metadata,
-            livemode: details.livemode,
             challenge: serde_json::to_value(challenge).unwrap_or_default(),
         };
 
@@ -330,73 +296,5 @@ mod tests {
             assert!(matches!(err, MppError::InvalidConfig(_)), "{err}");
             assert!(!called.load(Ordering::SeqCst));
         }
-    }
-
-    fn livemode_challenge(livemode: Option<bool>) -> PaymentChallenge {
-        let mut details = serde_json::json!({
-            "networkId": "profile_123",
-            "paymentMethodTypes": ["card"]
-        });
-        if let Some(livemode) = livemode {
-            details["livemode"] = serde_json::Value::Bool(livemode);
-        }
-        charge_challenge(None, Some(details))
-    }
-
-    #[tokio::test]
-    async fn test_pay_gives_challenge_livemode_to_create_token() {
-        let seen = Arc::new(std::sync::Mutex::new(None));
-        let provider = StripeProvider::new({
-            let seen = seen.clone();
-            move |params| {
-                *seen.lock().unwrap() = Some(params.livemode);
-                Box::pin(async { Ok(CreateTokenResult::from("spt_test".to_string())) })
-            }
-        });
-
-        provider
-            .pay(&livemode_challenge(Some(false)))
-            .await
-            .unwrap();
-
-        assert_eq!(*seen.lock().unwrap(), Some(Some(false)));
-    }
-
-    #[tokio::test]
-    async fn test_pay_accepts_same_mode_or_unstated_mode() {
-        let provider = StripeProvider::new(|_| {
-            Box::pin(async { Ok(CreateTokenResult::from("spt_test".to_string())) })
-        })
-        .with_livemode(false);
-
-        for livemode in [Some(false), None] {
-            provider.pay(&livemode_challenge(livemode)).await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn test_pay_rejects_other_mode_before_creating_token() {
-        let called = Arc::new(AtomicBool::new(false));
-        let provider = StripeProvider::new({
-            let called = called.clone();
-            move |_| {
-                called.store(true, Ordering::SeqCst);
-                Box::pin(async { Ok(CreateTokenResult::from("spt_test".to_string())) })
-            }
-        })
-        .with_livemode(true);
-
-        let err = provider
-            .pay(&livemode_challenge(Some(false)))
-            .await
-            .unwrap_err();
-
-        assert!(matches!(err, MppError::InvalidConfig(_)), "{err}");
-        assert!(
-            err.to_string()
-                .contains("This client pays in live mode, but the challenge is for test mode."),
-            "{err}"
-        );
-        assert!(!called.load(Ordering::SeqCst));
     }
 }
