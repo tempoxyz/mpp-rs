@@ -19,8 +19,9 @@ use super::calls::{validate_fee_payer_calls, PaymentCalls};
 use super::fee_payer::FeePayerPolicy;
 use super::matching::{match_transfers, TransferSource};
 use super::memo::{
-    assert_challenge_bound_memo, assert_challenge_bound_memos, challenge_bound_memo_error,
-    is_challenge_bound_memo, reject_unbound_attribution, ChallengeBinding,
+    assert_challenge_bound_memo, assert_memos_bound_to, challenge_bound_memo_error,
+    is_challenge_bound_memo, reject_unbound_attribution,
+    reject_unbound_match_paying_other_challenge, ChallengeBinding,
 };
 use super::receipt_logs::{
     match_receipt_transfer_logs_with_settlement, reject_unbound_logs_paying_other_challenge,
@@ -85,6 +86,7 @@ pub(super) fn funding_currency(
         TransferSource::Calls,
         currency,
         expected,
+        None,
     )
     .ok()?;
     Some(parsed.swap_input_token().unwrap_or(currency))
@@ -576,20 +578,35 @@ where
             )));
         }
 
+        // Where the attribution memo is required, a split takes a transfer
+        // bound to this Challenge first.
+        let binding = challenge_binding
+            .filter(|_| !bound_memo_optional)
+            .map(|(challenge_id, realm)| ChallengeBinding::new(challenge_id, realm));
+        let transfers = calls.transfer_effects();
         let matched = match_transfers(
-            &calls.transfer_effects(),
+            &transfers,
             TransferSource::Calls,
             currency,
             expected,
+            binding.as_ref(),
         )?;
+        let memos = matched.iter().filter_map(|transfer| transfer.memo.as_ref());
 
-        if let Some((challenge_id, realm)) = challenge_binding {
-            let memos = matched.iter().filter_map(|transfer| transfer.memo.as_ref());
-            if bound_memo_optional {
-                reject_unbound_attribution(memos, challenge_id, realm)?;
-            } else {
-                assert_challenge_bound_memos(memos, challenge_id, realm)?;
-            }
+        if let Some(binding) = &binding {
+            assert_memos_bound_to(memos, binding)?;
+            // A transaction the server doesn't co-sign may hold calls beyond
+            // the expected transfers, so it may pay other Challenges too, and
+            // a plain split matched here could count for them as well: refuse
+            // it before it is broadcast, as its receipt would be refused.
+            reject_unbound_match_paying_other_challenge(
+                &transfers,
+                matched.iter().map(|transfer| transfer.memo.as_ref()),
+                currency,
+                binding,
+            )?;
+        } else if let Some((challenge_id, realm)) = challenge_binding {
+            reject_unbound_attribution(memos, challenge_id, realm)?;
         }
 
         Ok(None)
@@ -1064,6 +1081,8 @@ where
 
             // Verify the receipt contains the expected TIP-20 transfer(s).
             let settlement_senders = settlement_sender.into_iter().collect::<Vec<_>>();
+            let binding = (!bound_memo_optional(charge, digest))
+                .then(|| ChallengeBinding::new(challenge_id, realm));
             let matched_logs = match_receipt_transfer_logs_with_settlement(
                 receipt.logs(),
                 currency,
@@ -1075,18 +1094,18 @@ where
                     transaction_sender: receipt.from(),
                     settlement_senders: &settlement_senders,
                 },
+                binding.as_ref(),
             )?;
-            if !bound_memo_optional(charge, digest) {
+            if let Some(binding) = &binding {
                 assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
-                // A transaction the server doesn't co-sign may hold calls
-                // beyond the expected transfers, so it may pay other
-                // challenges too, and a plain split matched here could count
-                // for them as well: check it as a push receipt is checked.
+                // Checked before the broadcast too, but the transaction may
+                // have been broadcast elsewhere: check the receipt as a push
+                // receipt is checked.
                 reject_unbound_logs_paying_other_challenge(
                     receipt.logs(),
                     currency,
                     &matched_logs,
-                    &ChallengeBinding::new(challenge_id, realm),
+                    binding,
                 )?;
             } else if submitted_elsewhere {
                 // Only this server's own broadcast ties a transfer without

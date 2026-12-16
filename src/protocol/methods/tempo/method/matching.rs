@@ -51,12 +51,15 @@ impl TransferSource<'_> {
 /// A transfer matches when token, recipient and amount are equal and, if the
 /// expected transfer names a memo, the memo is equal too. Expected transfers
 /// with a memo are assigned first, so that one without a memo cannot take the
-/// transfer another one needs.
+/// transfer another one needs. With `binding`, one without a memo takes a
+/// transfer carrying that challenge's attribution memo before any other, so
+/// which transfer it takes doesn't depend on their order.
 pub(super) fn match_transfers(
     transfers: &[TransferEffect],
     source: TransferSource<'_>,
     currency: Address,
     expected: &[Transfer],
+    binding: Option<&ChallengeBinding>,
 ) -> Result<Vec<TransferEffect>, VerificationError> {
     let mut sorted_expected: Vec<&Transfer> = expected.iter().collect();
     sorted_expected.sort_by_key(|t| if t.memo.is_some() { 0 } else { 1 });
@@ -68,8 +71,9 @@ pub(super) fn match_transfers(
         check_expected_transfer(expected)?;
 
         // `with_memo` narrows an expected transfer without a memo to
-        // transfers that carry one (`Some(true)`) or do not (`Some(false)`).
-        let find = |with_memo: Option<bool>| {
+        // transfers that carry one (`Some(true)`) or do not (`Some(false)`),
+        // and `bound` to transfers carrying `binding`'s attribution memo.
+        let find = |with_memo: Option<bool>, bound: bool| {
             transfers.iter().enumerate().position(|(index, transfer)| {
                 !used[index]
                     // A Zone portal's payout settles a Zone withdrawal, which pays
@@ -81,7 +85,13 @@ pub(super) fn match_transfers(
                     && transfer.amount == expected.amount
                     && match expected.memo {
                         Some(memo) => transfer.memo == Some(memo),
-                        None => with_memo.is_none_or(|with_memo| transfer.memo.is_some() == with_memo),
+                        None => {
+                            with_memo.is_none_or(|with_memo| transfer.memo.is_some() == with_memo)
+                                && (!bound
+                                    || transfer.memo.is_some_and(|memo| {
+                                        binding.is_some_and(|binding| binding.is_bound(&memo))
+                                    }))
+                        }
                     }
                     // Last, so that `validate_sender` only sees transfers that
                     // match otherwise.
@@ -89,11 +99,21 @@ pub(super) fn match_transfers(
             })
         };
 
-        let index = match source {
-            TransferSource::ReceiptLogs(_) if expected.memo.is_none() => {
-                find(Some(true)).or_else(|| find(Some(false)))
+        let index = match expected.memo {
+            Some(_) => find(None, false),
+            None => {
+                let bound = if binding.is_some() {
+                    find(None, true)
+                } else {
+                    None
+                };
+                bound.or_else(|| match source {
+                    TransferSource::ReceiptLogs(_) => {
+                        find(Some(true), false).or_else(|| find(Some(false), false))
+                    }
+                    TransferSource::Calls => find(None, false),
+                })
             }
-            _ => find(None),
         };
 
         let Some(index) = index else {

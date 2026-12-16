@@ -277,6 +277,7 @@ fn match_receipt_transfer_logs_with_settlement(
         currency,
         expected,
         sender_policy,
+        None,
     )
 }
 

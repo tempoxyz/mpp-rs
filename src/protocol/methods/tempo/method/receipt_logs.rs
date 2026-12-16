@@ -6,11 +6,12 @@ use alloy::sol_types::SolEvent;
 use tempo_alloy::contracts::precompiles::ITIP20;
 
 use crate::protocol::traits::VerificationError;
-use crate::tempo::attribution;
 
 use super::super::transfers::Transfer;
 use super::matching::{match_bound_transfers, match_transfers, TransferEffect, TransferSource};
-use super::memo::{assert_memos_bound_to, challenge_bound_memo_error, ChallengeBinding};
+use super::memo::{
+    assert_memos_bound_to, reject_unbound_match_paying_other_challenge, ChallengeBinding,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MatchedTransferLog {
@@ -111,12 +112,14 @@ pub(super) fn match_receipt_transfers(
     currency: Address,
     expected: &[Transfer],
     sender_policy: ReceiptSenderPolicy<'_>,
+    binding: Option<&ChallengeBinding>,
 ) -> Result<Vec<TransferEffect>, VerificationError> {
     match_transfers(
         &receipt_transfer_effects(logs),
         TransferSource::ReceiptLogs(sender_policy),
         currency,
         expected,
+        binding,
     )
 }
 
@@ -155,7 +158,8 @@ pub(super) fn match_push_receipt_transfers(
         matched.iter().map(|transfer| transfer.memo.as_ref()),
         currency,
         binding,
-    )?;
+    )
+    .map_err(replayed)?;
 
     Ok(matched)
 }
@@ -181,47 +185,22 @@ pub(super) fn reject_unbound_logs_paying_other_challenge(
         currency,
         binding,
     )
-}
-
-/// Reject the matched transfers, given by their memos, when one carries no
-/// attribution memo bound to the challenge `binding` names and `effects`, the
-/// transaction's transfers, pay another challenge in `currency`.
-///
-/// A transfer without this challenge's attribution memo (a plain split) is
-/// not tied to it, so another challenge paid in the same transaction could
-/// count it too.
-fn reject_unbound_match_paying_other_challenge<'a>(
-    effects: &[TransferEffect],
-    matched_memos: impl IntoIterator<Item = Option<&'a [u8; 32]>>,
-    currency: Address,
-    binding: &ChallengeBinding,
-) -> Result<(), VerificationError> {
-    let unbound_match = matched_memos
-        .into_iter()
-        .any(|memo| !memo.is_some_and(|memo| binding.is_bound(memo)));
-    let pays_other_challenge = effects.iter().any(|effect| {
-        effect.token == currency
-            && effect
-                .memo
-                .is_some_and(|memo| attribution::is_mpp_memo(&memo) && !binding.is_bound(&memo))
-    });
-    if unbound_match && pays_other_challenge {
-        return Err(VerificationError::credential_replayed(
-            challenge_bound_memo_error().message,
-        ));
-    }
-    Ok(())
+    .map_err(|error| VerificationError::credential_replayed(error.message))
 }
 
 /// Verify that all expected transfers are present in the receipt logs.
+///
+/// With `binding`, a split takes a transfer bound to that challenge first, as
+/// [`match_transfers`] describes.
 pub(super) fn match_receipt_transfer_logs_with_settlement(
     logs: &[Log],
     currency: Address,
     expected: &[Transfer],
     sender_policy: ReceiptSenderPolicy<'_>,
+    binding: Option<&ChallengeBinding>,
 ) -> Result<Vec<MatchedTransferLog>, VerificationError> {
     Ok(
-        match_receipt_transfers(logs, currency, expected, sender_policy)?
+        match_receipt_transfers(logs, currency, expected, sender_policy, binding)?
             .into_iter()
             .map(|transfer| {
                 transfer
