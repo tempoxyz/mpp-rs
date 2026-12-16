@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.1 (2026-12-16)
+
+### Patch Changes
+
+- Fixed the error for a `402` the client can't pay to name each declined Challenge and why, such as a currency outside `with_currencies` or an amount over `with_max_amount`, as pympp does. Added `PaymentProvider::rejection_reason`, which providers implement to give that reason. (by @brendanjryan, [#878](https://github.com/tempoxyz/mpp-rs/pull/878))
+
 ## 0.26.0 (2026-12-15)
 
 ### Minor Changes
