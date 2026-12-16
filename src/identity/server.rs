@@ -213,8 +213,9 @@ pub trait PaymentCheck: Send + Sync + 'static {
     /// request bound to its Challenges, as mppx's `PaymentCheck.challenge`.
     ///
     /// Receives every Payment Challenge of the 402. Each returned header must
-    /// be listed in [`response_headers`](Self::response_headers), so a check
-    /// cannot overwrite `WWW-Authenticate` or other payment headers.
+    /// be listed in [`response_headers`](Self::response_headers), and
+    /// replaces any value the 402 already carries under that name, as mppx
+    /// does.
     fn challenge<'a>(
         &'a self,
         challenges: &'a [PaymentChallenge],

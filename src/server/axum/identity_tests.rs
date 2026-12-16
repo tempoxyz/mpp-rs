@@ -383,6 +383,8 @@ struct ProofRequestCheck {
     requires: Vec<Requirement>,
     allowed: Vec<http_types::HeaderName>,
     header: &'static str,
+    /// A second value to send under `header`.
+    extra: Option<&'static str>,
 }
 
 impl PaymentCheck for ProofRequestCheck {
@@ -412,6 +414,9 @@ impl PaymentCheck for ProofRequestCheck {
         Box::pin(async move {
             let mut headers = http_types::HeaderMap::new();
             headers.insert(self.header, HeaderValue::from_str(&ids).unwrap());
+            if let Some(extra) = self.extra {
+                headers.append(self.header, HeaderValue::from_static(extra));
+            }
             Some(headers)
         })
     }
@@ -425,6 +430,7 @@ fn proof_request_check(
         requires,
         allowed: vec![http_types::HeaderName::from_static("proof-request")],
         header,
+        extra: None,
     })
 }
 
@@ -450,6 +456,25 @@ async fn payment_check_adds_its_headers_without_requirements() {
     assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
     assert_eq!(response.headers()["proof-request"], "mock-id");
     assert!(response.headers().get("identity-required").is_none());
+}
+
+#[tokio::test]
+async fn payment_check_keeps_every_value_of_a_header() {
+    let identity = RouteIdentity::new().payment(Handle::new(ProofRequestCheck {
+        requires: Vec::new(),
+        allowed: vec![http_types::HeaderName::from_static("proof-request")],
+        header: "proof-request",
+        extra: Some("second"),
+    }));
+    let (result, _) = extract(Some(identity), "Authorization", &[]).await;
+    let response = result.unwrap_err().into_response();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    let values = response
+        .headers()
+        .get_all("proof-request")
+        .iter()
+        .collect::<Vec<_>>();
+    assert_eq!(values, ["mock-id", "second"]);
 }
 
 #[tokio::test]

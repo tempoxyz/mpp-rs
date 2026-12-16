@@ -454,8 +454,12 @@ impl IntoResponse for MppChargeRejection {
             MppChargeRejection::IdentityHeaders(inner, headers) => {
                 let mut response = inner.into_response();
                 if response.headers().contains_key(WWW_AUTHENTICATE_HEADER) {
+                    // Replace each name the check returns, keeping all of its values.
+                    for name in headers.keys() {
+                        response.headers_mut().remove(name);
+                    }
                     for (name, value) in &headers {
-                        response.headers_mut().insert(name.clone(), value.clone());
+                        response.headers_mut().append(name.clone(), value.clone());
                     }
                 }
                 response
