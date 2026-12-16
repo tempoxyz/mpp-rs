@@ -420,6 +420,15 @@ fn read_challenge(tokens: &mut Tokenizer<'_>) -> Result<PaymentChallenge> {
 /// the Challenge keeps, other than `description`, held a legacy `\uXXXX`
 /// escape.
 fn read_challenge_flagged(tokens: &mut Tokenizer<'_>) -> Result<(PaymentChallenge, bool)> {
+    // Only OWS (SP and HTAB) may separate the scheme from the list comma
+    // before it, as in mppx: CR, LF or FF there is malformed, not a hidden
+    // boundary.
+    let scheme_start = tokens.token_start();
+    if tokens.non_ows_before(scheme_start) {
+        return Err(MppError::invalid_challenge_reason(
+            "Invalid Payment scheme separator",
+        ));
+    }
     let mut params = HashMap::new();
     let mut unicode_escape = false;
     while let Some((name, value)) = tokens.param()? {
@@ -476,6 +485,12 @@ fn read_challenge_flagged(tokens: &mut Tokenizer<'_>) -> Result<(PaymentChalleng
             ));
         }
         params.insert(key, value.into_owned());
+    }
+    // auth-param whitespace is OWS (RFC 9110): SP and HTAB only, as in mppx.
+    if tokens.non_ows_since(scheme_start) {
+        return Err(MppError::invalid_challenge_reason(
+            "Malformed auth-param: whitespace other than SP or HTAB",
+        ));
     }
     // A value ends at OWS, then a comma or the end of the field, as in mppx:
     // text after a closing quote is not another auth-param or challenge.
@@ -2623,6 +2638,82 @@ mod tests {
                 usize::from(accepted),
                 "{header:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_rejects_non_ows_whitespace() {
+        for header in [
+            "Payment id=a,\u{c}realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a,\nrealm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, realm=api,\r\n method=tempo, intent=charge, request=e30",
+            "Payment id\u{c}=a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=\u{c}a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a\u{c}, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30\n",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30,\nBearer x",
+            // Unicode whitespace is not a tchar, so it is rejected too.
+            "Payment id\u{a0}=a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=\u{a0}a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a,\u{2028}realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a\u{b}, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment\u{a0}id=a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, opaque\u{a0}=e30",
+        ] {
+            assert!(parse_www_authenticate(header).is_err(), "{header:?}");
+            assert!(
+                parse_www_authenticate_all([header])
+                    .iter()
+                    .all(Result::is_err),
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_rejects_non_ows_boundary_before_payment() {
+        for separator in ["\u{c}", "\n", " \r\n "] {
+            let header = format!(
+                "Basic realm=\"other\",{separator}Payment id=a, realm=api, method=tempo, intent=charge, request=e30"
+            );
+            let err = parse_www_authenticate(&header).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid Payment scheme separator"),
+                "{header:?}: {err}"
+            );
+            let all = parse_www_authenticate_all([header.as_str()]);
+            assert_eq!(all.len(), 1, "{header:?}");
+            assert!(all[0].is_err(), "{header:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_ends_params_at_tchar_scheme() {
+        for header in [
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, Custom.Auth realm=\"x\"",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, My+Scheme abc==",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, X~Auth",
+        ] {
+            assert_eq!(parse_www_authenticate(header).unwrap().id, "a", "{header:?}");
+            let all = parse_www_authenticate_all([header]);
+            assert_eq!(all.len(), 1, "{header:?}");
+            assert!(all[0].is_ok(), "{header:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_accepts_tchar_extension_params() {
+        for header in [
+            "Payment id=a, x.vendor=v, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, x~y=\"z\", realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, x.vendor =v, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, ext.v=1",
+        ] {
+            let parsed = parse_www_authenticate(header).unwrap();
+            assert_eq!((parsed.id.as_str(), parsed.realm.as_str()), ("a", "api"));
+            let all = parse_www_authenticate_all([header]);
+            assert_eq!(all.len(), 1, "{header:?}");
+            assert!(all[0].is_ok(), "{header:?}");
         }
     }
 

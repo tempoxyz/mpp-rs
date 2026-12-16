@@ -91,6 +91,35 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// Where the token returned last starts.
+    pub(super) fn token_start(&self) -> usize {
+        self.start
+    }
+
+    /// Whether the whitespace between `from` and the list comma or field
+    /// start before it holds ASCII whitespace other than SP and HTAB.
+    pub(super) fn non_ows_before(&self, from: usize) -> bool {
+        self.input.as_bytes()[..from]
+            .iter()
+            .rev()
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .any(|byte| is_non_ows(*byte))
+    }
+
+    /// Whether the text from `from` through the token returned last, and
+    /// the whitespace and commas after it, holds ASCII whitespace other than
+    /// SP and HTAB.
+    pub(super) fn non_ows_since(&self, from: usize) -> bool {
+        let bytes = self.input.as_bytes();
+        let trailing = bytes[self.pos..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace() || **byte == b',');
+        bytes[from..self.pos]
+            .iter()
+            .chain(trailing)
+            .any(|byte| is_non_ows(*byte))
+    }
+
     /// The input after the token returned last.
     pub(super) fn rest(&self) -> &'a str {
         &self.input[self.pos..]
@@ -321,6 +350,12 @@ fn quoted_string_end(bytes: &[u8], from: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether `byte` is ASCII whitespace that RFC 9110 OWS (SP and HTAB)
+/// excludes: CR, LF or FF.
+fn is_non_ows(byte: u8) -> bool {
+    byte.is_ascii_whitespace() && byte != b' ' && byte != b'\t'
 }
 
 /// Whether `value` is an RFC 9110 token (§5.6.2): one or more tchar.
