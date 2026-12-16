@@ -41,7 +41,7 @@ use futures_util::{SinkExt, StreamExt};
 use super::metered::{final_receipt, Metered, MeteredEvent};
 use super::ws::{WsMessage, WsResponse};
 use crate::error::PaymentError;
-use crate::protocol::core::parse_authorization;
+use crate::protocol::core::headers::parse_received_authorization;
 use crate::protocol::methods::tempo::session_method::{normalize_channel_id, ChannelStore};
 use crate::protocol::methods::tempo::session_receipt::SessionReceipt;
 use crate::protocol::traits::{ChargeMethod, ErrorCode, SessionMethod, VerificationError};
@@ -186,7 +186,7 @@ where
         let Ok(WsMessage::Credential { credential }) = serde_json::from_str(&text) else {
             continue;
         };
-        let Ok(parsed) = parse_authorization(&credential) else {
+        let Ok(parsed) = parse_received_authorization(&credential) else {
             continue;
         };
         let _ = mpp.verify_session(&parsed).await;
@@ -243,7 +243,7 @@ where
         let Ok(WsMessage::Credential { credential }) = serde_json::from_str(&text) else {
             continue;
         };
-        let result = match parse_authorization(&credential) {
+        let result = match parse_received_authorization(&credential) {
             Ok(parsed) => mpp.verify_session(&parsed).await,
             Err(e) => Err(VerificationError::with_code(
                 format!("malformed credential: {e}"),
@@ -843,7 +843,7 @@ mod tests {
                 vec![
                     data,
                     "not json".to_string(),
-                    voucher("200", "0xok"),
+                    voucher("200", "0xok").replace("Payment ", r"Payment\t"),
                     voucher("300", "0xok"),
                 ],
                 vec!["accepted-200", "accepted-300"],
@@ -1029,9 +1029,13 @@ mod tests {
         .to_string();
 
         let mut receiver = futures_util::stream::iter(
-            [voucher.clone(), oversized, voucher]
-                .into_iter()
-                .map(Ok::<_, Box<dyn std::error::Error + Send + Sync>>),
+            [
+                voucher.replace("Payment ", r"Payment\t"),
+                oversized,
+                voucher,
+            ]
+            .into_iter()
+            .map(Ok::<_, Box<dyn std::error::Error + Send + Sync>>),
         );
         process_incoming_vouchers(&mut receiver, &mpp).await;
 

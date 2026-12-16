@@ -257,10 +257,39 @@ impl ChargeMethod {
 
         if !response.status().is_success() {
             let status = response.status();
+            // A 409 means the first request with this idempotency key is
+            // still in flight; a replayed error is its final answer. Either
+            // way this credential was already used, as mppx's
+            // `CredentialReplayedError`. A different Challenge uses a
+            // different key.
+            if status == reqwest::StatusCode::CONFLICT {
+                return Err(VerificationError::credential_replayed(
+                    "Payment is already being processed",
+                ));
+            }
+            if response
+                .headers()
+                .get("idempotent-replayed")
+                .and_then(|v| v.to_str().ok())
+                == Some("true")
+            {
+                return Err(VerificationError::credential_replayed(
+                    "Payment has already been processed",
+                ));
+            }
             let body = response.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<serde_json::Value>(&body)
+            let error = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(String::from))
+                .map(|v| v["error"].clone())
+                .unwrap_or_default();
+            if error["type"] == "idempotency_error" || error["code"] == "idempotency_key_in_use" {
+                return Err(VerificationError::credential_replayed(
+                    "Payment is already being processed",
+                ));
+            }
+            let message = error["message"]
+                .as_str()
+                .map(String::from)
                 .unwrap_or_else(|| format!("HTTP {status}"));
             let message = format!("Stripe PaymentIntent creation failed: {message}");
             return Err(if status.is_server_error() {
@@ -580,6 +609,103 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_problem_details(None).status, 500, "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_idempotency_conflict_is_invalid_challenge() {
+        use crate::error::PaymentError;
+        use axum::http::StatusCode;
+
+        let cases = [
+            (
+                StatusCode::CONFLICT,
+                false,
+                serde_json::json!({ "error": { "code": "idempotency_key_in_use" } }),
+                "already being processed",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+                serde_json::json!({}),
+                "already been processed",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                false,
+                serde_json::json!({ "error": { "type": "idempotency_error" } }),
+                "already being processed",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                false,
+                serde_json::json!({ "error": { "code": "idempotency_key_in_use" } }),
+                "already being processed",
+            ),
+        ];
+        for (status, replayed, body, detail) in cases {
+            let app = axum::Router::new().route(
+                "/v1/payment_intents",
+                axum::routing::post(move || async move {
+                    let mut headers = axum::http::HeaderMap::new();
+                    if replayed {
+                        headers.insert("idempotent-replayed", "true".parse().unwrap());
+                    }
+                    (status, headers, axum::Json(body))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let method =
+                ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+            let err = method
+                .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
+                .await
+                .unwrap_err();
+            let problem = err.to_problem_details(None);
+            assert_eq!(problem.status, 402, "{status}: {err}");
+            assert_eq!(
+                problem.problem_type,
+                format!("{}/invalid-challenge", crate::error::CORE_PROBLEM_TYPE_BASE),
+                "{status}: {err}"
+            );
+            assert!(problem.detail.contains(detail), "{status}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_other_stripe_error_is_verification_failed() {
+        use crate::error::PaymentError;
+
+        let app = axum::Router::new().route(
+            "/v1/payment_intents",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                    axum::Json(serde_json::json!({
+                        "error": { "type": "card_error", "message": "Your card was declined." }
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let method =
+            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+        let err = method
+            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Your card was declined."), "{err}");
+        assert!(
+            !err.to_problem_details(None)
+                .problem_type
+                .ends_with("/invalid-challenge"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -297,6 +297,8 @@ pub struct TempoProvider {
     trusted_tempo_proof_realms: Vec<(reqwest::Url, String)>,
     currencies: Option<Vec<String>>,
     max_amount: Option<alloy::primitives::U256>,
+    /// Decimals `max_amount` was given in, to state it in an error.
+    max_amount_decimals: u8,
     max_atomic_amount: Option<alloy::primitives::U256>,
     /// No RPC was configured: pay on the challenge's chain via its default RPC.
     follow_challenge_chain: bool,
@@ -351,6 +353,7 @@ impl TempoProvider {
             trusted_tempo_proof_realms: Vec::new(),
             currencies: None,
             max_amount: None,
+            max_amount_decimals: 0,
             max_atomic_amount: None,
             follow_challenge_chain: false,
             allowed_chain_ids: None,
@@ -609,6 +612,7 @@ impl TempoProvider {
     /// digits than `decimals` allow (it is never rounded).
     pub fn with_max_amount(mut self, max_amount: &str, decimals: u8) -> Result<Self, MppError> {
         self.max_amount = Some(parse_max_amount("charge", max_amount, decimals)?);
+        self.max_amount_decimals = decimals;
         Ok(self)
     }
 
@@ -853,6 +857,82 @@ pub(super) fn parse_max_amount(
     crate::evm::parse_amount(&atomic)
 }
 
+/// Why a client pinned to `currencies` with these caps declines an offer of
+/// `amount` base units of `currency`, as pympp words it, or `None` when
+/// both are within its policy. `max_amount` carries the decimals it was
+/// given in.
+pub(super) fn policy_rejection(
+    currencies: Option<&[String]>,
+    max_amount: Option<(alloy::primitives::U256, u8)>,
+    max_atomic_amount: Option<alloy::primitives::U256>,
+    currency: &str,
+    amount: &str,
+) -> Option<String> {
+    if let Some(currencies) = currencies {
+        if !currencies.iter().any(|c| c.eq_ignore_ascii_case(currency)) {
+            let accepted = if currencies.is_empty() {
+                "none".to_owned()
+            } else {
+                currencies
+                    .iter()
+                    .map(|c| token_label(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Some(format!(
+                "currency {} is not one of the client's currencies: {accepted}",
+                token_label(currency)
+            ));
+        }
+    }
+    let amount = crate::evm::parse_amount(amount).ok()?;
+    if let Some(max) = max_atomic_amount.filter(|max| amount > *max) {
+        return Some(format!(
+            "amount {amount} exceeds the client's max atomic amount {max}"
+        ));
+    }
+    if let Some((max, decimals)) = max_amount.filter(|(max, _)| amount > *max) {
+        return Some(format!(
+            "amount {} exceeds the client's max amount {}",
+            format_units(amount, decimals),
+            format_units(max, decimals)
+        ));
+    }
+    None
+}
+
+/// `address` followed by its symbol when it is a known stablecoin, as in
+/// `0x20c0…0000 (pathUSD)`.
+fn token_label(address: &str) -> String {
+    use crate::protocol::methods::tempo::{OUSD, PATH_USD, USDC};
+    let symbol = [(PATH_USD, "pathUSD"), (USDC, "USDC.e"), (OUSD, "OUSD")]
+        .into_iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(address))
+        .map(|(_, symbol)| symbol);
+    match symbol {
+        Some(symbol) => format!("{address} ({symbol})"),
+        None => address.to_owned(),
+    }
+}
+
+/// `value` base units in display units with `decimals`, without trailing
+/// fractional zeros (`10000` with 6 decimals is `0.01`).
+fn format_units(value: alloy::primitives::U256, decimals: u8) -> String {
+    let digits = value.to_string();
+    let decimals = usize::from(decimals);
+    if decimals == 0 {
+        return digits;
+    }
+    let padded = format!("{digits:0>width$}", width = decimals + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - decimals);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{fraction}")
+    }
+}
+
 impl PaymentProvider for TempoProvider {
     fn supports(&self, method: &str, intent: &str) -> bool {
         method == crate::protocol::methods::tempo::METHOD_NAME
@@ -895,6 +975,38 @@ impl PaymentProvider for TempoProvider {
                     .as_ref()
                     .is_some_and(|zone| zone.may_pay(challenge, &self.signer, &self.signing_mode)))
                 && self.check_policy(challenge).is_ok()
+        })
+    }
+
+    /// Why [`select_challenge`](Self::select_challenge) skips `challenge`:
+    /// its currency, amount, chain or payment mode.
+    fn rejection_reason(&self, challenge: &PaymentChallenge) -> Option<String> {
+        if self.select_challenge(&[challenge]).is_some() {
+            return None;
+        }
+        if let Ok(request) = challenge
+            .request
+            .decode::<crate::protocol::intents::ChargeRequest>()
+        {
+            if let Some(reason) = policy_rejection(
+                self.currencies.as_deref(),
+                self.max_amount.map(|max| (max, self.max_amount_decimals)),
+                self.max_atomic_amount,
+                &request.currency,
+                &request.amount,
+            ) {
+                return Some(reason);
+            }
+        }
+        Some(match self.check_policy(challenge) {
+            Err(MppError::InvalidChallenge {
+                reason: Some(reason),
+                ..
+            }) => reason,
+            Err(error) => error.to_string(),
+            Ok(()) => "the server accepts only a push payment for this charge, \
+                       which this client does not send"
+                .to_owned(),
         })
     }
 
@@ -1816,6 +1928,71 @@ mod tests {
                 Some(&challenge.id)
             );
         }
+    }
+
+    #[test]
+    fn test_rejection_reason_names_currency_and_caps() {
+        use crate::protocol::methods::tempo::{OUSD, PATH_USD, USDC};
+
+        let provider = policy_provider("https://rpc.example.com")
+            .with_currencies([OUSD, USDC])
+            .with_max_amount("0.01", 6)
+            .unwrap();
+        assert_eq!(
+            provider
+                .rejection_reason(&policy_challenge("other", "1", PATH_USD))
+                .unwrap(),
+            format!(
+                "currency {PATH_USD} (pathUSD) is not one of the client's currencies: \
+                 {OUSD} (OUSD), {USDC} (USDC.e)"
+            )
+        );
+        assert_eq!(
+            provider
+                .rejection_reason(&policy_challenge("unknown", "1", OTHER_CURRENCY))
+                .unwrap(),
+            format!(
+                "currency {OTHER_CURRENCY} is not one of the client's currencies: \
+                 {OUSD} (OUSD), {USDC} (USDC.e)"
+            )
+        );
+        assert_eq!(
+            provider
+                .rejection_reason(&policy_challenge("over", "100000", OUSD))
+                .unwrap(),
+            "amount 0.1 exceeds the client's max amount 0.01"
+        );
+        assert_eq!(
+            provider.rejection_reason(&policy_challenge("exact", "10000", OUSD)),
+            None
+        );
+
+        let atomic = policy_provider("https://rpc.example.com")
+            .with_currencies([OUSD])
+            .with_max_atomic_amount(alloy::primitives::U256::from(100u64));
+        assert_eq!(
+            atomic
+                .rejection_reason(&policy_challenge("over", "101", OUSD))
+                .unwrap(),
+            "amount 101 exceeds the client's max atomic amount 100"
+        );
+
+        let none = policy_provider("https://rpc.example.com").with_currencies(Vec::<String>::new());
+        assert_eq!(
+            none.rejection_reason(&policy_challenge("any", "1", OUSD))
+                .unwrap(),
+            format!("currency {OUSD} (OUSD) is not one of the client's currencies: none")
+        );
+    }
+
+    #[test]
+    fn test_format_units_drops_trailing_zeros() {
+        use alloy::primitives::U256;
+        assert_eq!(format_units(U256::from(10_000u64), 6), "0.01");
+        assert_eq!(format_units(U256::from(1_500_000u64), 6), "1.5");
+        assert_eq!(format_units(U256::from(2_000_000u64), 6), "2");
+        assert_eq!(format_units(U256::from(7u64), 0), "7");
+        assert_eq!(format_units(U256::ZERO, 6), "0");
     }
 
     #[test]
