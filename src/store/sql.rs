@@ -554,14 +554,19 @@ async fn backoff(attempt: usize) {
 }
 
 /// Sleeps on a short-lived thread rather than Tokio's timer, so a custom [`SqlDriver`] can
-/// retry on any runtime, including a Tokio runtime built without its time driver.
+/// retry on any runtime, including a Tokio runtime built without its time driver. When
+/// no thread can be started, it retries without waiting rather than fail.
 async fn sleep(duration: std::time::Duration) {
     let (done, wait) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        std::thread::sleep(duration);
-        let _ = done.send(());
-    });
-    let _ = wait.await;
+    let spawned = std::thread::Builder::new()
+        .name("mpp-sql-store-backoff".into())
+        .spawn(move || {
+            std::thread::sleep(duration);
+            let _ = done.send(());
+        });
+    if spawned.is_ok() {
+        let _ = wait.await;
+    }
 }
 
 /// An identifier, optionally schema-qualified: `[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?`.

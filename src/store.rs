@@ -447,6 +447,10 @@ impl Store for MemoryStore {
                     std::time::UNIX_EPOCH.checked_add(Duration::from_millis(marker.expires))
                 })
                 .map_or(deadline, |marker| marker.min(deadline));
+            // A marker already past its own expiry reserves nothing.
+            if deadline <= std::time::SystemTime::now() {
+                return Ok(false);
+            }
             let mut data = self.lock();
             if data.contains_key(&key) {
                 return Ok(false);
@@ -503,16 +507,30 @@ impl AtomicStore for MemoryStore {
 /// ever read as one.
 pub struct FileStore {
     dir: std::path::PathBuf,
+    /// This process's writers to [`dir`](Self::dir), shared by every handle on it.
+    writers: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 /// Name of the lock file [`FileStore`] takes for writes. Key files end in `.json`, so
 /// no key maps to it.
 const FILE_STORE_LOCK: &str = ".mpp-store.lock";
 
-/// Serializes this process's [`FileStore`] writers. On some platforms (Solaris)
-/// `File::lock` is a record lock held by the whole process, which doesn't exclude the
-/// process's other threads.
-static FILE_STORE_WRITERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The mutex serializing this process's [`FileStore`] writers to `dir`. On some
+/// platforms (Solaris) `File::lock` is a record lock held by the whole process, which
+/// doesn't exclude the process's other threads. Each directory has its own, so a
+/// contended directory never holds up writes to another.
+fn file_store_writers(dir: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type Writers =
+        std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>;
+    static WRITERS: std::sync::OnceLock<std::sync::Mutex<Writers>> = std::sync::OnceLock::new();
+    WRITERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(dir.to_path_buf())
+        .or_default()
+        .clone()
+}
 
 /// The contents of a [`FileStore`] key file.
 struct FileRecord {
@@ -601,7 +619,10 @@ impl FileStore {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)
             .map_err(|e| StoreError::Internal(format!("Failed to create store dir: {}", e)))?;
-        Ok(Self { dir })
+        // Handles opened through different paths to one directory share its writers.
+        let writers =
+            file_store_writers(&std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()));
+        Ok(Self { dir, writers })
     }
 
     fn key_path(&self, key: &str) -> std::path::PathBuf {
@@ -633,7 +654,8 @@ impl FileStore {
     /// Runs `f` holding the directory's exclusive write lock, released when `f` returns
     /// (or the process exits). Keep `f` to a few metadata operations: other writers wait.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
-        let _writers = FILE_STORE_WRITERS
+        let _writers = self
+            .writers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.dir.join(FILE_STORE_LOCK);
@@ -1266,6 +1288,18 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(store.get("marker").await.unwrap(), None);
         assert_eq!(store.get("marker-ttl").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn memory_store_refuses_a_reservation_of_an_expired_marker() {
+        let store = MemoryStore::new();
+        let marker = serde_json::json!({"expires": 0, "type": "mppx:replay"});
+        for _ in 0..2 {
+            assert!(!store
+                .put_if_absent_with_ttl("k", marker.clone(), Duration::from_secs(60))
+                .await
+                .unwrap());
+        }
     }
 
     #[tokio::test]
