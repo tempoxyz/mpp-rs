@@ -1066,6 +1066,19 @@ mod open_source {
             chain_id: u64,
             expiry: Option<u64>,
         ) -> Vec<u8> {
+            self.inline_for(account, authorized, signer, chain_id, expiry, None)
+        }
+
+        /// [`Self::inline`] with the authorization's target `account` set.
+        fn inline_for(
+            &self,
+            account: Address,
+            authorized: &PrivateKeySigner,
+            signer: &PrivateKeySigner,
+            chain_id: u64,
+            expiry: Option<u64>,
+            target: Option<Address>,
+        ) -> Vec<u8> {
             let mut authorization = KeyAuthorization::unrestricted(
                 chain_id,
                 SignatureType::Secp256k1,
@@ -1074,6 +1087,7 @@ mod open_source {
             if let Some(expiry) = expiry {
                 authorization = authorization.with_expiry(expiry);
             }
+            authorization.account = target;
             let signature = self.approve(authorization.signature_hash());
             let mut tx = tx();
             tx.key_authorization = Some(authorization.into_signed(signature));
@@ -1157,7 +1171,14 @@ mod open_source {
         ] {
             let asserter = alloy::providers::mock::Asserter::new();
             push_commitment(&asserter, stored);
-            let tx = payer.inline(payer.account, &key, &key, CHAIN_ID, Some(u64::MAX));
+            let tx = payer.inline_for(
+                payer.account,
+                &key,
+                &key,
+                CHAIN_ID,
+                Some(u64::MAX),
+                Some(payer.account),
+            );
             check(
                 asserter.clone(),
                 Some(&source(payer.account)),
@@ -1293,6 +1314,17 @@ mod open_source {
             (
                 "authorization by another account",
                 another_account.inline(payer.account, &key, &key, CHAIN_ID, None),
+            ),
+            (
+                "authorization targeting another account",
+                payer.inline_for(
+                    payer.account,
+                    &key,
+                    &key,
+                    CHAIN_ID,
+                    None,
+                    Some(another_account.account),
+                ),
             ),
         ];
         for (name, tx) in cases {

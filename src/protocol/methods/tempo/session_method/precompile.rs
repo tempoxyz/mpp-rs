@@ -765,6 +765,9 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
         if let AccountSignature::ConfigurableAccount(signature) = authorization.signature() {
             if authorizes_signing_key
                 && authorization.chain_id == chain_id
+                // A grant the payer's owners signed for another account
+                // installs the key there, not on the payer.
+                && authorization.account.is_none_or(|account| account == payer)
                 && configurable_approvals_verify(signature, payer, authorization.signature_hash())
                 && signature
                     .validate_account_commitment(get_config_commitment(provider, payer).await?)
