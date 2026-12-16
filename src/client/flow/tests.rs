@@ -1764,6 +1764,8 @@ mod new_challenge_rounds {
         paid: Arc<Mutex<Vec<String>>>,
         /// Pays charges with a hash credential, settled on chain, instead.
         hash: bool,
+        /// Preparation replaces the ID of a Challenge `charge-1` with this one.
+        prepared_id: Option<&'static str>,
         commits: Arc<AtomicUsize>,
         rollbacks: Arc<AtomicUsize>,
     }
@@ -1781,6 +1783,7 @@ mod new_challenge_rounds {
                 tempo,
                 paid: Arc::default(),
                 hash: false,
+                prepared_id: None,
                 commits: Arc::default(),
                 rollbacks: Arc::default(),
             }
@@ -1816,6 +1819,18 @@ mod new_challenge_rounds {
 
         fn accept_payment_header(&self) -> Option<String> {
             self.tempo.accept_payment_header()
+        }
+
+        async fn prepare_http_payment_challenge(
+            &self,
+            challenge: &PaymentChallenge,
+            _context: PaymentContext,
+        ) -> Result<Option<PaymentChallenge>, MppError> {
+            let mut challenge = challenge.clone();
+            if let Some(id) = self.prepared_id.filter(|_| challenge.id == "charge-1") {
+                challenge.id = id.to_owned();
+            }
+            Ok(Some(challenge))
         }
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
@@ -2262,6 +2277,49 @@ mod new_challenge_rounds {
             assert_eq!(credentials.len(), 2, "{via:?}");
             assert_eq!(credentials[0], credentials[1], "{via:?}");
             assert_eq!(provider.settled(), (1, 0), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_resends_the_credential_for_a_prepared_challenge_offered_again() {
+        // Preparation gave the Challenge a new ID: the Credential answers that
+        // one, so the same Credential is resent when it is offered again.
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (url, seen) = spawn_credit_server({
+            let answered = answered.clone();
+            move |credential| match paid_id(credential).as_deref() {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some("charge-2") if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    challenged(&[charge("charge-2", "100")], None)
+                }
+                Some("charge-2") => (StatusCode::OK, "").into_response(),
+                Some(other) => panic!("unexpected credential for {other}"),
+            }
+        })
+        .await;
+
+        for head_request in [false, true] {
+            for via in BOTH {
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+                let provider = CreditProvider {
+                    prepared_id: Some("charge-2"),
+                    ..CreditProvider::new()
+                };
+                let response = if head_request {
+                    head(via, &url, None, &provider).await
+                } else {
+                    get(via, &url, &provider).await
+                }
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+                assert_eq!(provider.paid(), ["charge-2"], "{via:?}");
+                let credentials = credentials(&seen);
+                assert_eq!(credentials.len(), 2, "{via:?}");
+                assert_eq!(credentials[0], credentials[1], "{via:?}");
+                assert_eq!(provider.settled(), (1, 0), "{via:?}");
+            }
         }
     }
 
