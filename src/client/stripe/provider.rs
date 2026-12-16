@@ -30,7 +30,7 @@ pub struct CreateTokenParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<std::collections::HashMap<String, String>>,
     /// Whether the seller's Stripe account is in live mode, when the
-    /// challenge says (`methodDetails.livemode`).
+    /// Challenge says (`methodDetails.livemode`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub livemode: Option<bool>,
     /// The full challenge as JSON, for advanced use cases.
@@ -98,8 +98,8 @@ impl StripeProvider {
     }
 
     /// Pay with live (`true`) or test (`false`) SPTs, as mppx's `livemode`
-    /// option does. A challenge whose `methodDetails.livemode` says it is for
-    /// the other mode is refused before `create_token` runs; a challenge
+    /// option does. A Challenge whose `methodDetails.livemode` says it is for
+    /// the other mode is refused before `create_token` runs; a Challenge
     /// that does not say is paid as before.
     pub fn with_livemode(mut self, livemode: bool) -> Self {
         self.livemode = Some(livemode);
