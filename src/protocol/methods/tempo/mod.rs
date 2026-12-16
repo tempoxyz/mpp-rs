@@ -109,6 +109,8 @@ pub mod fee_payer_envelope;
 pub(crate) mod fee_token;
 pub mod machine_token;
 pub mod network;
+#[cfg(feature = "server")]
+pub(crate) mod pre_authorized;
 #[cfg(feature = "tempo")]
 pub mod precompile_voucher;
 pub(crate) mod proof;
