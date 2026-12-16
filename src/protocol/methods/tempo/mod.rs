@@ -159,7 +159,8 @@ pub use voucher::{compute_channel_id, sign_voucher, DOMAIN_NAME, DOMAIN_VERSION}
 #[cfg(feature = "server")]
 pub use method::{
     ChargeMethod, FeePayerPolicy, FeePayerPolicyOverride, PaymentSimulationError,
-    PaymentSimulationPhase, RemoteFeePayer,
+    PaymentSimulationPhase, PrepareBroadcastCallback, PrepareBroadcastFuture, RemoteFeePayer,
+    RevertedTransactionError,
 };
 #[cfg(feature = "server")]
 pub use relay::{RelayConfig, RelayErrorCode};

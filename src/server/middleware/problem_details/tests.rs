@@ -223,7 +223,20 @@ async fn typed_rejections_preserve_status_challenge_and_body_binding() {
             assert_eq!(actual.problem_type, expected.problem_type);
             assert_eq!(actual.title, expected.title);
             assert_eq!(actual.detail, expected.detail);
-            assert_eq!(actual.hint, expected.hint);
+            let offers: Vec<_> = response
+                .headers()
+                .get_all(WWW_AUTHENTICATE_HEADER)
+                .iter()
+                .flat_map(|value| {
+                    crate::protocol::core::parse_www_authenticate_all([value.to_str().unwrap()])
+                })
+                .filter_map(Result::ok)
+                .collect();
+            // The hint quotes the offers sent, as mppx's HTTP transport does.
+            assert_eq!(
+                actual.hint,
+                crate::server::problem::with_payment_hint(expected.clone(), &offers).hint
+            );
             assert_eq!(application.calls.load(Ordering::SeqCst), 0);
             assert_eq!(
                 *verifier.verified.lock().unwrap(),
