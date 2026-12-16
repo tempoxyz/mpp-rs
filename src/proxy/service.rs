@@ -779,10 +779,18 @@ pub fn generate_openapi(config: &ProxyConfig) -> Value {
     for service in &config.services {
         for route in service.routes.iter().filter(|route| !route.docs.hidden) {
             let (path, mut parameters) = openapi_path(&route.path);
-            for parameter in &route.docs.parameters {
-                parameters.retain(|p| p["name"] != parameter["name"] || p["in"] != parameter["in"]);
-                parameters.push(parameter.clone());
-            }
+            // A declared parameter with a `name` and `in` replaces the one
+            // derived from a `:param` segment; every declared entry is kept,
+            // including Reference Objects, which have neither.
+            parameters.retain(|derived| {
+                !route.docs.parameters.iter().any(|declared| {
+                    declared["name"].is_string()
+                        && declared["in"].is_string()
+                        && declared["name"] == derived["name"]
+                        && declared["in"] == derived["in"]
+                })
+            });
+            parameters.extend(route.docs.parameters.iter().cloned());
             let path_key = format!("{base_path}/{}{path}", service.id);
             let method_key = route.method.as_deref().unwrap_or("GET").to_lowercase();
 
@@ -1654,6 +1662,10 @@ mod tests {
             "required": true,
             "schema": { "type": "string" },
         });
+        let refs = vec![
+            json!({ "$ref": "https://example.com/api.json#/components/parameters/Cursor" }),
+            json!({ "$ref": "https://example.com/api.json#/components/parameters/Limit" }),
+        ];
         let svc = Service::new("api", "https://api.example.com")
             .route_with_docs(
                 "GET /v1/internal",
@@ -1671,6 +1683,11 @@ mod tests {
                 "GET /v1/items/:id",
                 Endpoint::Free,
                 RouteDocs::new().with_parameters(vec![id_param.clone()]),
+            )
+            .route_with_docs(
+                "GET /v1/pages",
+                Endpoint::Free,
+                RouteDocs::new().with_parameters(refs.clone()),
             )
             .route_with_docs(
                 "POST /v1/generate",
@@ -1701,6 +1718,7 @@ mod tests {
             paths["/api/v1/items/{id}"]["get"]["parameters"],
             json!([id_param])
         );
+        assert_eq!(paths["/api/v1/pages"]["get"]["parameters"], json!(refs));
         assert_eq!(
             paths["/api/v1/generate"]["post"]["x-payment-info"],
             json!({ "offers": offers })
