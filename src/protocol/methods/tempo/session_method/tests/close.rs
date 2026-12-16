@@ -1247,3 +1247,50 @@ async fn test_close_accepts_source_naming_channel_payer() {
     method.verify_session(&credential, &request).await.unwrap();
     assert!(store.get_channel_sync(&channel_id).unwrap().finalized);
 }
+
+#[test]
+fn close_authorizer_rejects_post_quantum_signatures_before_t15() {
+    use crate::protocol::methods::tempo::precompile_voucher::{
+        precompile_close_authorization_signing_hash_with_escrow, VoucherVerifyOptions,
+    };
+    use crate::protocol::methods::tempo::session_method::precompile::close_authorizer;
+    use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+    use tempo_alloy::primitives::crypto::post_quantum_test_utils;
+    use tempo_alloy::primitives::transaction::{SignatureType, TempoSignature};
+
+    let channel_id = B256::repeat_byte(0xab);
+    let hash = precompile_close_authorization_signing_hash_with_escrow(
+        channel_id,
+        10,
+        TIP20_CHANNEL_RESERVE_ADDRESS,
+        4217,
+    )
+    .unwrap();
+    // SLH-DSA fails the same check, but signing with it takes over a minute in a debug build.
+    let signature_type = SignatureType::MlDsa65;
+    let signer = post_quantum_test_utils::address(signature_type, 1);
+    let signature = post_quantum_test_utils::sign(signature_type, 1, &hash);
+    assert_eq!(
+        TempoSignature::Primitive(signature.clone())
+            .recover_signer(&hash)
+            .unwrap(),
+        signer
+    );
+    // Neither as the voucher signer nor as the payer.
+    for (voucher_signer, payer) in [
+        (signer, Address::repeat_byte(0x11)),
+        (Address::repeat_byte(0x11), signer),
+    ] {
+        assert!(close_authorizer(
+            &signature.to_bytes(),
+            voucher_signer,
+            payer,
+            &VoucherVerifyOptions::default(),
+            channel_id,
+            10,
+            TIP20_CHANNEL_RESERVE_ADDRESS,
+            4217,
+        )
+        .is_none());
+    }
+}
