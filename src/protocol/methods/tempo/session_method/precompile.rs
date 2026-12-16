@@ -644,7 +644,8 @@ pub(super) fn verify_open(
 /// A credential without a source is accepted. Otherwise the source must name
 /// the transaction's payer on this chain, proven by the transaction's
 /// signature: a direct signature by the payer, an access key the transaction
-/// itself authorizes (signed by the payer, for this chain and unexpired), or
+/// itself authorizes (signed by the payer, for this chain, unexpired and for
+/// no other account), or
 /// an access key the payer authorized earlier that is neither revoked nor
 /// expired on chain. A configurable account payer signs the transaction, or
 /// authorizes such a key, with an owner quorum whose config must match its
@@ -652,8 +653,8 @@ pub(super) fn verify_open(
 /// P256 or WebAuthn. Mirrors mppx's `assertCredentialSourceIsPayer`.
 ///
 /// When the transaction carries a key authorization that does not prove the
-/// signing key this way (it authorizes another key, or someone other than the
-/// payer signed it), the signing key is looked up on chain as if the
+/// signing key this way (it authorizes another key, installs it on another
+/// account, or someone other than the payer signed it), the signing key is looked up on chain as if the
 /// authorization were absent, so an already-active key still authenticates the
 /// payer. A failed lookup is a retryable network error, not a rejection.
 pub(super) async fn verify_open_source<P: Provider<TempoNetwork>>(
@@ -746,8 +747,11 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
     if let Some(authorization) = &signed.tx().key_authorization {
         // The transaction authorizes its own access key: the payer must sign
         // that authorization, for this chain, and it must not have expired.
+        // An authorization naming another account installs the key there, not
+        // on the payer (the chain rejects it from T6).
         let authorizes_signing_key = authorization.key_id == access_key
-            && authorization.expiry.is_none_or(|expiry| expiry.get() > now);
+            && authorization.expiry.is_none_or(|expiry| expiry.get() > now)
+            && authorization.account.is_none_or(|account| account == payer);
         if let AccountSignature::Primitive(signature) = authorization.signature() {
             if authorizes_signing_key
                 && is_primitive_signature_type(signature.signature_type())
@@ -771,9 +775,6 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
         if let AccountSignature::ConfigurableAccount(signature) = authorization.signature() {
             if authorizes_signing_key
                 && authorization.chain_id == chain_id
-                // A grant the payer's owners signed for another account
-                // installs the key there, not on the payer.
-                && authorization.account.is_none_or(|account| account == payer)
                 && configurable_approvals_verify(signature, payer, authorization.signature_hash())
                 && signature
                     .validate_account_commitment(get_config_commitment(provider, payer).await?)
