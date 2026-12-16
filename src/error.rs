@@ -103,9 +103,15 @@ pub struct PaymentErrorDetails {
     ///
     /// [`new`](Self::new) derives it from the problem type (see
     /// [`code_from_problem_type`]); [`with_code`](Self::with_code) narrows
-    /// it. `None` when reading a response from a server that omits it.
-    /// Match on it, never on `detail`, which may change in any release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// it. `None` for a type with no code, such as `about:blank`, and when
+    /// reading a response from a server that omits it or sends a value other
+    /// than a string. Match on it, never on `detail`, which may change in any
+    /// release.
+    #[serde(
+        default,
+        deserialize_with = "lenient_code",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub code: Option<String>,
 }
 
@@ -115,7 +121,7 @@ impl PaymentErrorDetails {
     pub fn new(type_uri: impl Into<String>) -> Self {
         let problem_type = type_uri.into();
         Self {
-            code: Some(code_from_problem_type(&problem_type)),
+            code: code_from_problem_type(&problem_type),
             problem_type,
             title: String::new(),
             status: 402,
@@ -204,31 +210,66 @@ impl PaymentErrorDetails {
 /// `.../problems/session/channel-not-found` becomes
 /// `session.channel_not_found`. A type outside the core problems uses its
 /// last path segment (`https://example.com/problems/quota-exceeded` becomes
-/// `quota_exceeded`).
+/// `quota_exceeded`). Codes are lowercase, and a query or fragment is ignored.
+///
+/// Returns `None` for a type with no path segment to name it, such as
+/// `about:blank`, a URN or a URI ending in `/`.
 ///
 /// ```
 /// use mpp::error::code_from_problem_type;
 ///
 /// assert_eq!(
-///     code_from_problem_type("https://paymentauth.org/problems/session/channel-not-found"),
-///     "session.channel_not_found"
+///     code_from_problem_type("https://paymentauth.org/problems/session/channel-not-found")
+///         .as_deref(),
+///     Some("session.channel_not_found")
 /// );
 /// assert_eq!(
-///     code_from_problem_type("https://example.com/problems/quota-exceeded"),
-///     "quota_exceeded"
+///     code_from_problem_type("https://example.com/problems/quota-exceeded").as_deref(),
+///     Some("quota_exceeded")
 /// );
+/// assert_eq!(code_from_problem_type("about:blank"), None);
 /// ```
-pub fn code_from_problem_type(problem_type: &str) -> String {
-    let core = problem_type
+pub fn code_from_problem_type(problem_type: &str) -> Option<String> {
+    let uri = problem_type.split(['?', '#']).next().unwrap_or_default();
+    let core = uri
         .strip_prefix(CORE_PROBLEM_TYPE_BASE)
         .and_then(|rest| rest.strip_prefix('/'));
     let slug = match core {
         Some(slug) => slug,
-        None => problem_type
-            .rsplit_once('/')
-            .map_or(problem_type, |(_, last)| last),
+        None => {
+            // The path after an authority, or the whole relative reference.
+            let path = match uri.split_once("://") {
+                Some((_, rest)) => rest.split_once('/')?.1,
+                None => uri,
+            };
+            match path.rsplit_once('/') {
+                Some((_, last)) => last,
+                None if uri.contains("://") => path,
+                None => return None,
+            }
+        }
     };
-    slug.replace('/', ".").replace('-', "_")
+    if slug.is_empty() || slug.ends_with('/') {
+        return None;
+    }
+    Some(
+        slug.replace('/', ".")
+            .replace('-', "_")
+            .to_ascii_lowercase(),
+    )
+}
+
+/// Reads the Problem Details `code` member, taking a value other than a string
+/// as absent: RFC 9457 extension members belong to the server, and the rest of
+/// the problem still parses.
+fn lenient_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(code) => Some(code),
+        _ => None,
+    })
 }
 
 /// The stable [`code`](MppError::code) of the first error with one in
@@ -245,9 +286,16 @@ pub fn code_from_problem_type(problem_type: &str) -> String {
 /// assert_eq!(code(&std::io::Error::other("reset")), None);
 /// ```
 pub fn code(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
-    let mut current = Some(error);
     // Bounded, as mppx bounds it, so a cyclic chain stops.
-    for _ in 0..16 {
+    code_within(Some(error), 16)
+}
+
+fn code_within(
+    mut current: Option<&(dyn std::error::Error + 'static)>,
+    mut depth: usize,
+) -> Option<&'static str> {
+    while depth > 0 {
+        depth -= 1;
         let error = current?;
         if let Some(code) = error.downcast_ref::<MppError>().and_then(MppError::code) {
             return Some(code);
@@ -267,6 +315,14 @@ pub fn code(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
             .and_then(crate::client::tempo::TempoClientError::code)
         {
             return Some(code);
+        }
+        if let Some(verification) =
+            error.downcast_ref::<crate::protocol::traits::VerificationError>()
+        {
+            // A coded cause names the failure more precisely than the verification
+            // failure wrapping it; otherwise it has the code its problem details send.
+            return code_within(error.source(), depth)
+                .or_else(|| MppError::from(verification.clone()).code());
         }
         current = error.source();
     }
@@ -1103,8 +1159,12 @@ impl PaymentError for MppError {
             INTERNAL_PROBLEM_DETAIL.to_string()
         });
         // A replay or a second credential answers with its parent's problem
-        // type; its code tells it apart.
-        if let Some(code) = self.code().filter(|_| self.is_payment_problem()) {
+        // type; its code tells it apart. A legacy-escaped challenge's code is
+        // for the client's operator, so its problem keeps the type's code.
+        if let Some(code) = self
+            .code()
+            .filter(|_| self.is_payment_problem() && !self.is_legacy_unicode_escape())
+        {
             problem = problem.with_code(code);
         }
 
@@ -1355,6 +1415,11 @@ mod tests {
             crate::protocol::core::headers::LEGACY_UNICODE_ESCAPE_REASON,
         );
         assert_eq!(legacy.code(), Some("legacy_unicode_escaped_challenge"));
+        // Its problem keeps the invalid-challenge code: the legacy code is for the client.
+        assert_eq!(
+            legacy.to_problem_details(None).code.as_deref(),
+            Some("invalid_challenge")
+        );
         assert_eq!(
             MppError::invalid_challenge_reason("other").code(),
             Some("invalid_challenge")
@@ -1414,6 +1479,76 @@ mod tests {
                 .code
                 .as_deref(),
             Some("legacy_code")
+        );
+    }
+
+    #[test]
+    fn test_problem_types_without_a_path_segment_have_no_code() {
+        for problem_type in [
+            "about:blank",
+            "urn:example:quota",
+            "https://example.com",
+            "https://example.com/problems/",
+            "https://paymentauth.org/problems/",
+        ] {
+            assert_eq!(code_from_problem_type(problem_type), None, "{problem_type}");
+            assert_eq!(PaymentErrorDetails::new(problem_type).code, None);
+        }
+        let json = serde_json::to_value(PaymentErrorDetails::new("about:blank")).unwrap();
+        assert!(json.get("code").is_none(), "{json}");
+    }
+
+    #[test]
+    fn test_problem_type_code_ignores_query_and_fragment_and_is_lowercase() {
+        assert_eq!(
+            code_from_problem_type("https://example.com/problems/quota-exceeded?return=/retry")
+                .as_deref(),
+            Some("quota_exceeded")
+        );
+        assert_eq!(
+            code_from_problem_type("https://paymentauth.org/problems/verification-failed#x")
+                .as_deref(),
+            Some("verification_failed")
+        );
+        assert_eq!(
+            code_from_problem_type("https://example.test/problems/Quota-Exceeded").as_deref(),
+            Some("quota_exceeded")
+        );
+    }
+
+    #[test]
+    fn test_problem_details_with_a_non_string_code_deserialize() {
+        for code in ["4021", r#"{"n":1}"#, "null"] {
+            let problem: PaymentErrorDetails = serde_json::from_str(&format!(
+                r#"{{"type":"https://paymentauth.org/problems/verification-failed","title":"t","status":402,"detail":"d","code":{code}}}"#
+            ))
+            .unwrap();
+            assert_eq!(problem.code, None);
+        }
+    }
+
+    #[test]
+    fn test_code_reads_verification_errors() {
+        use crate::protocol::traits::VerificationError;
+        assert_eq!(
+            code(&VerificationError::credential_replayed("used")),
+            Some("credential_replayed")
+        );
+        assert_eq!(
+            code(&Wrapped(Box::new(VerificationError::new("bad")))),
+            Some("verification_failed")
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_code_reads_payment_errors_from_mcp_clients() {
+        let error: crate::mcp::client::McpClientError<std::io::Error> =
+            MppError::CredentialReplayed(None).into();
+        assert_eq!(code(&error), Some("credential_replayed"));
+        assert_eq!(
+            error.to_string(),
+            MppError::CredentialReplayed(None).to_string()
         );
     }
 
