@@ -79,7 +79,8 @@ impl<'a> Tokenizer<'a> {
             quoted: false,
             unicode_escape: false,
             quoted_words: false,
-            non_ows: input.bytes().any(is_non_ows),
+            // Only a challenge list is checked for it (see [`challenges`](Self::challenges)).
+            non_ows: true,
         }
     }
 
@@ -91,6 +92,7 @@ impl<'a> Tokenizer<'a> {
     pub(super) fn challenges(input: &'a str) -> Self {
         Self {
             quoted_words: true,
+            non_ows: input.bytes().any(is_non_ows),
             ..Self::new(input)
         }
     }
