@@ -1431,3 +1431,353 @@ async fn test_sponsored_unbound_broadcast_read_fault_is_retryable() {
         "got: {error}"
     );
 }
+
+// ==================== Unsponsored transactions paying several challenges ====================
+
+/// What the node answers an unsponsored transaction's broadcast with.
+struct Settlement<'a> {
+    sender: Address,
+    logs: &'a [serde_json::Value],
+    /// Whether the node refuses the send as already known, so that the
+    /// receipt lookup that follows finds the receipt.
+    duplicate: bool,
+}
+
+/// Broadcast the unsponsored `tx_bytes` for `challenge_id` in `realm`, as an
+/// independent server with its own store would. With `settlement`, the node
+/// simulates and settles it; without, the server must not reach the node.
+async fn broadcast_unsponsored(
+    tx_bytes: &[u8],
+    request: &ChargeRequest,
+    (challenge_id, realm): (&str, &str),
+    settlement: Option<Settlement<'_>>,
+) -> Result<B256, VerificationError> {
+    use alloy::providers::mock::Asserter;
+
+    let asserter = Asserter::new();
+    if let Some(Settlement {
+        sender,
+        logs,
+        duplicate,
+    }) = settlement
+    {
+        let tx_hash = keccak256(tx_bytes);
+        let block_hash = B256::repeat_byte(0x22);
+        let logs: Vec<_> = logs
+            .iter()
+            .enumerate()
+            .map(|(index, log)| {
+                let mut log = log.clone();
+                log["blockHash"] = serde_json::json!(block_hash);
+                log["blockNumber"] = serde_json::json!("0x1");
+                log["transactionHash"] = serde_json::json!(tx_hash);
+                log["transactionIndex"] = serde_json::json!("0x0");
+                log["logIndex"] = serde_json::json!(format!("{index:#x}"));
+                log["removed"] = serde_json::json!(false);
+                log
+            })
+            .collect();
+        let currency: Address = request.currency.parse().unwrap();
+        let receipt = serde_json::json!({
+            "type": "0x76",
+            "status": "0x1",
+            "cumulativeGasUsed": "0x5208",
+            "logs": logs,
+            "logsBloom": alloy::primitives::Bloom::ZERO,
+            "transactionHash": tx_hash,
+            "transactionIndex": "0x0",
+            "blockHash": block_hash,
+            "blockNumber": "0x1",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x1",
+            "from": sender,
+            "to": currency,
+            "contractAddress": null,
+            "feePayer": sender,
+            "feeToken": currency,
+        });
+
+        // The simulation, then the send and, after a duplicate send, the
+        // receipt lookup.
+        asserter.push_success(&Bytes::new());
+        if duplicate {
+            asserter.push_failure(already_known());
+        }
+        asserter.push_success(&receipt);
+    }
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+    let method = ChargeMethod::new(provider).with_store(Arc::new(crate::store::MemoryStore::new()));
+
+    let result = method
+        .broadcast_transaction(
+            &alloy::hex::encode_prefixed(tx_bytes),
+            request,
+            None,
+            CHAIN_ID,
+            challenge_id,
+            realm,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        asserter.read_q().is_empty(),
+        "all mocked RPC calls consumed"
+    );
+    result
+}
+
+const CURRENCY: Address = Address::repeat_byte(0x20);
+const PAYER: Address = Address::repeat_byte(0x44);
+const SPLIT_RECIPIENT: Address = Address::repeat_byte(0x55);
+const PRIMARY_AMOUNT: u64 = 100;
+const SPLIT_AMOUNT: u64 = 900;
+/// Challenge ID, realm and primary recipient of two independent servers
+/// whose charges share a split.
+const SERVERS: [(&str, &str, Address); 2] = [
+    (
+        "challenge-first",
+        "api.example.com",
+        Address::repeat_byte(0x33),
+    ),
+    (
+        "challenge-second",
+        "other.example.com",
+        Address::repeat_byte(0x34),
+    ),
+];
+
+/// A charge of the primary amount to `recipient` and the shared split.
+fn shared_split_request(recipient: Address) -> ChargeRequest {
+    ChargeRequest {
+        amount: (PRIMARY_AMOUNT + SPLIT_AMOUNT).to_string(),
+        currency: format!("{CURRENCY:#x}"),
+        recipient: Some(format!("{recipient:#x}")),
+        method_details: Some(serde_json::json!({
+            "chainId": CHAIN_ID,
+            "splits": [{
+                "amount": SPLIT_AMOUNT.to_string(),
+                "recipient": format!("{SPLIT_RECIPIENT:#x}"),
+            }],
+        })),
+        ..Default::default()
+    }
+}
+
+/// The call and the receipt log of a transfer of `amount` to `recipient`,
+/// with `memo` if any.
+fn transfer(
+    recipient: Address,
+    amount: u64,
+    memo: Option<[u8; 32]>,
+) -> (
+    tempo_alloy::primitives::transaction::Call,
+    serde_json::Value,
+) {
+    let amount = U256::from(amount);
+    let (input, log) = match memo {
+        Some(memo) => (
+            make_transfer_with_memo_input(recipient, amount, memo),
+            make_transfer_with_memo_log(CURRENCY, PAYER, recipient, amount, memo),
+        ),
+        None => (
+            make_transfer_input(recipient, amount),
+            make_transfer_log(CURRENCY, PAYER, recipient, amount),
+        ),
+    };
+    let call = tempo_alloy::primitives::transaction::Call {
+        to: TxKind::Call(CURRENCY),
+        value: U256::ZERO,
+        input,
+    };
+    (call, log)
+}
+
+/// A server's primary transfer, carrying its Challenge's attribution memo.
+fn primary_transfer(
+    (id, realm, recipient): (&str, &str, Address),
+) -> (
+    tempo_alloy::primitives::transaction::Call,
+    serde_json::Value,
+) {
+    transfer(
+        recipient,
+        PRIMARY_AMOUNT,
+        Some(attribution::encode(id, realm, None)),
+    )
+}
+
+/// The signed transaction making `transfers`, and their receipt logs.
+fn transaction(
+    transfers: impl IntoIterator<
+        Item = (
+            tempo_alloy::primitives::transaction::Call,
+            serde_json::Value,
+        ),
+    >,
+) -> (Vec<u8>, Vec<serde_json::Value>) {
+    let (calls, logs): (Vec<_>, Vec<_>) = transfers.into_iter().unzip();
+    (encode_signed_tx(calls, MAX_FEE_PAYER_GAS_LIMIT), logs)
+}
+
+/// One unsponsored transaction pays two challenges of independent servers
+/// with the same split: each its own primary transfer, but the split once.
+/// A plain split is tied to neither challenge, so neither server counts it,
+/// as a push payment's receipt is checked: each refuses the transaction
+/// before broadcasting it, and a receipt showing the other challenge's
+/// transfer after. Without the other challenge's transfer, or beside a
+/// transfer of zero carrying its memo, which pays nothing, the split counts.
+#[tokio::test]
+async fn test_unsponsored_transaction_rejects_plain_split_shared_with_other_challenge() {
+    let plain_split = || transfer(SPLIT_RECIPIENT, SPLIT_AMOUNT, None);
+    let (shared_tx, shared_logs) = transaction([
+        primary_transfer(SERVERS[0]),
+        primary_transfer(SERVERS[1]),
+        plain_split(),
+    ]);
+    for (id, realm, recipient) in SERVERS {
+        let error = broadcast_unsponsored(
+            &shared_tx,
+            &shared_split_request(recipient),
+            (id, realm),
+            None,
+        )
+        .await
+        .expect_err("a plain split shared with another challenge must not count");
+        assert_eq!(
+            error.message, "Payment verification failed: memo is not bound to this challenge.",
+            "{id}"
+        );
+        assert_eq!(error.code, None, "{id}");
+    }
+
+    // The receipt is checked again once settled, whichever server sent the
+    // transaction: here it shows the other challenge's transfer.
+    let (id, realm, recipient) = SERVERS[0];
+    let (own_tx, own_logs) = transaction([primary_transfer(SERVERS[0]), plain_split()]);
+    for duplicate in [false, true] {
+        let error = broadcast_unsponsored(
+            &own_tx,
+            &shared_split_request(recipient),
+            (id, realm),
+            Some(Settlement {
+                sender: PAYER,
+                logs: &shared_logs,
+                duplicate,
+            }),
+        )
+        .await
+        .expect_err("a plain split shared with another challenge must not count");
+        assert_eq!(
+            error.message, "Payment verification failed: memo is not bound to this challenge.",
+            "duplicate: {duplicate}"
+        );
+        assert_eq!(
+            error.code,
+            Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+            "duplicate: {duplicate}"
+        );
+    }
+
+    let own_hash = broadcast_unsponsored(
+        &own_tx,
+        &shared_split_request(recipient),
+        (id, realm),
+        Some(Settlement {
+            sender: PAYER,
+            logs: &own_logs,
+            duplicate: false,
+        }),
+    )
+    .await
+    .expect("a plain split counts when no other challenge is paid");
+    assert_eq!(own_hash, keccak256(&own_tx));
+
+    let (other_id, other_realm, other_recipient) = SERVERS[1];
+    let (zero_tx, zero_logs) = transaction([
+        primary_transfer(SERVERS[0]),
+        transfer(
+            other_recipient,
+            0,
+            Some(attribution::encode(other_id, other_realm, None)),
+        ),
+        plain_split(),
+    ]);
+    let zero_hash = broadcast_unsponsored(
+        &zero_tx,
+        &shared_split_request(recipient),
+        (id, realm),
+        Some(Settlement {
+            sender: PAYER,
+            logs: &zero_logs,
+            duplicate: false,
+        }),
+    )
+    .await
+    .expect("a transfer of zero pays no other challenge");
+    assert_eq!(zero_hash, keccak256(&zero_tx));
+}
+
+/// One unsponsored transaction pays two challenges whose splits carry the
+/// same recipient and amount, each split attributed to its own challenge,
+/// the second challenge's first. Each server matches the split bound to its
+/// challenge, whatever the order, and accepts the transaction; so does the
+/// first one when a transfer of the split's amount with a memo outside MPP
+/// comes before its split.
+#[tokio::test]
+async fn test_unsponsored_transaction_matches_split_bound_to_its_challenge() {
+    let bound_split = |(id, realm, _): (&str, &str, Address)| {
+        transfer(
+            SPLIT_RECIPIENT,
+            SPLIT_AMOUNT,
+            Some(attribution::encode(id, realm, None)),
+        )
+    };
+    let (attributed_tx, attributed_logs) = transaction([
+        primary_transfer(SERVERS[0]),
+        primary_transfer(SERVERS[1]),
+        bound_split(SERVERS[1]),
+        bound_split(SERVERS[0]),
+    ]);
+    // The first server's send lands; the second finds the node already
+    // holding the transaction and recovers its receipt.
+    for (server, duplicate) in [(SERVERS[0], false), (SERVERS[1], true)] {
+        let (id, realm, recipient) = server;
+        let hash = broadcast_unsponsored(
+            &attributed_tx,
+            &shared_split_request(recipient),
+            (id, realm),
+            Some(Settlement {
+                sender: PAYER,
+                logs: &attributed_logs,
+                duplicate,
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{id}: {}", error.message));
+        assert_eq!(hash, keccak256(&attributed_tx), "{id}");
+    }
+
+    let (id, realm, recipient) = SERVERS[0];
+    let (memo_tx, memo_logs) = transaction([
+        primary_transfer(SERVERS[0]),
+        primary_transfer(SERVERS[1]),
+        transfer(SPLIT_RECIPIENT, SPLIT_AMOUNT, Some([0x11; 32])),
+        bound_split(SERVERS[0]),
+    ]);
+    let hash = broadcast_unsponsored(
+        &memo_tx,
+        &shared_split_request(recipient),
+        (id, realm),
+        Some(Settlement {
+            sender: PAYER,
+            logs: &memo_logs,
+            duplicate: false,
+        }),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(hash, keccak256(&memo_tx));
+}

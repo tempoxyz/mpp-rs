@@ -1,8 +1,11 @@
 //! Challenge binding of the attribution memos on matched transfers.
 
+use alloy::primitives::Address;
+
 use crate::protocol::traits::VerificationError;
 use crate::tempo::attribution;
 
+use super::matching::TransferEffect;
 use super::receipt_logs::MatchedTransferLog;
 
 /// The attribution memos bound to one challenge: its realm and challenge ID,
@@ -117,6 +120,36 @@ pub(super) fn reject_unbound_attribution<'a>(
         {
             return Err(challenge_bound_memo_error());
         }
+    }
+    Ok(())
+}
+
+/// Reject the matched transfers, given by their memos, when one carries no
+/// attribution memo bound to the challenge `binding` names and `transfers`,
+/// all the transaction's transfers, pay another challenge in `currency`.
+///
+/// A transfer without this challenge's attribution memo (a plain split) is
+/// not tied to it, so another challenge paid in the same transaction could
+/// count it too. A transfer of zero pays no challenge, since every expected
+/// transfer has an amount, so another challenge's memo on one doesn't count.
+pub(super) fn reject_unbound_match_paying_other_challenge<'a>(
+    transfers: &[TransferEffect],
+    matched_memos: impl IntoIterator<Item = Option<&'a [u8; 32]>>,
+    currency: Address,
+    binding: &ChallengeBinding,
+) -> Result<(), VerificationError> {
+    let unbound_match = matched_memos
+        .into_iter()
+        .any(|memo| !memo.is_some_and(|memo| binding.is_bound(memo)));
+    let pays_other_challenge = transfers.iter().any(|transfer| {
+        transfer.token == currency
+            && !transfer.amount.is_zero()
+            && transfer
+                .memo
+                .is_some_and(|memo| attribution::is_mpp_memo(&memo) && !binding.is_bound(&memo))
+    });
+    if unbound_match && pays_other_challenge {
+        return Err(challenge_bound_memo_error());
     }
     Ok(())
 }
