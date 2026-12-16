@@ -108,19 +108,37 @@ pub(crate) fn with_rejection_reasons<'a>(
 /// Longest rejection reason kept in an error message, in characters.
 const MAX_REASON_CHARS: usize = 512;
 
-/// Replace control characters, which a server could put in a currency or
-/// other Challenge field, and cap the length of one reason.
+/// Replace control, line-separator and invisible formatting characters
+/// (such as bidirectional overrides), which a server could put in a currency
+/// or other Challenge field, and cap the length of one reason.
 fn sanitize(reason: &str) -> String {
     let mut chars = reason.chars();
     let mut out: String = chars
         .by_ref()
         .take(MAX_REASON_CHARS)
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c })
         .collect();
     if chars.next().is_some() {
         out.push('…');
     }
     out
+}
+
+/// Unicode control (Cc), line and paragraph separator (Zl, Zp) and format
+/// (Cf) characters, which can break or reorder the text an error displays.
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
 }
 
 fn rank_challenges<'a>(
@@ -176,6 +194,18 @@ mod tests {
              tempo.charge: the configured method declined it"
         );
         assert!(!message.chars().any(char::is_control));
+
+        let message = with_rejection_reasons(
+            String::new(),
+            [(
+                &challenge,
+                Some("a\u{2028}b\u{202E}c\u{2066}d\u{200B}e\u{FEFF}f".to_owned()),
+            )],
+        );
+        assert_eq!(
+            message,
+            ". Rejected: tempo.charge: a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f"
+        );
 
         let long = "x".repeat(MAX_REASON_CHARS * 2);
         let message = with_rejection_reasons(String::new(), [(&challenge, Some(long))]);
