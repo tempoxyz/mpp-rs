@@ -1014,6 +1014,444 @@ mod open_source {
         }
     }
 
+    /// A TIP-1107 configurable account: `owners` sign with threshold 1, at
+    /// `version`, and `account` is the address it claims. A version-0 account
+    /// is its derived address unless `account` says otherwise.
+    struct Configurable {
+        account: Address,
+        config: tempo_alloy::primitives::transaction::ConfigurableAccountConfig,
+        owners: Vec<PrivateKeySigner>,
+    }
+
+    impl Configurable {
+        fn new(owners: Vec<PrivateKeySigner>, version: u64) -> Self {
+            use tempo_alloy::primitives::transaction::{
+                ConfigurableAccountConfig, ConfigurableAccountOwner,
+            };
+            let mut owners = owners;
+            owners.sort_by_key(|owner| owner.address());
+            let config = ConfigurableAccountConfig {
+                salt: B256::repeat_byte(7),
+                version,
+                threshold: 1,
+                owners: owners
+                    .iter()
+                    .map(|owner| ConfigurableAccountOwner {
+                        owner: owner.address(),
+                        weight: 1,
+                    })
+                    .collect(),
+            };
+            let account = config.derive_account().unwrap();
+            Self {
+                account,
+                config,
+                owners,
+            }
+        }
+
+        /// The commitment the chain stores once the account registered.
+        fn commitment(&self) -> B256 {
+            self.config.commitment().unwrap()
+        }
+
+        /// A transaction `signer` signs for `account`, carrying an inline
+        /// authorization of `authorized` that this account's first owner
+        /// approves in this account's name.
+        fn inline(
+            &self,
+            account: Address,
+            authorized: &PrivateKeySigner,
+            signer: &PrivateKeySigner,
+            chain_id: u64,
+            expiry: Option<u64>,
+        ) -> Vec<u8> {
+            let mut authorization = KeyAuthorization::unrestricted(
+                chain_id,
+                SignatureType::Secp256k1,
+                authorized.address(),
+            );
+            if let Some(expiry) = expiry {
+                authorization = authorization.with_expiry(expiry);
+            }
+            let signature = self.approve(authorization.signature_hash());
+            let mut tx = tx();
+            tx.key_authorization = Some(authorization.into_signed(signature));
+            keychain(tx, account, signer)
+        }
+    }
+
+    impl Configurable {
+        /// This account's owner quorum approval of `digest` in its name.
+        fn approve(
+            &self,
+            digest: B256,
+        ) -> tempo_alloy::primitives::transaction::ConfigurableAccountSignature {
+            use tempo_alloy::primitives::transaction::{
+                configurable_account_digest, ConfigurableAccountSignature,
+            };
+            let digest = configurable_account_digest(digest, self.account, self.config.version);
+            let approval = self.owners[0].sign_hash_sync(&digest).unwrap();
+            ConfigurableAccountSignature::try_new(
+                self.account,
+                self.config.clone(),
+                vec![PrimitiveSignature::Secp256k1(approval)],
+            )
+            .unwrap()
+        }
+
+        /// A transaction for `chain_id` this account signs directly.
+        fn direct(&self, chain_id: u64) -> Vec<u8> {
+            let mut tx = tx();
+            tx.chain_id = chain_id;
+            let signature = self.approve(tx.signature_hash());
+            encode(tx, TempoSignature::ConfigurableAccount(signature))
+        }
+    }
+
+    /// The only request was `getConfigCommitment(account)` on the
+    /// configurable account precompile, at the pending block, so a
+    /// registration the open's own batch makes counts.
+    fn assert_reads_commitment_at_pending(
+        asserter: &alloy::providers::mock::Asserter,
+        account: Address,
+    ) {
+        let requests = asserter.take_requests();
+        assert_eq!(requests.len(), 1);
+        let request: serde_json::Value =
+            serde_json::from_str(requests[0].serialized().get()).unwrap();
+        assert_eq!(request["method"], "eth_call");
+        assert_eq!(request["params"][1], "pending", "{request}");
+        let call = &request["params"][0];
+        assert_eq!(
+            call["to"].as_str().unwrap().to_lowercase(),
+            "0xaacc000000000000000000000000000000000000",
+            "{request}"
+        );
+        let input = call["input"]
+            .as_str()
+            .or(call["data"].as_str())
+            .unwrap()
+            .to_lowercase();
+        assert!(input.ends_with(&format!("{account:x}")), "{request}");
+    }
+
+    fn push_commitment(asserter: &alloy::providers::mock::Asserter, commitment: B256) {
+        asserter.push_success(&Bytes::from(commitment.abi_encode()));
+    }
+
+    /// A Tempo ID access key, installed by the transaction that opens the
+    /// channel with an authorization its configurable account signs,
+    /// authenticates that account once the approvals match the account's
+    /// on-chain commitment: one read, no keychain lookup.
+    #[tokio::test]
+    async fn accepts_a_key_a_configurable_payer_authorizes() {
+        let key = PrivateKeySigner::random();
+        // A registered account, whose config the stored commitment binds,
+        // and an unregistered one, which the version-0 config derives.
+        let registered = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let unregistered = Configurable::new(vec![PrivateKeySigner::random()], 0);
+        for (payer, stored) in [
+            (&registered, registered.commitment()),
+            (&unregistered, B256::ZERO),
+        ] {
+            let asserter = alloy::providers::mock::Asserter::new();
+            push_commitment(&asserter, stored);
+            let tx = payer.inline(payer.account, &key, &key, CHAIN_ID, Some(u64::MAX));
+            check(
+                asserter.clone(),
+                Some(&source(payer.account)),
+                payer.account,
+                &tx,
+            )
+            .await
+            .unwrap();
+            assert!(asserter.read_q().is_empty(), "unexpected RPC reads");
+            assert_reads_commitment_at_pending(&asserter, payer.account);
+        }
+
+        // A configurable authorization that proves nothing (another
+        // account's config) still leaves a key already active for the payer
+        // authenticating it through the keychain.
+        let asserter = alloy::providers::mock::Asserter::new();
+        push_commitment(&asserter, registered.commitment());
+        push_key(&asserter, key.address(), u64::MAX, false);
+        let mut forged = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        forged.account = registered.account;
+        check(
+            asserter.clone(),
+            Some(&source(registered.account)),
+            registered.account,
+            &forged.inline(registered.account, &key, &key, CHAIN_ID, None),
+        )
+        .await
+        .unwrap();
+        assert!(asserter.read_q().is_empty(), "keychain was not consulted");
+    }
+
+    /// Only the payer's own config, as its on-chain commitment binds it,
+    /// authenticates a key in the payer's name. Every forgery here names the
+    /// payer, so a check of `account == payer` alone accepts it.
+    #[tokio::test]
+    async fn rejects_configurable_authorizations_that_do_not_prove_the_payer() {
+        let key = PrivateKeySigner::random();
+        let payer = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let unregistered = Configurable::new(vec![PrivateKeySigner::random()], 0);
+        let attacker = PrivateKeySigner::random();
+        // The attacker's own config, claiming the payer's address.
+        let forged = |version| {
+            let mut forged = Configurable::new(vec![attacker.clone()], version);
+            forged.account = payer.account;
+            forged
+        };
+        let forged_unregistered = {
+            let mut forged = Configurable::new(vec![attacker.clone()], 0);
+            forged.account = unregistered.account;
+            forged
+        };
+        // The payer's config, approved by someone who is not its owner.
+        let not_owner = Configurable {
+            owners: vec![attacker.clone()],
+            ..Configurable::new(payer.owners.clone(), 3)
+        };
+
+        let commitment = Some(payer.commitment());
+        let cases: Vec<(&str, Address, Option<B256>, Vec<u8>)> = vec![
+            (
+                "attacker's config, payer's commitment",
+                payer.account,
+                commitment,
+                forged(3).inline(payer.account, &key, &key, CHAIN_ID, None),
+            ),
+            (
+                "attacker's version-0 config against a registered payer",
+                payer.account,
+                commitment,
+                forged(0).inline(payer.account, &key, &key, CHAIN_ID, None),
+            ),
+            (
+                "attacker's version-0 config for an unregistered payer",
+                unregistered.account,
+                Some(B256::ZERO),
+                forged_unregistered.inline(unregistered.account, &key, &key, CHAIN_ID, None),
+            ),
+            (
+                "the payer's config after its commitment changed",
+                payer.account,
+                Some(B256::repeat_byte(9)),
+                payer.inline(payer.account, &key, &key, CHAIN_ID, None),
+            ),
+            (
+                "approved by a non-owner",
+                payer.account,
+                None,
+                not_owner.inline(payer.account, &key, &key, CHAIN_ID, None),
+            ),
+        ];
+        for (name, account, stored, tx) in cases {
+            let asserter = alloy::providers::mock::Asserter::new();
+            if let Some(stored) = stored {
+                push_commitment(&asserter, stored);
+            }
+            // The authorization proves nothing, so the key must already be
+            // active, which it is not.
+            push_key(&asserter, Address::ZERO, 0, false);
+            let err = check(asserter.clone(), Some(&source(account)), account, &tx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.message, NOT_AUTHENTICATED, "{name}");
+            assert!(asserter.read_q().is_empty(), "{name}: unread responses");
+        }
+    }
+
+    /// A configurable authorization for the wrong chain, already expired,
+    /// for another key, or by another account proves nothing about the
+    /// signing key, without reading the payer's commitment.
+    #[tokio::test]
+    async fn rejects_configurable_authorizations_out_of_scope() {
+        let key = PrivateKeySigner::random();
+        let other = PrivateKeySigner::random();
+        let payer = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let another_account = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let cases = [
+            (
+                "wrong chain",
+                payer.inline(payer.account, &key, &key, 999, None),
+            ),
+            (
+                "any chain",
+                payer.inline(payer.account, &key, &key, 0, None),
+            ),
+            (
+                "expired authorization",
+                payer.inline(payer.account, &key, &key, CHAIN_ID, Some(1)),
+            ),
+            (
+                "authorization for another key",
+                payer.inline(payer.account, &other, &key, CHAIN_ID, None),
+            ),
+            (
+                "authorization by another account",
+                another_account.inline(payer.account, &key, &key, CHAIN_ID, None),
+            ),
+        ];
+        for (name, tx) in cases {
+            let asserter = alloy::providers::mock::Asserter::new();
+            push_key(&asserter, Address::ZERO, 0, false);
+            let err = check(
+                asserter.clone(),
+                Some(&source(payer.account)),
+                payer.account,
+                &tx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.message, NOT_AUTHENTICATED, "{name}");
+            assert!(asserter.read_q().is_empty(), "{name}: unread responses");
+        }
+    }
+
+    /// A commitment read that fails says nothing about the payer: the open
+    /// is retryable, and neither accepted nor settled by the keychain.
+    #[tokio::test]
+    async fn configurable_commitment_read_failure_is_retryable() {
+        let key = PrivateKeySigner::random();
+        let payer = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let unavailable = alloy::providers::mock::Asserter::new();
+        unavailable.push_failure_msg("unavailable");
+        // An active key would authenticate the payer if the failed read
+        // fell back to the keychain.
+        push_key(&unavailable, key.address(), u64::MAX, false);
+        let err = check(
+            unavailable.clone(),
+            Some(&source(payer.account)),
+            payer.account,
+            &payer.inline(payer.account, &key, &key, CHAIN_ID, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::NetworkError), "{}", err.message);
+        assert!(err.retryable);
+        assert_eq!(unavailable.read_q().len(), 1, "keychain was consulted");
+    }
+
+    /// A transaction a configurable payer signs directly authenticates it
+    /// once the approvals match the payer's on-chain commitment, read at the
+    /// pending block: a registration the open's own batch makes counts.
+    #[tokio::test]
+    async fn accepts_a_configurable_payer_signing_directly() {
+        let registered = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let unregistered = Configurable::new(vec![PrivateKeySigner::random()], 0);
+        for (payer, stored) in [
+            (&registered, registered.commitment()),
+            (&unregistered, B256::ZERO),
+        ] {
+            let asserter = alloy::providers::mock::Asserter::new();
+            push_commitment(&asserter, stored);
+            check(
+                asserter.clone(),
+                Some(&source(payer.account)),
+                payer.account,
+                &payer.direct(CHAIN_ID),
+            )
+            .await
+            .unwrap();
+            assert!(asserter.read_q().is_empty(), "unexpected RPC reads");
+            assert_reads_commitment_at_pending(&asserter, payer.account);
+        }
+    }
+
+    /// Every forgery here names the payer, so a check of `account == payer`
+    /// alone accepts it. Out-of-scope signatures are refused without a read.
+    #[tokio::test]
+    async fn rejects_direct_configurable_signatures_that_do_not_prove_the_payer() {
+        let payer = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let unregistered = Configurable::new(vec![PrivateKeySigner::random()], 0);
+        let attacker = PrivateKeySigner::random();
+        let forged = |claimed: Address, version| {
+            let mut forged = Configurable::new(vec![attacker.clone()], version);
+            forged.account = claimed;
+            forged
+        };
+        let not_owner = Configurable {
+            owners: vec![attacker.clone()],
+            ..Configurable::new(payer.owners.clone(), 3)
+        };
+        let another_account = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let commitment = Some(payer.commitment());
+        let cases: Vec<(&str, Address, Option<B256>, Vec<u8>)> = vec![
+            (
+                "attacker's config, payer's commitment",
+                payer.account,
+                commitment,
+                forged(payer.account, 3).direct(CHAIN_ID),
+            ),
+            (
+                "attacker's version-0 config against a registered payer",
+                payer.account,
+                commitment,
+                forged(payer.account, 0).direct(CHAIN_ID),
+            ),
+            (
+                "attacker's version-0 config for an unregistered payer",
+                unregistered.account,
+                Some(B256::ZERO),
+                forged(unregistered.account, 0).direct(CHAIN_ID),
+            ),
+            (
+                "the payer's config after its commitment changed",
+                payer.account,
+                Some(B256::repeat_byte(9)),
+                payer.direct(CHAIN_ID),
+            ),
+            (
+                "approved by a non-owner",
+                payer.account,
+                None,
+                not_owner.direct(CHAIN_ID),
+            ),
+            ("wrong chain", payer.account, None, payer.direct(999)),
+            (
+                "another account",
+                payer.account,
+                None,
+                another_account.direct(CHAIN_ID),
+            ),
+        ];
+        for (name, account, stored, tx) in cases {
+            let asserter = alloy::providers::mock::Asserter::new();
+            if let Some(stored) = stored {
+                push_commitment(&asserter, stored);
+            }
+            // A stray response a mutant could take for a zero commitment.
+            push_commitment(&asserter, B256::ZERO);
+            let err = check(asserter.clone(), Some(&source(account)), account, &tx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.message, NOT_AUTHENTICATED, "{name}");
+            assert_eq!(asserter.read_q().len(), 1, "{name}: unexpected reads");
+        }
+    }
+
+    /// A commitment read that fails says nothing about a directly signing
+    /// configurable payer: the open is retryable, never accepted.
+    #[tokio::test]
+    async fn direct_configurable_commitment_read_failure_is_retryable() {
+        let payer = Configurable::new(vec![PrivateKeySigner::random()], 3);
+        let unavailable = alloy::providers::mock::Asserter::new();
+        unavailable.push_failure_msg("unavailable");
+        let err = check(
+            unavailable,
+            Some(&source(payer.account)),
+            payer.account,
+            &payer.direct(CHAIN_ID),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::NetworkError), "{}", err.message);
+        assert!(err.retryable);
+    }
+
     #[tokio::test]
     async fn rejects_a_source_that_is_not_the_payer() {
         let payer = PrivateKeySigner::random();
