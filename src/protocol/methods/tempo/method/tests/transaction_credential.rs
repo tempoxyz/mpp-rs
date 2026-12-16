@@ -1627,7 +1627,8 @@ fn transaction(
 /// A plain split is tied to neither challenge, so neither server counts it,
 /// as a push payment's receipt is checked: each refuses the transaction
 /// before broadcasting it, and a receipt showing the other challenge's
-/// transfer after. Without the other challenge's transfer, the split counts.
+/// transfer after. Without the other challenge's transfer, or beside a
+/// transfer of zero carrying its memo, which pays nothing, the split counts.
 #[tokio::test]
 async fn test_unsponsored_transaction_rejects_plain_split_shared_with_other_challenge() {
     let plain_split = || transfer(SPLIT_RECIPIENT, SPLIT_AMOUNT, None);
@@ -1693,6 +1694,30 @@ async fn test_unsponsored_transaction_rejects_plain_split_shared_with_other_chal
     .await
     .expect("a plain split counts when no other challenge is paid");
     assert_eq!(own_hash, keccak256(&own_tx));
+
+    let (other_id, other_realm, other_recipient) = SERVERS[1];
+    let (zero_tx, zero_logs) = transaction([
+        primary_transfer(SERVERS[0]),
+        transfer(
+            other_recipient,
+            0,
+            Some(attribution::encode(other_id, other_realm, None)),
+        ),
+        plain_split(),
+    ]);
+    let zero_hash = broadcast_unsponsored(
+        &zero_tx,
+        &shared_split_request(recipient),
+        (id, realm),
+        Some(Settlement {
+            sender: PAYER,
+            logs: &zero_logs,
+            duplicate: false,
+        }),
+    )
+    .await
+    .expect("a transfer of zero pays no other challenge");
+    assert_eq!(zero_hash, keccak256(&zero_tx));
 }
 
 /// One unsponsored transaction pays two challenges whose splits carry the
