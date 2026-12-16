@@ -656,7 +656,7 @@ impl PaymentChallenge {
                 }
             }
         }
-        StableValue::json(&request)
+        StableValue::json(request)
     }
 }
 
@@ -788,23 +788,46 @@ struct PaymentTerms {
     opaque: Option<StableValue>,
 }
 
-/// The JCS (RFC 8785) form of a decoded base64url JSON value, or its raw
+/// A decoded base64url JSON value with its numbers normalized, or its raw
 /// form when it doesn't decode.
 #[derive(PartialEq)]
 enum StableValue {
-    Json(String),
+    Json(serde_json::Value),
     Raw(String),
 }
 
 impl StableValue {
-    /// Compares `value` by its JCS form, so number spellings (`4217.0`,
-    /// `4.217e3`) and key order don't matter, as mppx's
-    /// `PaymentRequest.serialize` does.
-    fn json(value: &serde_json::Value) -> Self {
-        match serde_json_canonicalizer::to_string(value) {
-            Ok(json) => Self::Json(json),
-            Err(_) => Self::Raw(value.to_string()),
+    /// Compares `value` as JSON, so key order and the spelling of an
+    /// integer (`4217.0`, `4.217e3`) don't matter, as mppx's
+    /// `PaymentRequest.serialize` does. Unlike a JCS string, which rounds
+    /// integers above 2^53, distinct integers stay distinct.
+    fn json(mut value: serde_json::Value) -> Self {
+        normalize_numbers(&mut value);
+        Self::Json(value)
+    }
+}
+
+/// Rewrites each float that holds a safe integer (at most 2^53 in magnitude)
+/// as that integer, so `4217.0` equals `4217`. Other numbers keep the exact
+/// value they were parsed as.
+fn normalize_numbers(value: &mut serde_json::Value) {
+    /// 2^53: every integer up to it has an exact `f64` form.
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
+    match value {
+        serde_json::Value::Number(number) if number.is_f64() => {
+            let Some(float) = number.as_f64() else { return };
+            if float.fract() != 0.0 || float.abs() > MAX_SAFE_INTEGER {
+                return;
+            }
+            *number = if float >= 0.0 {
+                (float as u64).into()
+            } else {
+                (float as i64).into()
+            };
         }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_numbers),
+        serde_json::Value::Object(map) => map.values_mut().for_each(normalize_numbers),
+        _ => {}
     }
 }
 
@@ -826,7 +849,7 @@ fn stable_opaque(opaque: Option<&Base64UrlJson>) -> Option<StableValue> {
             for key in ISSUANCE_META_KEYS {
                 meta.remove(key);
             }
-            (!meta.is_empty()).then(|| StableValue::json(&serde_json::Value::Object(meta)))
+            (!meta.is_empty()).then(|| StableValue::json(serde_json::Value::Object(meta)))
         }
         Ok(_) | Err(_) => Some(StableValue::Raw(opaque.raw().to_string())),
     }
@@ -1822,6 +1845,31 @@ pub(super) mod tests {
         assert!(!base.is_same_payment(&with_chain(
             br#"{"amount":"1000","methodDetails":{"chainId":42431}}"#
         )));
+    }
+
+    #[test]
+    fn is_same_payment_keeps_large_integers_distinct() {
+        let with_chain = |json: &[u8]| PaymentChallenge {
+            request: Base64UrlJson::from_raw(crate::protocol::core::types::base64url_encode(json)),
+            opaque: Some(Base64UrlJson::from_raw(
+                crate::protocol::core::types::base64url_encode(br#"{"order":9007199254740993}"#),
+            )),
+            ..same_payment_base()
+        };
+        let base = with_chain(br#"{"amount":"1000","methodDetails":{"chainId":9007199254740993}}"#);
+        assert!(base.is_same_payment(&with_chain(
+            br#"{"amount":"1000","methodDetails":{"chainId":9007199254740993}}"#
+        )));
+        assert!(!base.is_same_payment(&with_chain(
+            br#"{"amount":"1000","methodDetails":{"chainId":9007199254740992}}"#
+        )));
+        let other_order = PaymentChallenge {
+            opaque: Some(Base64UrlJson::from_raw(
+                crate::protocol::core::types::base64url_encode(br#"{"order":9007199254740992}"#),
+            )),
+            ..base.clone()
+        };
+        assert!(!base.is_same_payment(&other_order));
     }
 
     #[test]
