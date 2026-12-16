@@ -363,6 +363,11 @@ where
     /// callback fails the payment before anything is broadcast. When the
     /// simulation fails, its error is returned once the callback settles.
     ///
+    /// The callback can run for a submission that then fails, so a failure
+    /// does not prove the bytes were never broadcast: a concurrent
+    /// submission of the same bytes may be broadcasting them, and the later
+    /// one is rejected as a replay after its callback ran.
+    ///
     /// # Errors
     ///
     /// Returns an error when a relay is configured: a relay broadcasts

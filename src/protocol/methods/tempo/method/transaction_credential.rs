@@ -944,10 +944,23 @@ where
             }
             Ok::<(), VerificationError>(())
         };
+        // The caller may prepare the broadcast of the exact final bytes, such
+        // as by persisting a fence, beside the final simulation, as mppx does.
+        // Nothing is broadcast before both succeed, and a failed simulation is
+        // reported only once preparation settled, so a caller cleaning up on
+        // failure never races it.
+        match &self.prepare_broadcast {
+            Some(prepare) => {
+                let (simulated, prepared) =
+                    tokio::join!(simulation, prepare(Bytes::copy_from_slice(&final_tx_bytes)));
+                simulated?;
+                prepared?;
+            }
+            None => simulation.await?,
+        }
+
         // Pre-broadcast dedup of the final tx bytes. Separate namespace from
-        // the post-broadcast hash dedup in verify_hash. Claimed before the
-        // final simulation and preparation, as mppx does, so only the attempt
-        // that holds the claim prepares and broadcasts these bytes.
+        // the post-broadcast hash dedup in verify_hash.
         let submission_key = match &self.store {
             Some(store) => {
                 let tx_hash_pre = keccak256(&final_tx_bytes);
@@ -968,28 +981,6 @@ where
             }
             None => None,
         };
-
-        // The caller may prepare the broadcast of the exact final bytes, such
-        // as by persisting a fence, beside the final simulation, as mppx does.
-        // Nothing is broadcast before both succeed, and a failed simulation is
-        // reported only once preparation settled, so a caller cleaning up on
-        // failure never races it.
-        let prepared = match &self.prepare_broadcast {
-            Some(prepare) => {
-                let (simulated, prepared) =
-                    tokio::join!(simulation, prepare(Bytes::copy_from_slice(&final_tx_bytes)));
-                simulated.and(prepared)
-            }
-            None => simulation.await,
-        };
-        if let Err(error) = prepared {
-            // Nothing was broadcast: release the claim so the same Credential
-            // can be retried.
-            if let (Some(store), Some(key)) = (&self.store, &submission_key) {
-                let _ = store.delete(key).await;
-            }
-            return Err(error);
-        }
 
         let result: Result<B256, VerificationError> = async {
             // Simulation and the dedup claim took round trips since co-signing:
