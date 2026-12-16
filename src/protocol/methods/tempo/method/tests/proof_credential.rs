@@ -796,13 +796,37 @@ async fn test_pre_authorized_proof_rejected() {
         (
             "burned witness",
             0x11,
-            witness,
+            witness.clone(),
             vec![
                 unregistered(),
                 Ok(bool_result(true)),
                 Ok(bool_result(true)),
                 Ok(bool_result(true)),
                 Ok(bool_result(true)),
+            ],
+        ),
+        (
+            "failed witness check",
+            0x11,
+            witness.clone(),
+            vec![
+                unregistered(),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Err("internal error"),
+            ],
+        ),
+        (
+            "undecodable witness check",
+            0x11,
+            witness,
+            vec![
+                unregistered(),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(serde_json::Value::String("0x".into())),
             ],
         ),
     ];

@@ -236,6 +236,7 @@ where
                     hash: authorization.signature_hash(),
                     signature: authorization.signature.to_bytes(),
                 },
+                false,
             )
             .await?;
         if !root_signed {
@@ -249,6 +250,7 @@ where
                         account: key,
                         keyId: key,
                     },
+                    false,
                 )
                 .await?;
             if !active {
@@ -263,6 +265,8 @@ where
                         account,
                         witness,
                     },
+                    // A failed read must not count as "not burned".
+                    true,
                 )
                 .await?;
             if burned {
@@ -272,12 +276,14 @@ where
         Ok(true)
     }
 
-    /// Calls a view function that returns `bool`. A reverted call reads as
-    /// `false`.
+    /// Calls a view function that returns `bool`. A JSON-RPC error response
+    /// (such as a revert) or an undecodable result reads as `on_failure`, so
+    /// each check can fail closed.
     async fn read_bool<C: SolCall<Return = bool>>(
         &self,
         to: Address,
         call: C,
+        on_failure: bool,
     ) -> Result<bool, VerificationError> {
         let mut request = tempo_alloy::rpc::TempoTransactionRequest::default();
         request.inner = request
@@ -287,8 +293,8 @@ where
                 call.abi_encode(),
             )));
         match self.provider.call(request).await {
-            Ok(output) => Ok(C::abi_decode_returns(&output).unwrap_or(false)),
-            Err(error) if error.as_error_resp().is_some() => Ok(false),
+            Ok(output) => Ok(C::abi_decode_returns(&output).unwrap_or(on_failure)),
+            Err(error) if error.as_error_resp().is_some() => Ok(on_failure),
             Err(error) => Err(VerificationError::network_error(format!(
                 "failed to read access key state: {error}"
             ))),
