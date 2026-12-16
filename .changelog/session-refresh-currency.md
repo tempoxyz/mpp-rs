@@ -2,4 +2,4 @@
 mpp: patch
 ---
 
-Session clients now answer a refreshed voucher or close Challenge in the channel's own currency, and recover a WebSocket session from the Challenge whose snapshot is that channel's, instead of the server's first session offer, as mppx does.
+Fixed session clients answering a refreshed voucher or close Challenge in another currency, and recovering a WebSocket session from another channel's snapshot, as mppx does.
