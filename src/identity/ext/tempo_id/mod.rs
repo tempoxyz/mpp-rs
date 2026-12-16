@@ -1,7 +1,7 @@
 //! Tempo ID (`id.tempo.xyz`) as an identity method, as mppx's
 //! `mppx/extensions/identity/tempo`.
 //!
-//! - **Server:** [`server::create`] returns a [`verifier`](server::TempoId::verifier)
+//! - **Server:** [`server::try_create`] returns a [`verifier`](server::TempoId::verifier)
 //!   and a [`payment_check`](server::TempoId::payment_check). Both check a
 //!   Tempo ID access token offline against Tempo ID's keys (issuer, audience,
 //!   expiry, allowed client ID, and the DPoP proof when the token is
@@ -29,7 +29,7 @@
 //! use mpp::identity::RouteIdentity;
 //! use mpp::store::MemoryStore;
 //!
-//! let tempo_id = server::create(
+//! let tempo_id = server::try_create(
 //!     Config::new("app_123")
 //!         .audience("https://api.example")
 //!         .origin("https://api.example")

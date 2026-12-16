@@ -104,7 +104,7 @@ impl Config {
     }
 
     /// The API-specific audience tokens must name, such as
-    /// `https://api.example`. Required: [`create`] refuses a config without
+    /// `https://api.example`. Required: [`try_create`] refuses a config without
     /// one, or whose audience is Tempo ID's origin or userinfo endpoint, as
     /// mppx does.
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
@@ -157,7 +157,7 @@ impl Config {
     }
 }
 
-/// A Tempo ID verifier from [`create`].
+/// A Tempo ID verifier from [`try_create`].
 #[derive(Clone, Debug)]
 pub struct TempoId {
     /// A request-stage verifier: requires a Tempo ID access token before any 402.
@@ -182,7 +182,7 @@ pub struct TempoId {
 /// [`MppError::InvalidConfig`] when the config has no API-specific
 /// [`audience`](Config::audience): none, a blank one, Tempo ID's origin or
 /// its userinfo endpoint.
-pub fn create(config: Config) -> Result<TempoId, MppError> {
+pub fn try_create(config: Config) -> Result<TempoId, MppError> {
     let issuer = Url::parse(&config.issuer)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| config.issuer.trim_end_matches('/').to_owned());
@@ -209,13 +209,38 @@ pub fn create(config: Config) -> Result<TempoId, MppError> {
     })
 }
 
+/// Creates a Tempo ID verifier for one API, as [`try_create`] does.
+///
+/// # Panics
+///
+/// When the config has no API-specific [`audience`](Config::audience), the
+/// error [`try_create`] returns.
+#[deprecated(note = "use `try_create`, which returns the configuration error instead of panicking")]
+pub fn create(config: Config) -> TempoId {
+    try_create(config).unwrap_or_else(|err| panic!("{err}"))
+}
+
 /// Whether `audience` names an API rather than Tempo ID itself: a token
 /// issued for Tempo ID's origin or userinfo endpoint is any app's, not this
-/// API's.
+/// API's. A URL audience is compared by its parsed origin and path, so
+/// spellings such as an explicit default port, uppercase or a trailing
+/// slash name the same endpoint.
 fn is_api_specific(audience: &str, issuer: &str) -> bool {
-    !audience.trim().is_empty()
-        && audience.trim_end_matches('/') != issuer
-        && audience != format!("{issuer}/oauth2/userinfo")
+    let audience = audience.trim();
+    if audience.is_empty() {
+        return false;
+    }
+    match Url::parse(audience) {
+        Ok(url) if url.origin().ascii_serialization() == issuer => {
+            let path = url.path().trim_end_matches('/');
+            !path.is_empty() && path != "/oauth2/userinfo"
+        }
+        Ok(_) => true,
+        Err(_) => {
+            audience.trim_end_matches('/') != issuer
+                && audience != format!("{issuer}/oauth2/userinfo")
+        }
+    }
 }
 
 struct Core {

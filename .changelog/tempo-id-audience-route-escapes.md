@@ -2,4 +2,4 @@
 mpp: minor
 ---
 
-`tempo_id::server::create` now returns a `Result` and requires an API-specific `audience`, refusing none, Tempo ID's origin or its userinfo endpoint, as mppx does. The proxy no longer matches a path segment that still holds a percent escape once decoded, such as `%2573`.
+Added `tempo_id::server::try_create`, which refuses a config without an API-specific `audience` (none, Tempo ID's origin or its userinfo endpoint), and deprecated `tempo_id::server::create`, which now panics on such a config, as mppx requires the audience. Fixed the proxy matching a path segment that still held a percent escape once decoded, such as `%2573`.

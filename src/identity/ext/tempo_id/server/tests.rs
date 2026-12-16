@@ -21,9 +21,9 @@ const URL: &str = "https://api.example/haiku";
 /// The API-specific audience the test tokens name.
 const AUDIENCE: &str = "https://api.example";
 
-/// [`super::create`] for this API's [`AUDIENCE`].
+/// [`super::try_create`] for this API's [`AUDIENCE`].
 fn create(config: Config) -> TempoId {
-    super::create(config.audience(AUDIENCE)).expect("an API-specific audience")
+    super::try_create(config.audience(AUDIENCE)).expect("an API-specific audience")
 }
 
 /// A deterministic RNG for the test RSA key: SHA-256 over a counter.
@@ -238,7 +238,7 @@ async fn valid_bearer_token_names_the_caller() {
 fn create_requires_an_api_specific_audience() {
     let config = || Config::new(CLIENT_ID).issuer("https://id.example/");
     assert!(matches!(
-        super::create(config()),
+        super::try_create(config()),
         Err(MppError::InvalidConfig(message)) if message == "An API-specific audience is required."
     ));
     for audience in [
@@ -248,13 +248,30 @@ fn create_requires_an_api_specific_audience() {
         "https://id.example/",
         "https://id.example//",
         "https://id.example/oauth2/userinfo",
+        "https://id.example:443",
+        "HTTPS://ID.EXAMPLE",
+        "https://id.example:443/oauth2/userinfo",
+        "https://id.example/oauth2/userinfo/",
     ] {
         assert!(
-            super::create(config().audience(audience)).is_err(),
+            super::try_create(config().audience(audience)).is_err(),
             "{audience:?}"
         );
     }
-    assert!(super::create(config().audience(AUDIENCE)).is_ok());
+    assert!(super::try_create(config().audience(AUDIENCE)).is_ok());
+    assert!(super::try_create(config().audience("https://id.example/api")).is_ok());
+}
+
+#[test]
+#[allow(deprecated)]
+fn create_panics_without_an_api_specific_audience() {
+    let config = || Config::new(CLIENT_ID).issuer("https://id.example/");
+    let _ = super::create(config().audience(AUDIENCE));
+    let panic = std::panic::catch_unwind(|| super::create(config())).unwrap_err();
+    assert_eq!(
+        panic.downcast_ref::<String>().map(String::as_str),
+        Some("Invalid configuration: An API-specific audience is required.")
+    );
 }
 
 #[tokio::test]
