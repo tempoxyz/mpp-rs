@@ -2177,4 +2177,76 @@ mod integration {
             .unwrap();
         assert_eq!(captured.lock().unwrap().as_deref(), None);
     }
+
+    /// A Tempo charge in a currency the client doesn't pin, or over its cap,
+    /// fails with an error naming the Challenge and why it was declined.
+    #[cfg(feature = "tempo")]
+    #[tokio::test]
+    async fn test_no_supported_challenge_names_rejection_reasons() {
+        use crate::client::TempoProvider;
+        use crate::protocol::methods::tempo::{OUSD, PATH_USD};
+
+        fn tempo_charge(currency: &str, amount: &str) -> String {
+            let request = Base64UrlJson::from_value(&serde_json::json!({
+                "amount": amount,
+                "currency": currency,
+                "recipient": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+            }))
+            .unwrap();
+            format_www_authenticate(&PaymentChallenge::new(
+                "t1",
+                "127.0.0.1",
+                "tempo",
+                "charge",
+                request,
+            ))
+            .unwrap()
+        }
+
+        let provider = TempoProvider::new(
+            alloy::signers::local::PrivateKeySigner::random(),
+            "https://rpc.example.com",
+        )
+        .unwrap()
+        .with_currencies([OUSD])
+        .with_max_amount("0.01", 6)
+        .unwrap();
+
+        for (header, reason) in [
+            (
+                tempo_charge(PATH_USD, "10000"),
+                format!(
+                    "currency {PATH_USD} (pathUSD) is not one of the client's currencies: {OUSD} (OUSD)"
+                ),
+            ),
+            (
+                tempo_charge(OUSD, "100000"),
+                "amount 0.1 exceeds the client's max amount 0.01".to_owned(),
+            ),
+        ] {
+            let app = Router::new().route(
+                "/paid",
+                get(move || {
+                    let header = header.clone();
+                    async move { (AxumStatusCode::PAYMENT_REQUIRED, [(WWW_AUTH_NAME, header)]) }
+                }),
+            );
+            let base_url = spawn_server(app).await;
+            let err = reqwest::Client::new()
+                .get(format!("{base_url}/paid"))
+                .send_with_payment_policy(&provider, &AcceptPaymentPolicy::Always)
+                .await
+                .unwrap_err();
+            let HttpError::NoSupportedChallenge(message) = err else {
+                panic!("expected NoSupportedChallenge, got {err:?}");
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "No method found for challenges: tempo.charge. Available: tempo.charge. \
+                     Rejected: tempo.charge: {reason}"
+                )
+            );
+        }
+    }
 }

@@ -57,6 +57,17 @@ pub struct RouteDocs {
     pub summary: Option<String>,
     /// OpenAPI request body object (OpenAPI `requestBody`).
     pub request_body: Option<Value>,
+    /// OpenAPI parameter objects (OpenAPI `parameters`). A parameter with the
+    /// same `name` and `in` as one derived from a `:param` segment replaces it.
+    pub parameters: Vec<Value>,
+    /// Discovery offers emitted in `x-payment-info` instead of the one derived
+    /// from a paid endpoint, for a price that depends on the request (omit
+    /// `amount` for a price computed per request). Ignored on free routes.
+    /// Discovery is advisory: the route's 402 Challenge stays authoritative.
+    pub offers: Option<Vec<Value>>,
+    /// Leaves the route out of the generated OpenAPI document. The route still
+    /// serves requests.
+    pub hidden: bool,
 }
 
 impl RouteDocs {
@@ -74,6 +85,24 @@ impl RouteDocs {
     /// Set the OpenAPI request body object.
     pub fn with_request_body(mut self, request_body: Value) -> Self {
         self.request_body = Some(request_body);
+        self
+    }
+
+    /// Set the OpenAPI parameter objects.
+    pub fn with_parameters(mut self, parameters: Vec<Value>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// Set the discovery offers advertised for a paid route.
+    pub fn with_offers(mut self, offers: Vec<Value>) -> Self {
+        self.offers = Some(offers);
+        self
+    }
+
+    /// Leave the route out of the generated OpenAPI document.
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
         self
     }
 }
@@ -241,8 +270,8 @@ impl ServiceBuilder {
         self.route_with_docs(pattern, endpoint, RouteDocs::default())
     }
 
-    /// Add a route with discovery metadata (summary, request body) for the
-    /// generated OpenAPI document.
+    /// Add a route with discovery metadata (summary, request body, parameters,
+    /// offers, hidden) for the generated OpenAPI document.
     pub fn route_with_docs(mut self, pattern: &str, endpoint: Endpoint, docs: RouteDocs) -> Self {
         let (method, path) = parse_route_pattern(pattern);
         self.routes.push(Route {
@@ -748,8 +777,20 @@ pub fn generate_openapi(config: &ProxyConfig) -> Value {
 
     let mut paths = serde_json::Map::new();
     for service in &config.services {
-        for route in &service.routes {
-            let (path, parameters) = openapi_path(&route.path);
+        for route in service.routes.iter().filter(|route| !route.docs.hidden) {
+            let (path, mut parameters) = openapi_path(&route.path);
+            // A declared parameter with a `name` and `in` replaces the one
+            // derived from a `:param` segment; every declared entry is kept,
+            // including Reference Objects, which have neither.
+            parameters.retain(|derived| {
+                !route.docs.parameters.iter().any(|declared| {
+                    declared["name"].is_string()
+                        && declared["in"].is_string()
+                        && declared["name"] == derived["name"]
+                        && declared["in"] == derived["in"]
+                })
+            });
+            parameters.extend(route.docs.parameters.iter().cloned());
             let path_key = format!("{base_path}/{}{path}", service.id);
             let method_key = route.method.as_deref().unwrap_or("GET").to_lowercase();
 
@@ -772,10 +813,11 @@ pub fn generate_openapi(config: &ProxyConfig) -> Value {
                     json!({ "description": "Payment Required" }),
                 );
 
-                operation.insert(
-                    "x-payment-info".to_string(),
-                    json!({ "offers": [payment_offer(p)] }),
-                );
+                let offers = match route.docs.offers.as_deref() {
+                    Some(offers) if !offers.is_empty() => offers.to_vec(),
+                    _ => vec![payment_offer(p)],
+                };
+                operation.insert("x-payment-info".to_string(), json!({ "offers": offers }));
             }
             responses.insert(
                 "200".to_string(),
@@ -1593,6 +1635,100 @@ mod tests {
         let models = &paths["/api/v1/models"]["get"];
         assert_eq!(models["summary"], "List models");
         assert!(models.get("requestBody").is_none());
+    }
+
+    #[test]
+    fn test_generate_openapi_hidden_routes_parameters_and_offers() {
+        let parameters = vec![json!({
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": { "type": "string" },
+        })];
+        let offers = vec![
+            json!({ "currency": "0x01", "intent": "charge", "method": "tempo" }),
+            json!({
+                "amount": null,
+                "currency": "0x01",
+                "intent": "session",
+                "method": "tempo",
+                "unitType": "request",
+            }),
+        ];
+        let id_param = json!({
+            "description": "Item ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": { "type": "string" },
+        });
+        let refs = vec![
+            json!({ "$ref": "https://example.com/api.json#/components/parameters/Cursor" }),
+            json!({ "$ref": "https://example.com/api.json#/components/parameters/Limit" }),
+        ];
+        let svc = Service::new("api", "https://api.example.com")
+            .route_with_docs(
+                "GET /v1/internal",
+                Endpoint::Free,
+                RouteDocs::new().hidden(),
+            )
+            .route_with_docs(
+                "GET /v1/search",
+                Endpoint::Free,
+                RouteDocs::new()
+                    .with_summary("Search")
+                    .with_parameters(parameters.clone()),
+            )
+            .route_with_docs(
+                "GET /v1/items/:id",
+                Endpoint::Free,
+                RouteDocs::new().with_parameters(vec![id_param.clone()]),
+            )
+            .route_with_docs(
+                "GET /v1/pages",
+                Endpoint::Free,
+                RouteDocs::new().with_parameters(refs.clone()),
+            )
+            .route_with_docs(
+                "POST /v1/generate",
+                Endpoint::Paid(PaidEndpoint::new("tempo", "charge", "1")),
+                RouteDocs::new().with_offers(offers.clone()),
+            )
+            .route_with_docs(
+                "POST /v1/free",
+                Endpoint::Free,
+                RouteDocs::new().with_offers(offers.clone()),
+            )
+            .build();
+        let config = ProxyConfig {
+            base_path: None,
+            services: vec![svc],
+            title: None,
+            description: None,
+        };
+        let doc = generate_openapi(&config);
+        let paths = &doc["paths"];
+
+        assert!(paths.get("/api/v1/internal").is_none());
+        assert_eq!(
+            paths["/api/v1/search"]["get"]["parameters"],
+            json!(parameters)
+        );
+        assert_eq!(
+            paths["/api/v1/items/{id}"]["get"]["parameters"],
+            json!([id_param])
+        );
+        assert_eq!(paths["/api/v1/pages"]["get"]["parameters"], json!(refs));
+        assert_eq!(
+            paths["/api/v1/generate"]["post"]["x-payment-info"],
+            json!({ "offers": offers })
+        );
+        assert!(paths["/api/v1/free"]["post"]
+            .get("x-payment-info")
+            .is_none());
+
+        // A hidden route still serves requests.
+        assert!(config.match_route("GET", "/api/v1/internal").is_some());
     }
 
     #[test]

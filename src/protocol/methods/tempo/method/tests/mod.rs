@@ -27,6 +27,7 @@ mod fee_payer;
 mod funding;
 mod hash_credential;
 mod hosted_fee_payer;
+mod prepare_broadcast;
 mod proof_credential;
 mod receipt_logs;
 mod simulate;
@@ -277,6 +278,7 @@ fn match_receipt_transfer_logs_with_settlement(
         currency,
         expected,
         sender_policy,
+        None,
     )
 }
 

@@ -1451,10 +1451,12 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
         source: None,
     };
     let header = crate::protocol::core::format_authorization(&credential).unwrap();
-    for (name, prepaid) in [
-        ("Authorization", false),
-        ("Payment-Authorization", false),
-        ("Authorization", true),
+    for (name, prepaid, header) in [
+        ("Authorization", false, header.clone()),
+        ("Payment-Authorization", false, header.clone()),
+        ("Authorization", true, header.clone()),
+        ("Authorization", false, header.replacen(' ', "\t", 1)),
+        ("Payment-Authorization", true, header.replacen(' ', "\t", 1)),
     ] {
         for via in BOTH {
             let seen = Arc::new(Mutex::new(Vec::new()));

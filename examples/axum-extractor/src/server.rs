@@ -17,11 +17,10 @@
 use alloy::primitives::B256;
 use alloy::providers::{Provider, ProviderBuilder};
 use axum::{routing::get, Json, Router};
-use mpp::server::axum::{ChargeChallenger, ChargeConfig, MppCharge, WithReceipt};
+use mpp::server::axum::{ChargeConfig, MppCharge, WithReceipt};
 use mpp::server::{tempo, Mpp, TempoConfig};
 use mpp::PrivateKeySigner;
 use rand::seq::IndexedRandom;
-use std::sync::Arc;
 use tempo_alloy::TempoNetwork;
 
 const FORTUNES: &[&str] = &[
@@ -96,13 +95,11 @@ async fn main() {
     )
     .expect("failed to create payment handler");
 
-    let state: Arc<dyn ChargeChallenger> = Arc::new(mpp);
-
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/fortune", get(fortune))
         .route("/api/premium", get(premium_fortune))
-        .with_state(state);
+        .with_state(mpp);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000")
         .await
