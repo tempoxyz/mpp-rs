@@ -13,7 +13,7 @@ use reqwest::{Method, Request, Response, StatusCode};
 use super::accept_payment_policy::AcceptPaymentPolicy;
 use super::challenge_selection::{
     expired_payment_error, select_supported_challenge, with_available_methods,
-    ChallengeSelectionError,
+    with_rejection_reasons, ChallengeSelectionError,
 };
 use super::error::HttpError;
 use super::events::{
@@ -466,6 +466,22 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     let message = with_available_methods(
                         message,
                         self.provider.accept_payment_header().as_deref(),
+                    );
+                    let message = with_rejection_reasons(
+                        message,
+                        challenges
+                            .iter()
+                            .filter(|challenge| {
+                                !challenge.is_expired()
+                                    && exchange.check_challenge(challenge).is_ok()
+                                    && self.provider.supports(
+                                        challenge.method.as_str(),
+                                        challenge.intent.as_str(),
+                                    )
+                            })
+                            .map(|challenge| {
+                                (challenge, self.provider.rejection_reason(challenge))
+                            }),
                     );
                     return Err(self
                         .fail(None, HttpError::NoSupportedChallenge(message))

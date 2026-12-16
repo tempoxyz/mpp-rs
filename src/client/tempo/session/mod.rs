@@ -155,6 +155,8 @@ pub struct TempoSessionProvider {
     expected_recipients: Option<Vec<String>>,
     /// Per-unit cap from [`Self::with_max_amount`], in atomic units.
     max_amount: Option<alloy::primitives::U256>,
+    /// Decimals `max_amount` was given in, to state it in an error.
+    max_amount_decimals: u8,
     /// Per-unit cap from [`Self::with_max_atomic_amount`].
     max_atomic_amount: Option<alloy::primitives::U256>,
     /// Channel registry: key is `payee:currency:escrow` (lowercase).
@@ -412,6 +414,7 @@ impl TempoSessionProvider {
             currencies: None,
             expected_recipients: None,
             max_amount: None,
+            max_amount_decimals: 0,
             max_atomic_amount: None,
             channels: Arc::new(Mutex::new(HashMap::new())),
             channel_store: Arc::new(OriginBoundChannelStore::with_wallet(
@@ -783,6 +786,7 @@ impl TempoSessionProvider {
         self.max_amount = Some(super::provider::parse_max_amount(
             "session", max_amount, decimals,
         )?);
+        self.max_amount_decimals = decimals;
         Ok(self)
     }
 
@@ -5146,6 +5150,33 @@ impl PaymentProvider for TempoSessionProvider {
             .iter()
             .copied()
             .find(|challenge| self.check_policy(challenge).is_ok())
+    }
+
+    /// Why [`select_challenge`](Self::select_challenge) skips `challenge`:
+    /// its currency, recipient or amount.
+    fn rejection_reason(&self, challenge: &PaymentChallenge) -> Option<String> {
+        if self.select_challenge(&[challenge]).is_some() {
+            return None;
+        }
+        if let Ok(request) = challenge.request.decode::<SessionRequest>() {
+            if let Some(reason) = super::provider::policy_rejection(
+                self.currencies.as_deref(),
+                self.max_amount.map(|max| (max, self.max_amount_decimals)),
+                self.max_atomic_amount,
+                &request.currency,
+                &request.amount,
+            ) {
+                return Some(reason);
+            }
+        }
+        match self.check_policy(challenge) {
+            Err(MppError::InvalidChallenge {
+                reason: Some(reason),
+                ..
+            }) => Some(reason),
+            Err(error) => Some(error.to_string()),
+            Ok(()) => None,
+        }
     }
 
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
