@@ -656,7 +656,7 @@ impl PaymentChallenge {
                 }
             }
         }
-        StableValue::Json(request)
+        StableValue::json(&request)
     }
 }
 
@@ -788,11 +788,24 @@ struct PaymentTerms {
     opaque: Option<StableValue>,
 }
 
-/// A decoded base64url JSON value, or its raw form when it doesn't decode.
+/// The JCS (RFC 8785) form of a decoded base64url JSON value, or its raw
+/// form when it doesn't decode.
 #[derive(PartialEq)]
 enum StableValue {
-    Json(serde_json::Value),
+    Json(String),
     Raw(String),
+}
+
+impl StableValue {
+    /// Compares `value` by its JCS form, so number spellings (`4217.0`,
+    /// `4.217e3`) and key order don't matter, as mppx's
+    /// `PaymentRequest.serialize` does.
+    fn json(value: &serde_json::Value) -> Self {
+        match serde_json_canonicalizer::to_string(value) {
+            Ok(json) => Self::Json(json),
+            Err(_) => Self::Raw(value.to_string()),
+        }
+    }
 }
 
 /// Reserved `opaque` keys servers set on each issuance, which differ between
@@ -813,7 +826,7 @@ fn stable_opaque(opaque: Option<&Base64UrlJson>) -> Option<StableValue> {
             for key in ISSUANCE_META_KEYS {
                 meta.remove(key);
             }
-            (!meta.is_empty()).then_some(StableValue::Json(serde_json::Value::Object(meta)))
+            (!meta.is_empty()).then(|| StableValue::json(&serde_json::Value::Object(meta)))
         }
         Ok(_) | Err(_) => Some(StableValue::Raw(opaque.raw().to_string())),
     }
@@ -1791,6 +1804,24 @@ pub(super) mod tests {
         let received = PaymentChallenge::from_header(&base.to_header().unwrap()).unwrap();
         let next = PaymentChallenge::from_header(&next.to_header().unwrap()).unwrap();
         assert!(received.is_same_payment(&next));
+    }
+
+    #[test]
+    fn is_same_payment_ignores_number_spelling() {
+        let with_chain = |json: &[u8]| PaymentChallenge {
+            request: Base64UrlJson::from_raw(crate::protocol::core::types::base64url_encode(json)),
+            ..same_payment_base()
+        };
+        let base = with_chain(br#"{"amount":"1000","methodDetails":{"chainId":4217}}"#);
+        for json in [
+            &br#"{"amount":"1000","methodDetails":{"chainId":4217.0}}"#[..],
+            br#"{"methodDetails":{"chainId":4.217e3},"amount":"1000"}"#,
+        ] {
+            assert!(base.is_same_payment(&with_chain(json)));
+        }
+        assert!(!base.is_same_payment(&with_chain(
+            br#"{"amount":"1000","methodDetails":{"chainId":42431}}"#
+        )));
     }
 
     #[test]
