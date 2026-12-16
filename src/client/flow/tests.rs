@@ -1524,6 +1524,38 @@ async fn caller_attached_unreadable_credential_is_not_paid_again() {
 }
 
 #[test]
+fn credential_in_a_field_the_server_skips_counts_as_unreadable() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let credential = PaymentCredential {
+        challenge: challenge.to_echo(),
+        payload: serde_json::json!({"type": "hash", "hash": "0xattached"}),
+        source: None,
+    };
+    let header = crate::protocol::core::format_authorization(&credential).unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("authorization", header.parse().unwrap());
+    assert!(!super::attached_unreadable_credential(&headers));
+    // With another scheme's token, the field is over the limit, though the
+    // Credential alone is not.
+    let joined = format!("Bearer {}, {header}", "a".repeat(70 * 1024));
+    headers.insert("authorization", joined.parse().unwrap());
+    assert!(super::attached_unreadable_credential(&headers));
+    // A byte other than visible ASCII elsewhere in the field.
+    let bytes = format!("Bearer caf\u{e9}, {header}").into_bytes();
+    headers.insert(
+        "authorization",
+        reqwest::header::HeaderValue::from_bytes(&bytes).unwrap(),
+    );
+    assert!(super::attached_unreadable_credential(&headers));
+}
+
+#[test]
 fn payment_schemes_skips_quoted_commas_and_auth_params() {
     assert_eq!(
         super::payment_schemes(r#"Bearer a, Basic realm="x, Payment y", Payment = z, Payment t"#),

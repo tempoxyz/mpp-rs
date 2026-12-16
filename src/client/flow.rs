@@ -23,7 +23,7 @@ use super::events::{
 use super::provider::{PaymentContext, PaymentProvider, PendingPayment};
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
-use crate::protocol::core::headers::parse_received_authorization;
+use crate::protocol::core::headers::{parse_received_authorization, MAX_AUTHORIZATION_LEN};
 use crate::protocol::core::{
     extract_payment_scheme, format_authorization, parse_payable_challenges, PaymentChallenge,
     PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
@@ -1333,17 +1333,20 @@ fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, Payment
         })
 }
 
-/// Whether the caller attached a Payment credential in `Authorization` or
+/// Whether the caller attached a Payment Credential in `Authorization` or
 /// `Payment-Authorization` that can't be read, such as one over the size
-/// limit, as mppx's `hasUnreadableCredential`.
+/// limit, as mppx's `hasUnreadableCredential`. A server skips a whole field
+/// value over the size limit or holding bytes other than visible ASCII, so a
+/// Credential in such a field counts as unreadable too.
 fn attached_unreadable_credential(headers: &HeaderMap) -> bool {
     [AUTHORIZATION.as_str(), PAYMENT_AUTHORIZATION_HEADER]
         .into_iter()
         .flat_map(|name| headers.get_all(name))
         .any(|value| {
+            let field_unreadable = value.len() > MAX_AUTHORIZATION_LEN || value.to_str().is_err();
             payment_schemes(&String::from_utf8_lossy(value.as_bytes()))
                 .into_iter()
-                .any(|member| parse_authorization(member).is_err())
+                .any(|member| field_unreadable || parse_received_authorization(member).is_err())
         })
 }
 
