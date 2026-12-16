@@ -29,7 +29,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.dependencies]
-tempo-alloy = { version = "1.11.0", default-features = false }
+tempo-alloy = { version = "1.17.0", default-features = false }
 
 [features]
 default = ["reqwest-default-tls"]

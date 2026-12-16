@@ -42,6 +42,8 @@ pub(crate) fn to_low_s(signature: PrimitiveSignature) -> PrimitiveSignature {
             }
             PrimitiveSignature::WebAuthn(signature)
         }
+        // Post-quantum signatures have no `s` to normalize.
+        PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::MlDsa65(_) => signature,
     }
 }
 
@@ -1153,6 +1155,26 @@ mod tests {
             )
             .unwrap();
             assert_eq!(normalized.to_bytes(), signature.to_bytes());
+        }
+
+        #[test]
+        fn to_low_s_keeps_post_quantum_signatures() {
+            use alloy::primitives::FixedBytes;
+            use tempo_alloy::primitives::transaction::tt_signature::{
+                MlDsa65Signature, SlhDsa128sSignature,
+            };
+
+            let slh_dsa = PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0x11),
+                signature: FixedBytes::repeat_byte(0xff),
+            }));
+            let ml_dsa = PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::repeat_byte(0x22),
+                signature: FixedBytes::repeat_byte(0xff),
+            }));
+            for signature in [slh_dsa, ml_dsa] {
+                assert_eq!(to_low_s(signature.clone()).to_bytes(), signature.to_bytes());
+            }
         }
 
         #[cfg(feature = "client")]
