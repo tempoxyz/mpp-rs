@@ -62,6 +62,7 @@ pub use fee_payer::{FeePayerPolicy, FeePayerPolicyOverride};
 pub use hosted_fee_payer::RemoteFeePayer;
 pub use receipt_logs::{SenderValidation, ValidateSenderCallback};
 pub use simulate::{PaymentSimulationError, PaymentSimulationPhase};
+pub use transaction_credential::RevertedTransactionError;
 
 use transaction_credential::ensure_transaction_credential_source;
 use zone_credential::ensure_zone_credential_has_no_source;
@@ -75,6 +76,25 @@ fn relay_grace_error() -> crate::error::MppError {
         "credential_grace is not supported with relay(...)".into(),
     )
 }
+
+/// A relay broadcasts Credentials itself, so the local broadcast that runs
+/// `prepare_broadcast` and skips simulations never does, as mppx refuses
+/// `prepareBroadcast` and `simulateBeforeBroadcast: false` with `relay`.
+fn relay_broadcast_options_error() -> crate::error::MppError {
+    crate::error::MppError::InvalidConfig(
+        "prepare_broadcast and simulate_before_broadcast(false) are not supported with relay(...)"
+            .into(),
+    )
+}
+
+/// The future a [`ChargeMethod::with_prepare_broadcast`] callback returns.
+pub type PrepareBroadcastFuture =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), VerificationError>> + Send>>;
+
+/// A [`ChargeMethod::with_prepare_broadcast`] callback: receives a
+/// transaction's exact final bytes before they are broadcast.
+pub type PrepareBroadcastCallback =
+    dyn Fn(alloy::primitives::Bytes) -> PrepareBroadcastFuture + Send + Sync;
 
 /// Reject a Zone credential in relay mode: the relay does not verify Zone
 /// credentials, so it must not be handed one.
@@ -224,6 +244,8 @@ pub struct ChargeMethod<P> {
     fee_payer_fee_token: Option<Address>,
     remote_fee_payer: Option<hosted_fee_payer::HostedFeePayer>,
     credential_grace: std::time::Duration,
+    prepare_broadcast: Option<Arc<PrepareBroadcastCallback>>,
+    simulate_before_broadcast: bool,
 }
 
 impl<P> ChargeMethod<P>
@@ -270,6 +292,8 @@ where
             fee_payer_fee_token: None,
             remote_fee_payer: None,
             credential_grace: std::time::Duration::ZERO,
+            prepare_broadcast: None,
+            simulate_before_broadcast: true,
         }
     }
 
@@ -336,12 +360,71 @@ where
     /// # Errors
     ///
     /// Returns an error for an invalid relay configuration, or when a
-    /// `credential_grace` is set.
+    /// `credential_grace`, a `prepare_broadcast` callback or
+    /// `simulate_before_broadcast(false)` is set.
     pub fn with_relay(mut self, config: RelayConfig) -> crate::error::Result<Self> {
         if !self.credential_grace.is_zero() {
             return Err(relay_grace_error());
         }
+        if self.prepare_broadcast.is_some() || !self.simulate_before_broadcast {
+            return Err(relay_broadcast_options_error());
+        }
         self.relay = Some(Relay::new(config)?);
+        Ok(self)
+    }
+
+    /// Receive a `transaction` Credential's exact final bytes before they are
+    /// broadcast, as mppx's `prepareBroadcast`, for example to persist a
+    /// broadcast fence: the co-signed transaction when sponsored, else the
+    /// client's signed transaction.
+    ///
+    /// The callback runs beside the final pre-broadcast simulation and must
+    /// not broadcast. The broadcast waits for both; an error from the
+    /// callback fails the payment before anything is broadcast. When the
+    /// simulation fails, its error is returned once the callback settles.
+    ///
+    /// The callback can run for a submission that then fails, so a failure
+    /// does not prove the bytes were never broadcast: a concurrent
+    /// submission of the same bytes may be broadcasting them, and the later
+    /// one is rejected as a replay after its callback ran. A retry that
+    /// reconciles a hosted sponsorship an earlier attempt already broadcast
+    /// doesn't call it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a relay is configured: a relay broadcasts
+    /// Credentials itself.
+    pub fn with_prepare_broadcast<F, Fut>(mut self, prepare: F) -> crate::error::Result<Self>
+    where
+        F: Fn(alloy::primitives::Bytes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), VerificationError>> + Send + 'static,
+    {
+        if self.relay.is_some() {
+            return Err(relay_broadcast_options_error());
+        }
+        self.prepare_broadcast = Some(Arc::new(move |bytes| Box::pin(prepare(bytes))));
+        Ok(self)
+    }
+
+    /// `false` skips the pre-broadcast simulations of transactions the payer
+    /// funds itself, as mppx's `simulateBeforeBroadcast`, for payers whose
+    /// sender state the caller has already proven. Defaults to `true`.
+    ///
+    /// Sponsored transactions are always simulated, since the fee payer pays
+    /// gas for a revert, and so is a Credential validated without a broadcast
+    /// ([`validate`](ChargeMethodTrait::validate)). Settlement always waits
+    /// for the confirmed receipt: a reverted one fails with a
+    /// [`RevertedTransactionError`] source.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for `false` when a relay is configured: a relay
+    /// broadcasts Credentials itself.
+    pub fn with_simulate_before_broadcast(mut self, simulate: bool) -> crate::error::Result<Self> {
+        if self.relay.is_some() && !simulate {
+            return Err(relay_broadcast_options_error());
+        }
+        self.simulate_before_broadcast = simulate;
         Ok(self)
     }
 
@@ -473,6 +556,18 @@ where
         credential: &PaymentCredential,
         request: &ChargeRequest,
     ) -> Result<ChargeValidation, VerificationError> {
+        self.validate_local_with(credential, request, true).await
+    }
+
+    /// Validate a Credential without settling it. `simulate` is whether to
+    /// simulate a transaction the payer funds itself: only validation right
+    /// before a broadcast may skip it.
+    async fn validate_local_with(
+        &self,
+        credential: &PaymentCredential,
+        request: &ChargeRequest,
+        simulate: bool,
+    ) -> Result<ChargeValidation, VerificationError> {
         if credential.challenge.method.as_str() != METHOD_NAME {
             return Err(VerificationError::credential_mismatch(format!(
                 "Method mismatch: expected {METHOD_NAME}, got {}",
@@ -585,7 +680,7 @@ where
                 expected_chain_id,
             )?;
             // A sponsored transaction is simulated when it is co-signed.
-            if !request.fee_payer() {
+            if !request.fee_payer() && simulate {
                 let tx_bytes = serialized_transaction
                     .parse::<alloy::primitives::Bytes>()
                     .map_err(|e| {
@@ -678,6 +773,33 @@ where
                     relay.validate(&credential, &request).await
                 }
                 None => this.validate_local(&credential, &request).await,
+            }
+        }
+    }
+
+    /// As [`validate`](Self::validate), but a payer-funded transaction is
+    /// simulated only with [`with_simulate_before_broadcast`](ChargeMethod::with_simulate_before_broadcast)
+    /// on (the default), as mppx validates for a broadcast.
+    fn validate_for_broadcast(
+        &self,
+        credential: &PaymentCredential,
+        request: &ChargeRequest,
+    ) -> impl Future<Output = Result<ChargeValidation, VerificationError>> + Send {
+        let relay = self.relay.clone();
+        let this = self.clone();
+        let credential = credential.clone();
+        let request = request.clone();
+        async move {
+            match relay {
+                Some(relay) => {
+                    reject_relayed_zone_credential(&credential)?;
+                    relay.validate(&credential, &request).await
+                }
+                None => {
+                    let simulate = this.simulate_before_broadcast;
+                    this.validate_local_with(&credential, &request, simulate)
+                        .await
+                }
             }
         }
     }
