@@ -2672,7 +2672,7 @@ mod tests {
 
     #[test]
     fn test_parse_www_authenticate_rejects_non_ows_boundary_before_payment() {
-        for separator in ["\u{c}", "\n", " \r\n "] {
+        for separator in ["\u{c}", "\n", " \r\n ", "\u{c},", ",\u{c},", "\n, "] {
             let header = format!(
                 "Basic realm=\"other\",{separator}Payment id=a, realm=api, method=tempo, intent=charge, request=e30"
             );

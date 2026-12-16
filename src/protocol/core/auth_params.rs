@@ -62,6 +62,9 @@ pub(super) struct Tokenizer<'a> {
     /// ([`Tokenizer::challenges`]). Credential lists, and challenge lists
     /// before 0.24.5, read it as part of a word.
     quoted_words: bool,
+    /// Whether the input holds ASCII whitespace other than SP and HTAB at
+    /// all, so valid input skips the checks for it.
+    non_ows: bool,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -76,6 +79,7 @@ impl<'a> Tokenizer<'a> {
             quoted: false,
             unicode_escape: false,
             quoted_words: false,
+            non_ows: input.bytes().any(is_non_ows),
         }
     }
 
@@ -96,20 +100,27 @@ impl<'a> Tokenizer<'a> {
         self.start
     }
 
-    /// Whether the whitespace between `from` and the list comma or field
-    /// start before it holds ASCII whitespace other than SP and HTAB.
+    /// Whether the whitespace and commas between `from` and the token before
+    /// it (or the field start) hold ASCII whitespace other than SP and HTAB.
+    /// Commas are crossed as the trailing scan of
+    /// [`non_ows_since`](Self::non_ows_since) crosses them, so an empty list
+    /// element doesn't hide such a separator.
     pub(super) fn non_ows_before(&self, from: usize) -> bool {
-        self.input.as_bytes()[..from]
-            .iter()
-            .rev()
-            .take_while(|byte| byte.is_ascii_whitespace())
-            .any(|byte| is_non_ows(*byte))
+        self.non_ows
+            && self.input.as_bytes()[..from]
+                .iter()
+                .rev()
+                .take_while(|byte| byte.is_ascii_whitespace() || **byte == b',')
+                .any(|byte| is_non_ows(*byte))
     }
 
     /// Whether the text from `from` through the token returned last, and
     /// the whitespace and commas after it, holds ASCII whitespace other than
     /// SP and HTAB.
     pub(super) fn non_ows_since(&self, from: usize) -> bool {
+        if !self.non_ows {
+            return false;
+        }
         let bytes = self.input.as_bytes();
         let trailing = bytes[self.pos..]
             .iter()
