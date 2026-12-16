@@ -133,6 +133,17 @@ fn names_the_credential_header_each_offer_selects() {
     assert!(hint(MppError::malformed_credential("bad"), &[selected])
         .unwrap()
         .contains("Payment-Authorization: Payment <credential>"));
+
+    // `Some("Authorization")` is the default shorthand, not Payment-Authorization.
+    let mut shorthand = challenge(
+        "alpha",
+        "charge",
+        json!({"amount": "1000", "currency": "usd"}),
+    );
+    shorthand.header = Some("authorization".to_string());
+    let default = hint(required(), &[shorthand]).unwrap();
+    assert!(default.contains("Retry the same request with Authorization: Payment <credential>"));
+    assert!(!default.contains("Payment-Authorization"));
 }
 
 #[test]

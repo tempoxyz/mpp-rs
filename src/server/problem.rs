@@ -98,7 +98,10 @@ pub(crate) fn with_payment_hint(
 }
 
 fn payment_hint(kind: &str, challenges: &[PaymentChallenge]) -> String {
-    let selects_payment_authorization = |challenge: &PaymentChallenge| challenge.header.is_some();
+    // The effective header: `Some("Authorization")` is the default shorthand.
+    let selects_payment_authorization = |challenge: &PaymentChallenge| {
+        challenge.credential_header() == PAYMENT_AUTHORIZATION_HEADER
+    };
     let retry = if challenges.iter().all(selects_payment_authorization) {
         format!("{PAYMENT_AUTHORIZATION_HEADER}: Payment <credential>")
     } else if !challenges.iter().any(selects_payment_authorization) {
