@@ -441,7 +441,11 @@ pub fn verify_precompile_voucher_signature_with(
     }
     let primitive = PrimitiveSignature::from_bytes(signature)
         .map_err(|e| MppError::InvalidSignature(Some(e.to_string())))?;
-    if primitive.to_bytes().as_ref() != signature {
+    // The precompile settles post-quantum signatures only from T15, which
+    // mainnet and Moderato do not schedule.
+    if primitive.to_bytes().as_ref() != signature
+        || !super::proof::is_primitive_signature_type(primitive.signature_type())
+    {
         return Ok(false);
     }
     Ok(TempoSignature::Primitive(primitive)
@@ -1175,6 +1179,41 @@ mod tests {
             for signature in [slh_dsa, ml_dsa] {
                 assert_eq!(to_low_s(signature.clone()).to_bytes(), signature.to_bytes());
             }
+        }
+
+        #[test]
+        fn rejects_post_quantum_vouchers_before_t15() {
+            use tempo_alloy::primitives::crypto::post_quantum_test_utils;
+            use tempo_alloy::primitives::transaction::SignatureType;
+
+            let channel_id = B256::repeat_byte(0xab);
+            let hash = precompile_voucher_signing_hash_with_escrow(
+                channel_id,
+                7,
+                TIP20_CHANNEL_RESERVE_ADDRESS,
+                4217,
+            )
+            .unwrap();
+            // SLH-DSA fails the same check, but signing with it takes over a minute in a debug build.
+            let signature_type = SignatureType::MlDsa65;
+            let signer = post_quantum_test_utils::address(signature_type, 1);
+            let signature = post_quantum_test_utils::sign(signature_type, 1, &hash);
+            // The signature is valid; only its type keeps the precompile from settling it.
+            assert_eq!(
+                TempoSignature::Primitive(signature.clone())
+                    .recover_signer(&hash)
+                    .unwrap(),
+                signer
+            );
+            assert!(!verify_precompile_voucher_signature(
+                &signature.to_bytes(),
+                signer,
+                channel_id,
+                7,
+                TIP20_CHANNEL_RESERVE_ADDRESS,
+                4217,
+            )
+            .unwrap());
         }
 
         #[cfg(feature = "client")]
