@@ -310,7 +310,8 @@ pub fn create(config: IssuerConfig) -> Result<TempoIdIssuer, IdentityError> {
 
     Ok(TempoIdIssuer {
         attestation,
-        tempo_id: server::create(server_config),
+        tempo_id: server::create(server_config)
+            .map_err(|err| IdentityError::InvalidConfig(format!("token audience: {err}")))?,
         types: config.types,
         attest_path,
         audiences,

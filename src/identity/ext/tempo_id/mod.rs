@@ -31,10 +31,12 @@
 //!
 //! let tempo_id = server::create(
 //!     Config::new("app_123")
+//!         .audience("https://api.example")
 //!         .origin("https://api.example")
 //!         .store(Arc::new(MemoryStore::new()))
 //!         .allow(|user| user.email_verified == Some(true)),
-//! );
+//! )
+//! .expect("an API-specific audience");
 //! let identity = RouteIdentity::new().payment(&tempo_id.payment_check);
 //! // Router::new().route("/haiku", get(handler)).layer(axum::Extension(identity))
 //! # }

@@ -14,6 +14,7 @@ use serde_json::Value;
 use super::constants::{CLOCK_TOLERANCE, ID_TOKEN_HEADER, ISSUER, PROOF_MAX_AGE, TYPE};
 use super::jwt::{self, Decoded, Keys};
 use super::{Caller, ComplianceState, Payer};
+use crate::error::MppError;
 use crate::identity::{
     BoxFuture, Handle, IdentityRequest, MemoKey, PaymentCheck, PaymentCheckInput, Rejection,
     RejectionStatus, Requirement, Verification, Verifier,
@@ -102,7 +103,10 @@ impl Config {
         self
     }
 
-    /// The audience tokens must name. Default: the issuer's origin.
+    /// The API-specific audience tokens must name, such as
+    /// `https://api.example`. Required: [`create`] refuses a config without
+    /// one, or whose audience is Tempo ID's origin or userinfo endpoint, as
+    /// mppx does.
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
         self.audience = Some(audience.into());
         self
@@ -172,11 +176,24 @@ pub struct TempoId {
 ///
 /// Tokens verify offline against Tempo ID's keys. A DPoP-bound token also
 /// needs a proof of its key for the request, which the store accepts once.
-pub fn create(config: Config) -> TempoId {
+///
+/// # Errors
+///
+/// [`MppError::InvalidConfig`] when the config has no API-specific
+/// [`audience`](Config::audience): none, a blank one, Tempo ID's origin or
+/// its userinfo endpoint.
+pub fn create(config: Config) -> Result<TempoId, MppError> {
     let issuer = Url::parse(&config.issuer)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| config.issuer.trim_end_matches('/').to_owned());
-    let audience = config.audience.clone().unwrap_or_else(|| issuer.clone());
+    let audience = match config.audience.as_deref() {
+        Some(audience) if is_api_specific(audience, &issuer) => audience.to_owned(),
+        _ => {
+            return Err(MppError::InvalidConfig(
+                "An API-specific audience is required.".into(),
+            ))
+        }
+    };
     let keys = Keys::new(&issuer, config.http.clone().unwrap_or_default());
     let core = Arc::new(Core {
         requires: vec![Requirement::new(TYPE).with_issuer(issuer.clone())],
@@ -186,10 +203,19 @@ pub fn create(config: Config) -> TempoId {
         memo: MemoKey::new(),
         config,
     });
-    TempoId {
+    Ok(TempoId {
         verifier: Handle::new(TempoIdVerifier { core: core.clone() }),
         payment_check: Handle::new(TempoIdPaymentCheck { core }),
-    }
+    })
+}
+
+/// Whether `audience` names an API rather than Tempo ID itself: a token
+/// issued for Tempo ID's origin or userinfo endpoint is any app's, not this
+/// API's.
+fn is_api_specific(audience: &str, issuer: &str) -> bool {
+    !audience.trim().is_empty()
+        && audience.trim_end_matches('/') != issuer
+        && audience != format!("{issuer}/oauth2/userinfo")
 }
 
 struct Core {

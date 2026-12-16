@@ -18,6 +18,13 @@ const CLIENT_ID: &str = "app_test";
 const PAYER: &str = "0x1111111111111111111111111111111111111111";
 const OTHER: &str = "0x2222222222222222222222222222222222222222";
 const URL: &str = "https://api.example/haiku";
+/// The API-specific audience the test tokens name.
+const AUDIENCE: &str = "https://api.example";
+
+/// [`super::create`] for this API's [`AUDIENCE`].
+fn create(config: Config) -> TempoId {
+    super::create(config.audience(AUDIENCE)).expect("an API-specific audience")
+}
 
 /// A deterministic RNG for the test RSA key: SHA-256 over a counter.
 struct TestRng(u64);
@@ -108,7 +115,7 @@ fn access_claims(issuer: &Issuer) -> Value {
     compliance.insert(OTHER.to_owned(), json!("blocked"));
     json!({
         "iss": issuer.url,
-        "aud": issuer.url,
+        "aud": AUDIENCE,
         "sub": "user_1",
         "client_id": CLIENT_ID,
         "exp": now() + 600,
@@ -227,6 +234,29 @@ async fn valid_bearer_token_names_the_caller() {
     assert!(tempo_id.verifier.reads_authorization());
 }
 
+#[test]
+fn create_requires_an_api_specific_audience() {
+    let config = || Config::new(CLIENT_ID).issuer("https://id.example/");
+    assert!(matches!(
+        super::create(config()),
+        Err(MppError::InvalidConfig(message)) if message == "An API-specific audience is required."
+    ));
+    for audience in [
+        "",
+        "  ",
+        "https://id.example",
+        "https://id.example/",
+        "https://id.example//",
+        "https://id.example/oauth2/userinfo",
+    ] {
+        assert!(
+            super::create(config().audience(audience)).is_err(),
+            "{audience:?}"
+        );
+    }
+    assert!(super::create(config().audience(AUDIENCE)).is_ok());
+}
+
 #[tokio::test]
 async fn rejects_tokens_tempo_id_did_not_issue_for_this_api() {
     let issuer = issuer().await;
@@ -239,12 +269,17 @@ async fn rejects_tokens_tempo_id_did_not_issue_for_this_api() {
     };
     let cases = [
         (
+            with("aud", json!(issuer.url)),
+            RejectionStatus::Invalid,
+            "The access token is for another API.",
+        ),
+        (
             with("aud", json!("https://other.example")),
             RejectionStatus::Invalid,
             "The access token is for another API.",
         ),
         (
-            with("aud", json!([issuer.url, "https://other.example"])),
+            with("aud", json!([AUDIENCE, "https://other.example"])),
             RejectionStatus::Invalid,
             "The access token is for another API.",
         ),
