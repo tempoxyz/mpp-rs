@@ -982,7 +982,8 @@ async fn test_verify_hash_ignores_transfers_for_other_challenges() {
 }
 
 /// A plain split isn't tied to a challenge, so it counts only when the
-/// transaction pays no other challenge.
+/// transaction pays no other challenge. A transfer of zero pays none,
+/// whatever its memo.
 #[tokio::test]
 async fn test_verify_hash_rejects_plain_split_in_batch_for_other_challenge() {
     let request = push_split_request();
@@ -1004,6 +1005,11 @@ async fn test_verify_hash_rejects_plain_split_in_batch_for_other_challenge() {
     verify_push(&challenge, &request, &push_receipt(&[primary, split]))
         .await
         .expect("plain split without another challenge");
+
+    let zero = (push_merchant(), 0, Some(memo_for("other-challenge")));
+    verify_push(&challenge, &request, &push_receipt(&[primary, zero, split]))
+        .await
+        .expect("plain split beside a transfer of zero for another challenge");
 }
 
 /// Each challenge of a batch whose splits carry their own challenge's memo

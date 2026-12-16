@@ -75,6 +75,72 @@ pub(crate) fn with_available_methods(message: String, accept_payment: Option<&st
     format!("{message}. Available: {}", available.join(", "))
 }
 
+/// Complete a [`ChallengeSelectionError::NoSupportedChallenge`] message with
+/// why the client declined each offer for a method and intent it supports,
+/// as pympp's `NoMethodFoundError` does
+/// (`Rejected: tempo.charge: amount 0.1 exceeds the client's max amount 0.01`).
+///
+/// `rejected` pairs each such Challenge with its provider's
+/// [`rejection_reason`](crate::client::PaymentProvider::rejection_reason).
+/// Server-supplied text is stripped of control characters and truncated.
+pub(crate) fn with_rejection_reasons<'a>(
+    message: String,
+    rejected: impl IntoIterator<Item = (&'a PaymentChallenge, Option<String>)>,
+) -> String {
+    let reasons: Vec<String> = rejected
+        .into_iter()
+        .map(|(challenge, reason)| {
+            let reason = reason.unwrap_or_else(|| "the configured method declined it".to_owned());
+            sanitize(&format!(
+                "{}.{}: {}",
+                challenge.method,
+                challenge.intent,
+                reason.trim_end_matches('.')
+            ))
+        })
+        .collect();
+    if reasons.is_empty() {
+        return message;
+    }
+    format!("{message}. Rejected: {}", reasons.join("; "))
+}
+
+/// Longest rejection reason kept in an error message, in characters.
+const MAX_REASON_CHARS: usize = 512;
+
+/// Replace control, line-separator and invisible formatting characters
+/// (such as bidirectional overrides), which a server could put in a currency
+/// or other Challenge field, and cap the length of one reason.
+fn sanitize(reason: &str) -> String {
+    let mut chars = reason.chars();
+    let mut out: String = chars
+        .by_ref()
+        .take(MAX_REASON_CHARS)
+        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Unicode control (Cc), line and paragraph separator (Zl, Zp) and format
+/// (Cf) characters, which can break or reorder the text an error displays.
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+}
+
 fn rank_challenges<'a>(
     challenges: &[&'a PaymentChallenge],
     preferences: Option<&[Entry]>,
@@ -106,6 +172,50 @@ mod tests {
             Some(expires) => challenge.with_expires(expires),
             None => challenge,
         }
+    }
+
+    #[test]
+    fn with_rejection_reasons_lists_each_reason_and_strips_control_characters() {
+        let challenge = challenge_with_expires(None);
+        let message = with_rejection_reasons(
+            "No method found for challenges: tempo.charge. Available: tempo.charge".to_owned(),
+            [
+                (
+                    &challenge,
+                    Some("currency 0xabc\r\nInjected: yes is not allowed.".to_owned()),
+                ),
+                (&challenge, None),
+            ],
+        );
+        assert_eq!(
+            message,
+            "No method found for challenges: tempo.charge. Available: tempo.charge. \
+             Rejected: tempo.charge: currency 0xabc\u{FFFD}\u{FFFD}Injected: yes is not allowed; \
+             tempo.charge: the configured method declined it"
+        );
+        assert!(!message.chars().any(char::is_control));
+
+        let message = with_rejection_reasons(
+            String::new(),
+            [(
+                &challenge,
+                Some("a\u{2028}b\u{202E}c\u{2066}d\u{200B}e\u{FEFF}f".to_owned()),
+            )],
+        );
+        assert_eq!(
+            message,
+            ". Rejected: tempo.charge: a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f"
+        );
+
+        let long = "x".repeat(MAX_REASON_CHARS * 2);
+        let message = with_rejection_reasons(String::new(), [(&challenge, Some(long))]);
+        assert!(message.chars().count() < MAX_REASON_CHARS + 20);
+        assert!(message.ends_with('…'));
+
+        assert_eq!(
+            with_rejection_reasons("unchanged".to_owned(), []),
+            "unchanged"
+        );
     }
 
     #[test]

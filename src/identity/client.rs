@@ -13,7 +13,7 @@ use super::{requirements, BoxFuture, Requirement};
 use crate::client::flow::{Exchange, Waiting};
 use crate::client::HttpError;
 use crate::error::MppError;
-use crate::protocol::core::headers::{extract_payment_scheme, parse_authorization};
+use crate::protocol::core::headers::{extract_payment_scheme, parse_received_authorization};
 use crate::protocol::core::{ChallengeEcho, PaymentChallenge};
 
 /// Origins a prover may run for.
@@ -310,7 +310,7 @@ fn prover_failed(error: ProverError) -> HttpError {
 fn credential_challenge(headers: &HeaderMap) -> Option<ChallengeEcho> {
     headers.values().find_map(|value| {
         let value = value.to_str().ok()?;
-        parse_authorization(extract_payment_scheme(value)?)
+        parse_received_authorization(extract_payment_scheme(value)?)
             .ok()
             .map(|credential| credential.challenge)
     })
@@ -930,6 +930,25 @@ mod tests {
             status,
             headers,
             sent: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_credential_is_resent_unchanged_after_a_paid_401() {
+        let identity = IdentityClient::new(vec![prover(Scope::Any) as Arc<dyn Prover>]).unwrap();
+        let mut exchange = IdentityExchange::new(answering(401, Vec::new()), &identity);
+        let mut request = paid_get("https://api.example/paid", 300);
+        let value = request.headers()["authorization"]
+            .to_str()
+            .unwrap()
+            .replacen(' ', "\t", 1);
+        request
+            .headers_mut()
+            .insert("authorization", HeaderValue::from_str(&value).unwrap());
+        exchange.send(request).await.unwrap();
+        assert_eq!(exchange.inner.sent.len(), 2);
+        for sent in &exchange.inner.sent {
+            assert_eq!(sent.headers()["authorization"], value.as_str());
         }
     }
 

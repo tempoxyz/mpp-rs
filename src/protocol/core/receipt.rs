@@ -127,12 +127,14 @@ impl Receipt {
 
     /// Parse a Receipt from a response's Payment-Receipt header.
     ///
-    /// Extracts the `Payment-Receipt` header value and parses it.
+    /// Like [`Receipt::from_header`], but also accepts the padding and
+    /// standard base64 alphabet that legacy servers send, with a one-time
+    /// warning, as mppx's `Receipt.fromResponse` does.
     ///
     /// # Arguments
     /// * `receipt_header` - The value of the Payment-Receipt header
     pub fn from_response(receipt_header: &str) -> crate::error::Result<Self> {
-        Self::from_header(receipt_header)
+        super::headers::parse_receipt_from_response(receipt_header)
     }
 }
 

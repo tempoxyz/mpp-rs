@@ -86,16 +86,19 @@ where
                 // Match the Axum response's first-offer association. Do not
                 // change the challenge headers or require custom verifiers to
                 // provide a parseable challenge just to build their response.
-                if let Some(challenge) = response
+                let challenges: Vec<_> = response
                     .headers()
                     .get_all(WWW_AUTHENTICATE_HEADER)
                     .iter()
                     .filter_map(|value| value.to_str().ok())
                     .flat_map(|value| crate::protocol::core::parse_www_authenticate_all([value]))
-                    .find_map(Result::ok)
-                {
-                    problem.challenge_id = Some(challenge.id);
+                    .filter_map(Result::ok)
+                    .collect();
+                if let Some(challenge) = challenges.first() {
+                    problem.challenge_id = Some(challenge.id.clone());
                 }
+                // The hint quotes the offers and says how to recover, as mppx's does.
+                problem = crate::server::problem::with_payment_hint(problem, &challenges);
                 match serde_json::to_vec(&problem) {
                     Ok(json) => {
                         *response.body_mut() = body(Bytes::from(json));

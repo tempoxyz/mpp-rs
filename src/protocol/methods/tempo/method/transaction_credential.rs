@@ -19,11 +19,13 @@ use super::calls::{validate_fee_payer_calls, PaymentCalls};
 use super::fee_payer::FeePayerPolicy;
 use super::matching::{match_transfers, TransferSource};
 use super::memo::{
-    assert_challenge_bound_memo, assert_challenge_bound_memos, challenge_bound_memo_error,
+    assert_challenge_bound_memo, assert_memos_bound_to, challenge_bound_memo_error,
     is_challenge_bound_memo, reject_unbound_attribution,
+    reject_unbound_match_paying_other_challenge, ChallengeBinding,
 };
 use super::receipt_logs::{
-    match_receipt_transfer_logs_with_settlement, MatchedTransferLog, ReceiptSenderPolicy,
+    match_receipt_transfer_logs_with_settlement, reject_unbound_logs_paying_other_challenge,
+    MatchedTransferLog, ReceiptSenderPolicy,
 };
 use super::{ensure_challenge_not_expired, ChargeMethod};
 
@@ -84,6 +86,7 @@ pub(super) fn funding_currency(
         TransferSource::Calls,
         currency,
         expected,
+        None,
     )
     .ok()?;
     Some(parsed.swap_input_token().unwrap_or(currency))
@@ -125,6 +128,27 @@ pub(super) struct TransactionValidationOptions<'a> {
     /// [`bound_memo_optional`].
     pub(super) bound_memo_optional: bool,
 }
+
+/// The confirmed receipt of a broadcast `transaction` Credential reverted,
+/// so the payment never settles, as mppx's `VerificationFailedError` with
+/// `details.revertedTransaction`.
+///
+/// It is the [`std::error::Error::source`] of the [`VerificationError`]
+/// (`transaction reverted`) the charge method returns.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RevertedTransactionError {
+    /// Hash of the reverted transaction: the exact bytes that were broadcast.
+    pub reverted_transaction: B256,
+}
+
+impl std::fmt::Display for RevertedTransactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "transaction {:#x} reverted", self.reverted_transaction)
+    }
+}
+
+impl std::error::Error for RevertedTransactionError {}
 
 /// The error code `eth_sendRawTransactionSync` answers with when the node
 /// admitted the transaction but no receipt arrived in time (EIP-7966).
@@ -575,20 +599,35 @@ where
             )));
         }
 
+        // Where the attribution memo is required, a split takes a transfer
+        // bound to this Challenge first.
+        let binding = challenge_binding
+            .filter(|_| !bound_memo_optional)
+            .map(|(challenge_id, realm)| ChallengeBinding::new(challenge_id, realm));
+        let transfers = calls.transfer_effects();
         let matched = match_transfers(
-            &calls.transfer_effects(),
+            &transfers,
             TransferSource::Calls,
             currency,
             expected,
+            binding.as_ref(),
         )?;
+        let memos = matched.iter().filter_map(|transfer| transfer.memo.as_ref());
 
-        if let Some((challenge_id, realm)) = challenge_binding {
-            let memos = matched.iter().filter_map(|transfer| transfer.memo.as_ref());
-            if bound_memo_optional {
-                reject_unbound_attribution(memos, challenge_id, realm)?;
-            } else {
-                assert_challenge_bound_memos(memos, challenge_id, realm)?;
-            }
+        if let Some(binding) = &binding {
+            assert_memos_bound_to(memos, binding)?;
+            // A transaction the server doesn't co-sign may hold calls beyond
+            // the expected transfers, so it may pay other Challenges too, and
+            // a plain split matched here could count for them as well: refuse
+            // it before it is broadcast, as its receipt would be refused.
+            reject_unbound_match_paying_other_challenge(
+                &transfers,
+                matched.iter().map(|transfer| transfer.memo.as_ref()),
+                currency,
+                binding,
+            )?;
+        } else if let Some((challenge_id, realm)) = challenge_binding {
+            reject_unbound_attribution(memos, challenge_id, realm)?;
         }
 
         Ok(None)
@@ -901,19 +940,43 @@ where
         // call needs more gas than the mined transaction, so where that
         // headroom is short (hosted, or clamped by the policy) a gas-limit-only
         // failure passes here; the sender simulation is the gas bound.
-        if sponsor.is_none() {
-            self.simulate_unsponsored_transaction(&final_tx_bytes)
-                .await?;
-        } else if let (Some(sponsor), false) = (sponsor, reconciling) {
-            let simulation = match &self.fee_payer_signer {
-                Some(fee_payer_signer) => Some(
-                    self.sign_fee_payer_simulation(&final_tx_bytes, fee_payer_signer.as_ref())
-                        .await?,
-                ),
-                None => None,
-            };
-            self.simulate_sponsored_transaction(&final_tx_bytes, sponsor, simulation.as_ref())
-                .await?;
+        //
+        // `simulate_before_broadcast(false)` skips only the unsponsored
+        // simulation: the confirmed receipt below still gates settlement.
+        let simulation = async {
+            if sponsor.is_none() {
+                if self.simulate_before_broadcast {
+                    self.simulate_unsponsored_transaction(&final_tx_bytes)
+                        .await?;
+                }
+            } else if let (Some(sponsor), false) = (sponsor, reconciling) {
+                let simulation = match &self.fee_payer_signer {
+                    Some(fee_payer_signer) => Some(
+                        self.sign_fee_payer_simulation(&final_tx_bytes, fee_payer_signer.as_ref())
+                            .await?,
+                    ),
+                    None => None,
+                };
+                self.simulate_sponsored_transaction(&final_tx_bytes, sponsor, simulation.as_ref())
+                    .await?;
+            }
+            Ok::<(), VerificationError>(())
+        };
+        // The caller may prepare the broadcast of the exact final bytes, such
+        // as by persisting a fence, beside the final simulation, as mppx does.
+        // Nothing is broadcast before both succeed, and a failed simulation is
+        // reported only once preparation settled, so a caller cleaning up on
+        // failure never races it. A reconciled hosted sponsorship was
+        // prepared by the attempt that first broadcast it, so it isn't
+        // prepared again: a hook refusing it must not block its receipt.
+        match (&self.prepare_broadcast, reconciling) {
+            (Some(prepare), false) => {
+                let (simulated, prepared) =
+                    tokio::join!(simulation, prepare(Bytes::copy_from_slice(&final_tx_bytes)));
+                simulated?;
+                prepared?;
+            }
+            _ => simulation.await?,
         }
 
         // Pre-broadcast dedup of the final tx bytes. Separate namespace from
@@ -1055,14 +1118,23 @@ where
                 if let (true, Some(store)) = (track_own, &self.store) {
                     let _ = store.delete(&own_broadcast_key(final_hash)).await;
                 }
-                return Err(VerificationError::transaction_failed(format!(
-                    "Transaction {} reverted",
-                    receipt.transaction_hash()
-                )));
+                // A reverted receipt for the signed hash is final: the
+                // transaction can never settle, so the caller may release
+                // what it held for this broadcast, as mppx reports it.
+                let error = VerificationError::transaction_failed("transaction reverted");
+                return Err(if receipt.transaction_hash() == final_hash {
+                    error.with_source(RevertedTransactionError {
+                        reverted_transaction: final_hash,
+                    })
+                } else {
+                    error
+                });
             }
 
             // Verify the receipt contains the expected TIP-20 transfer(s).
             let settlement_senders = settlement_sender.into_iter().collect::<Vec<_>>();
+            let binding = (!bound_memo_optional(charge, digest))
+                .then(|| ChallengeBinding::new(challenge_id, realm));
             let matched_logs = match_receipt_transfer_logs_with_settlement(
                 receipt.logs(),
                 currency,
@@ -1074,9 +1146,19 @@ where
                     transaction_sender: receipt.from(),
                     settlement_senders: &settlement_senders,
                 },
+                binding.as_ref(),
             )?;
-            if !bound_memo_optional(charge, digest) {
+            if let Some(binding) = &binding {
                 assert_challenge_bound_memo(&matched_logs, challenge_id, realm)?;
+                // Checked before the broadcast too, but the transaction may
+                // have been broadcast elsewhere: check the receipt as a push
+                // receipt is checked.
+                reject_unbound_logs_paying_other_challenge(
+                    receipt.logs(),
+                    currency,
+                    &matched_logs,
+                    binding,
+                )?;
             } else if submitted_elsewhere {
                 // Only this server's own broadcast ties a transfer without
                 // attribution to this Challenge. Another server with its own

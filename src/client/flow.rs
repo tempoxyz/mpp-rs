@@ -13,7 +13,7 @@ use reqwest::{Method, Request, Response, StatusCode};
 use super::accept_payment_policy::AcceptPaymentPolicy;
 use super::challenge_selection::{
     expired_payment_error, select_supported_challenge, with_available_methods,
-    ChallengeSelectionError,
+    with_rejection_reasons, ChallengeSelectionError,
 };
 use super::error::HttpError;
 use super::events::{
@@ -23,9 +23,10 @@ use super::events::{
 use super::provider::{PaymentContext, PaymentProvider, PendingPayment};
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
+use crate::protocol::core::headers::parse_received_authorization;
 use crate::protocol::core::{
-    extract_payment_scheme, format_authorization, parse_authorization, parse_payable_challenges,
-    parse_receipt, PaymentChallenge, PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
+    extract_payment_scheme, format_authorization, parse_payable_challenges, PaymentChallenge,
+    PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
 };
 
 /// Sends the requests of a payment flow.
@@ -470,6 +471,22 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     let message = with_available_methods(
                         message,
                         self.provider.accept_payment_header().as_deref(),
+                    );
+                    let message = with_rejection_reasons(
+                        message,
+                        challenges
+                            .iter()
+                            .filter(|challenge| {
+                                !challenge.is_expired()
+                                    && exchange.check_challenge(challenge).is_ok()
+                                    && self.provider.supports(
+                                        challenge.method.as_str(),
+                                        challenge.intent.as_str(),
+                                    )
+                            })
+                            .map(|challenge| {
+                                (challenge, self.provider.rejection_reason(challenge))
+                            }),
                     );
                     return Err(self
                         .fail(None, HttpError::NoSupportedChallenge(message))
@@ -1219,7 +1236,7 @@ fn paid_receipt(
     resp.headers()
         .get("payment-receipt")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_receipt(v).ok())
+        .and_then(|v| Receipt::from_response(v).ok())
 }
 
 fn session_receipt(
@@ -1230,7 +1247,7 @@ fn session_receipt(
     resp.headers()
         .get("payment-receipt")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_receipt(v).ok())
+        .and_then(|v| Receipt::from_response(v).ok())
         .filter(|receipt| {
             receipt.is_success()
                 && session_receipt_within_authorization(receipt, credential)
@@ -1310,7 +1327,7 @@ fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, Payment
         .filter_map(|value| value.to_str().ok())
         .filter_map(extract_payment_scheme)
         .find_map(|value| {
-            let credential = parse_authorization(value).ok()?;
+            let credential = parse_received_authorization(value).ok()?;
             broadcast_hash(&credential)?;
             Some((value.to_owned(), credential))
         })

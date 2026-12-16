@@ -843,7 +843,11 @@ where
         request: &ChargeRequest,
     ) -> std::result::Result<Option<ChargeValidation>, VerificationError> {
         if self.method.supports_validation() {
-            return self.method.validate(credential, request).await.map(Some);
+            return self
+                .method
+                .validate_for_broadcast(credential, request)
+                .await
+                .map(Some);
         }
         Ok(None)
     }
