@@ -30,8 +30,8 @@ const CONSTRAINED_SELECTORS: [[u8; 4]; 3] = [
     [0x09, 0x5e, 0xa7, 0xb3],
     [0x95, 0x77, 0x7d, 0x59],
 ];
-/// Address prefix of TIP-20 tokens.
-const TIP20_PREFIX: [u8; 2] = [0x20, 0xc0];
+/// Address prefix of TIP-20 tokens: `0x20c0` followed by ten zero bytes.
+const TIP20_PREFIX: [u8; 12] = [0x20, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// A decoded pre-authorized signature.
 #[derive(Debug)]
@@ -290,6 +290,10 @@ mod tests {
             // Recipients only constrain TIP-20 transfer and approval selectors.
             authorization().with_allowed_calls(vec![CallScope {
                 target: other,
+                selector_rules: vec![rule(vec![other])],
+            }]),
+            authorization().with_allowed_calls(vec![CallScope {
+                target: address!("20c0ff0000000000000000000000000000000001"),
                 selector_rules: vec![rule(vec![other])],
             }]),
             authorization().with_allowed_calls(vec![CallScope {

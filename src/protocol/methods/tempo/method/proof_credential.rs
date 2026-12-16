@@ -21,6 +21,9 @@ use super::super::configurable_account::{
 use super::super::{pre_authorized, proof};
 use super::ChargeMethod;
 
+/// Longest proof signature, in hex digits, that a Payment credential can
+/// carry: the 64 KiB `Authorization` value limit, as in mppx.
+const MAX_PROOF_SIGNATURE_HEX_LEN: usize = 64 * 1024;
 const AUTHENTICATED_PROOF_DOMAIN: &str = "mpp:charge:proof-domain:authenticated-expiry";
 
 alloy::sol! {
@@ -59,7 +62,7 @@ where
             .or_else(|| signature.strip_prefix("0X"))
             .unwrap_or(signature)
             .len();
-        if hex_len > MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES * 2 {
+        if hex_len > MAX_PROOF_SIGNATURE_HEX_LEN {
             return Err(VerificationError::new(
                 "Proof signature does not match source.",
             ));
@@ -89,6 +92,14 @@ where
                 ));
             }
             return Ok(parsed_source.address);
+        }
+
+        // A pre-authorized signature carries a key authorization, which may
+        // exceed the largest signature of any other kind.
+        if sig_bytes.len() > MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES {
+            return Err(VerificationError::new(
+                "Proof signature does not match source.",
+            ));
         }
 
         if let Some(decoded) = ConfigurableAccountSignature::from_bytes(sig_bytes.as_ref()) {

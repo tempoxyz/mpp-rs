@@ -758,6 +758,34 @@ async fn test_pre_authorized_proof_for_registered_access_key() {
     }
 }
 
+/// A pre-authorized proof whose key authorization makes it longer than any
+/// configurable-account signature still reaches verification.
+#[tokio::test]
+async fn test_large_pre_authorized_proof_verifies() {
+    use tempo_alloy::primitives::transaction::{CallScope, SelectorRule};
+
+    let scopes = (1..=13u8)
+        .map(|target| CallScope {
+            target: Address::from_slice(&[&[0x20, 0xc0][..], &[0; 17], &[target]].concat()),
+            selector_rules: vec![SelectorRule {
+                selector: [0xa9, 0x05, 0x9c, 0xbb],
+                recipients: (1..=64u8).map(Address::repeat_byte).collect(),
+            }],
+        })
+        .collect();
+    let (credential, request) =
+        pre_authorized_credential(0x11, access_key_authorization().with_allowed_calls(scopes));
+    let signature = credential.payload["signature"].as_str().unwrap().to_owned();
+    assert!(
+        (signature.len() - 2) / 2
+            > crate::protocol::methods::tempo::configurable_account::MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES
+    );
+    mocked_method(vec![Ok(get_key_result(u64::MAX, false))])
+        .verify(&credential, &request)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_pre_authorized_proof_rejected() {
     let expired = access_key_authorization().with_expiry(1);
