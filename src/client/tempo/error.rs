@@ -123,6 +123,17 @@ fn extract_field(raw: &str, key: &str) -> Option<String> {
 }
 
 impl TempoClientError {
+    /// Stable, machine-readable code, as mppx's error codes:
+    /// `tempo.spending_limit_exceeded` for
+    /// [`SpendingLimitExceeded`](Self::SpendingLimitExceeded), and `None`
+    /// for errors mppx gives no code.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::SpendingLimitExceeded { .. } => Some("tempo.spending_limit_exceeded"),
+            _ => None,
+        }
+    }
+
     /// Where the payer can buy the balance it is missing, such as the MACH
     /// funding link of an [`InsufficientBalance`](Self::InsufficientBalance)
     /// error.

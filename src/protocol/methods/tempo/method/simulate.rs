@@ -82,6 +82,13 @@ impl std::fmt::Display for PaymentSimulationError {
     }
 }
 
+impl PaymentSimulationError {
+    /// Stable, machine-readable code, as mppx's: `tempo.simulation_failed`.
+    pub fn code(&self) -> &'static str {
+        "tempo.simulation_failed"
+    }
+}
+
 impl std::error::Error for PaymentSimulationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
