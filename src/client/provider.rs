@@ -168,6 +168,18 @@ pub trait PaymentProvider: Clone + Send + Sync {
         challenges.first().copied()
     }
 
+    /// Why this provider declines `challenge`, an offer for a method and
+    /// intent it [`supports`](Self::supports), such as a currency outside its
+    /// pins or an amount over its cap.
+    ///
+    /// The error for a `402` with no payable Challenge lists these reasons,
+    /// as pympp's `NoMethodFoundError` does. `None`, the default, means the
+    /// provider gives no reason.
+    fn rejection_reason(&self, challenge: &PaymentChallenge) -> Option<String> {
+        let _ = challenge;
+        None
+    }
+
     /// Execute payment for the given challenge and return a credential.
     ///
     /// This method should:
@@ -685,6 +697,16 @@ impl PaymentProvider for MultiProvider {
         None
     }
 
+    fn rejection_reason(&self, challenge: &PaymentChallenge) -> Option<String> {
+        // Asks the provider that pays it.
+        self.providers
+            .iter()
+            .find(|provider| {
+                provider.dyn_supports(challenge.method.as_str(), challenge.intent.as_str())
+            })
+            .and_then(|provider| provider.dyn_rejection_reason(challenge))
+    }
+
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
         let method = challenge.method.as_str();
         let intent = challenge.intent.as_str();
@@ -1008,6 +1030,7 @@ trait DynPaymentProvider: Send + Sync {
         &self,
         challenges: &[&'a PaymentChallenge],
     ) -> Option<&'a PaymentChallenge>;
+    fn dyn_rejection_reason(&self, challenge: &PaymentChallenge) -> Option<String>;
     fn dyn_pay<'a>(
         &'a self,
         challenge: &'a PaymentChallenge,
@@ -1113,6 +1136,10 @@ impl<P: PaymentProvider + 'static> DynPaymentProvider for P {
         challenges: &[&'a PaymentChallenge],
     ) -> Option<&'a PaymentChallenge> {
         PaymentProvider::select_challenge(self, challenges)
+    }
+
+    fn dyn_rejection_reason(&self, challenge: &PaymentChallenge) -> Option<String> {
+        PaymentProvider::rejection_reason(self, challenge)
     }
 
     fn dyn_pay<'a>(

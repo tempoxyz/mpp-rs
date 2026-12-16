@@ -513,6 +513,10 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         self.inner.set_trusted_tempo_proof_realm(origin, realm)
     }
 
+    fn rejection_reason(&self, challenge: &PaymentChallenge) -> Option<String> {
+        self.inner.rejection_reason(challenge)
+    }
+
     fn select_challenge<'a>(
         &self,
         challenges: &[&'a PaymentChallenge],
