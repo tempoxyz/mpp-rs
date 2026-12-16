@@ -1115,5 +1115,253 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
 /// Whether two URLs name the same resource; fragments are never sent.
 pub(crate) fn same_resource(a: &reqwest::Url, b: &reqwest::Url) -> bool {
-    a.as_str().split('#').next() == b.as_str(
-[stdout cut after its first 49152 bytes: the command printed 58222 bytes in all, stdout and stderr together, and /tmp/nanocode/adc45845-8558-7e08-91d7-2976ac2e8113/tasks/beqjyp4fi.output holds them]
+    a.as_str().split('#').next() == b.as_str().split('#').next()
+}
+
+/// Whether a zero-amount Tempo proof or a Tempo session challenge names a
+/// different host than the caller's request.
+pub fn is_cross_realm_proof(
+    challenge: &PaymentChallenge,
+    url: &reqwest::Url,
+    headers: &HeaderMap,
+) -> bool {
+    is_cross_realm_proof_with_trust(challenge, url, headers, None)
+}
+
+/// Apply an explicit caller-pinned proof realm for a known HTTP origin.
+///
+/// A zero-amount Tempo proof authenticates the payer at its realm, and a
+/// session payment signs vouchers for it, so both are refused unless the realm
+/// is the request's hostname or `trusted_realm`, as mppx does. A WebSocket
+/// URL counts as HTTP; any other URL, such as an MCP resource, trusts only
+/// `trusted_realm`.
+pub fn is_cross_realm_proof_with_trust(
+    challenge: &PaymentChallenge,
+    url: &reqwest::Url,
+    headers: &HeaderMap,
+    trusted_realm: Option<&str>,
+) -> bool {
+    let requested_host = if matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        headers
+            .get(HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| reqwest::Url::parse(&format!("http://{value}")).ok())
+            .and_then(|host| host.host_str().map(str::to_owned))
+            .or_else(|| url.host_str().map(str::to_owned))
+    } else {
+        None
+    };
+    let binds_realm = challenge.method.as_str() == "tempo"
+        && match challenge.intent.as_str() {
+            "session" => true,
+            "charge" => {
+                challenge
+                    .request
+                    .decode::<crate::protocol::intents::ChargeRequest>()
+                    .ok()
+                    .and_then(|request| request.parse_amount().ok())
+                    == Some(0)
+            }
+            _ => false,
+        };
+    binds_realm
+        && !requested_host.is_some_and(|host| challenge.realm.eq_ignore_ascii_case(&host))
+        && trusted_realm != Some(challenge.realm.as_str())
+}
+
+/// Bind event handling to the payment that produced this response.
+#[cfg(feature = "forward-proxy")]
+#[derive(Clone)]
+pub(super) enum PaidStream {
+    TempoSession(String),
+    Other(String, String),
+}
+
+#[cfg(feature = "forward-proxy")]
+fn bind_stream(
+    response: &mut Response,
+    challenge: &PaymentChallenge,
+    credential: &PaymentCredential,
+) {
+    if challenge.method.as_str() == "tempo" && challenge.intent.as_str() == "session" {
+        if let Some(channel) = credential.payload.get("channelId").and_then(|v| v.as_str()) {
+            response
+                .extensions_mut()
+                .insert(PaidStream::TempoSession(channel.to_owned()));
+        }
+    } else {
+        response.extensions_mut().insert(PaidStream::Other(
+            challenge.method.as_str().to_owned(),
+            challenge.intent.as_str().to_owned(),
+        ));
+    }
+}
+
+/// The receipt answering a session `credential`, when the response carries a valid one.
+/// The paid response's receipt: for a session only one that matches the
+/// challenge and the channel the credential paid from.
+fn paid_receipt(
+    resp: &Response,
+    challenge: &PaymentChallenge,
+    credential: &PaymentCredential,
+) -> Option<Receipt> {
+    if challenge.intent.as_str() == "session" {
+        return session_receipt(resp, challenge, credential);
+    }
+    resp.headers()
+        .get("payment-receipt")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_receipt(v).ok())
+}
+
+fn session_receipt(
+    resp: &Response,
+    challenge: &PaymentChallenge,
+    credential: &PaymentCredential,
+) -> Option<Receipt> {
+    resp.headers()
+        .get("payment-receipt")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_receipt(v).ok())
+        .filter(|receipt| {
+            receipt.is_success()
+                && session_receipt_within_authorization(receipt, credential)
+                && receipt.method == challenge.method
+                && receipt
+                    .extensions
+                    .get("challengeId")
+                    .and_then(|v| v.as_str())
+                    == Some(challenge.id.as_str())
+                && credential
+                    .payload
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| receipt.reference.eq_ignore_ascii_case(id))
+        })
+}
+
+/// Remote receipt accounting cannot exceed the voucher sent on this request.
+fn session_receipt_within_authorization(receipt: &Receipt, credential: &PaymentCredential) -> bool {
+    let amount = |value: &serde_json::Value| value.as_str()?.parse::<u128>().ok();
+    let Some(spent) = receipt.extensions.get("spent") else {
+        return true;
+    };
+    let Some(spent) = amount(spent) else {
+        return false;
+    };
+    let Some(authorized) = credential.payload.get("cumulativeAmount").and_then(amount) else {
+        return false;
+    };
+    if spent > authorized {
+        return false;
+    }
+    receipt
+        .extensions
+        .get("acceptedCumulative")
+        .is_none_or(|value| {
+            amount(value).is_some_and(|accepted| spent <= accepted && accepted <= authorized)
+        })
+}
+
+/// Whether the Credential's payment settled before it was sent, as a push-mode
+/// Tempo charge whose transaction the client already broadcast or a Zone
+/// withdrawal: releasing it would lose a payment that can still be presented,
+/// and a retry would pay again.
+pub(crate) fn already_settled(credential: &PaymentCredential) -> bool {
+    matches!(
+        credential.payload.get("type").and_then(|v| v.as_str()),
+        Some("hash" | "zone")
+    )
+}
+
+/// The transaction hash of a Tempo charge Credential whose payment settled
+/// before it was sent ([`already_settled`]).
+fn broadcast_hash(credential: &PaymentCredential) -> Option<String> {
+    if credential.challenge.method.as_str() != "tempo"
+        || credential.challenge.intent.as_str() != "charge"
+        || !already_settled(credential)
+    {
+        return None;
+    }
+    credential
+        .payload
+        .get("hash")
+        .and_then(|v| v.as_str())
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_owned)
+}
+
+/// The first Payment credential the caller attached in `Authorization` or
+/// `Payment-Authorization` whose payment already moved funds (a Tempo
+/// charge's push hash or Zone withdrawal), with its `Payment` header value,
+/// as mppx's `getInitialBroadcastPayment`.
+fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, PaymentCredential)> {
+    [AUTHORIZATION.as_str(), PAYMENT_AUTHORIZATION_HEADER]
+        .into_iter()
+        .flat_map(|name| headers.get_all(name))
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(extract_payment_scheme)
+        .find_map(|value| {
+            let credential = parse_authorization(value).ok()?;
+            broadcast_hash(&credential)?;
+            Some((value.to_owned(), credential))
+        })
+}
+
+/// Whether two Credentials serialize identically, so sending either is the
+/// same payment.
+fn same_credential(a: &PaymentCredential, b: &PaymentCredential) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Settles a previous attempt as refused: the server answered its Credential
+/// with a 402 that the flow does not answer with it again.
+async fn reject<P: PaymentProvider, E>(
+    previous: Option<(String, PendingPayment<P>)>,
+) -> Result<(), FlowError<E>> {
+    if let Some((_, pending)) = previous {
+        pending.rollback().await.map_err(HttpError::Payment)?;
+    }
+    Ok(())
+}
+
+/// The `payment.failed` reason for a credential that was sent without a
+/// successful answer, or `None` when the credential cannot be serialized.
+fn outcome_unknown(
+    status: Option<u16>,
+    challenge: &PaymentChallenge,
+    credential: &PaymentCredential,
+) -> Option<PaymentFailureReason> {
+    let transaction_hash = (challenge.method.as_str() == "tempo"
+        && challenge.intent.as_str() == "charge"
+        && credential.payload.get("type").and_then(|v| v.as_str()) == Some("hash"))
+    .then(|| credential.payload.get("hash").and_then(|v| v.as_str()))
+    .flatten()
+    .map(str::to_owned);
+    Some(PaymentFailureReason::OutcomeUnknown {
+        status,
+        credential: format_authorization(credential).ok()?,
+        transaction_hash,
+    })
+}
+
+/// A paid session request answered from another origin, after a redirect the
+/// caller's client followed. Its receipt must not update session state, as in
+/// mppx's `SessionManager`.
+fn session_response_origin_mismatch() -> HttpError {
+    HttpError::Payment(MppError::InvalidConfig(
+        "session response origin mismatch".into(),
+    ))
+}
+
+fn authorization_value(credential: &PaymentCredential) -> Result<HeaderValue, HttpError> {
+    let header = format_authorization(credential)
+        .map_err(|err| HttpError::InvalidCredential(err.to_string()))?;
+    HeaderValue::from_str(&header).map_err(|err| HttpError::InvalidCredential(err.to_string()))
+}
+
+#[cfg(all(test, feature = "middleware"))]
+mod tests;
