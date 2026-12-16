@@ -366,7 +366,9 @@ where
     /// The callback can run for a submission that then fails, so a failure
     /// does not prove the bytes were never broadcast: a concurrent
     /// submission of the same bytes may be broadcasting them, and the later
-    /// one is rejected as a replay after its callback ran.
+    /// one is rejected as a replay after its callback ran. A retry that
+    /// reconciles a hosted sponsorship an earlier attempt already broadcast
+    /// doesn't call it again.
     ///
     /// # Errors
     ///

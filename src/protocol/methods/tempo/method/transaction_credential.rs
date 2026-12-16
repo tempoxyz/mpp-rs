@@ -948,15 +948,17 @@ where
         // as by persisting a fence, beside the final simulation, as mppx does.
         // Nothing is broadcast before both succeed, and a failed simulation is
         // reported only once preparation settled, so a caller cleaning up on
-        // failure never races it.
-        match &self.prepare_broadcast {
-            Some(prepare) => {
+        // failure never races it. A reconciled hosted sponsorship was
+        // prepared by the attempt that first broadcast it, so it isn't
+        // prepared again: a hook refusing it must not block its receipt.
+        match (&self.prepare_broadcast, reconciling) {
+            (Some(prepare), false) => {
                 let (simulated, prepared) =
                     tokio::join!(simulation, prepare(Bytes::copy_from_slice(&final_tx_bytes)));
                 simulated?;
                 prepared?;
             }
-            None => simulation.await?,
+            _ => simulation.await?,
         }
 
         // Pre-broadcast dedup of the final tx bytes. Separate namespace from
