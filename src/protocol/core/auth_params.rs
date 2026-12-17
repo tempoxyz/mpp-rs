@@ -580,11 +580,11 @@ mod tests {
             "Payment id=\"a\nb\",  \t \t realm=api,\r,",
         ] {
             let mut tokens = Tokenizer::challenges(input);
-            let mut froms = vec![0];
+            let mut starts = vec![0];
             while let Some(Ok(_)) = tokens.next() {
                 let start = tokens.token_start();
-                froms.push(start);
-                for &from in &froms {
+                starts.push(start);
+                for &from in &starts {
                     assert_eq!(
                         tokens.non_ows_before(from),
                         rescan_before(input, from),
