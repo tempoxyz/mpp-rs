@@ -645,18 +645,19 @@ pub(super) fn verify_open(
 /// the transaction's payer on this chain, proven by the transaction's
 /// signature: a direct signature by the payer, an access key the transaction
 /// itself authorizes (signed by the payer, for this chain, unexpired and for
-/// no other account), or
-/// an access key the payer authorized earlier that is neither revoked nor
-/// expired on chain. A configurable account payer signs the transaction, or
-/// authorizes such a key, with an owner quorum whose config must match its
-/// on-chain commitment. Signatures and owner approvals must be secp256k1,
-/// P256 or WebAuthn. Mirrors mppx's `assertCredentialSourceIsPayer`.
+/// no other account), or an access key the payer authorized earlier that is
+/// neither revoked nor expired on chain. A configurable account payer signs
+/// the transaction, or authorizes such a key, with an owner quorum whose
+/// config must match its on-chain commitment. Signatures and owner approvals
+/// must be secp256k1, P256 or WebAuthn. Mirrors mppx's
+/// `assertCredentialSourceIsPayer`.
 ///
 /// When the transaction carries a key authorization that does not prove the
 /// signing key this way (it authorizes another key, installs it on another
-/// account, or someone other than the payer signed it), the signing key is looked up on chain as if the
-/// authorization were absent, so an already-active key still authenticates the
-/// payer. A failed lookup is a retryable network error, not a rejection.
+/// account, or someone other than the payer signed it), the signing key is
+/// looked up on chain as if the authorization were absent, so an
+/// already-active key still authenticates the payer. A failed lookup is a
+/// retryable network error, not a rejection.
 pub(super) async fn verify_open_source<P: Provider<TempoNetwork>>(
     provider: &P,
     source: Option<&str>,
