@@ -109,6 +109,8 @@ pub mod fee_payer_envelope;
 pub(crate) mod fee_token;
 pub mod machine_token;
 pub mod network;
+#[cfg(feature = "server")]
+pub(crate) mod pre_authorized;
 #[cfg(feature = "tempo")]
 pub mod precompile_voucher;
 pub(crate) mod proof;
@@ -159,7 +161,8 @@ pub use voucher::{compute_channel_id, sign_voucher, DOMAIN_NAME, DOMAIN_VERSION}
 #[cfg(feature = "server")]
 pub use method::{
     ChargeMethod, FeePayerPolicy, FeePayerPolicyOverride, PaymentSimulationError,
-    PaymentSimulationPhase, RemoteFeePayer,
+    PaymentSimulationPhase, PrepareBroadcastCallback, PrepareBroadcastFuture, RemoteFeePayer,
+    RevertedTransactionError,
 };
 #[cfg(feature = "server")]
 pub use relay::{RelayConfig, RelayErrorCode};

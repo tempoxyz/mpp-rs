@@ -25,7 +25,12 @@
 pub mod types;
 
 #[cfg(feature = "server")]
+pub mod error;
+#[cfg(feature = "server")]
 pub mod method;
+
+#[cfg(feature = "server")]
+pub use error::{StripeChargeCode, StripeChargeError, StripeChargeOutcome, StripeErrorFields};
 
 pub use types::{
     ConnectSettlement, CreateTokenResult, StripeCredentialPayload, StripeMethodDetails,
