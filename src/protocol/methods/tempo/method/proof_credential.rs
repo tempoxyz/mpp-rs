@@ -164,12 +164,14 @@ where
             )
             .map_err(|_| VerificationError::invalid_challenge("Invalid proof challenge expiry."))?;
             // Retain beyond the challenge's acceptance window, including clock skew.
-            let retain_until = expires + time::Duration::seconds(30);
-            if retain_until <= time::OffsetDateTime::now_utc() {
+            // Counted in Unix milliseconds so an expiry near the calendar's end cannot overflow.
+            let retain_until_ms =
+                (expires.unix_timestamp_nanos() / 1_000_000).saturating_add(30_000);
+            if retain_until_ms <= time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000
+            {
                 return Err(VerificationError::expired("Proof challenge has expired."));
             }
-            let claim_expires =
-                u64::try_from(retain_until.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+            let claim_expires = u64::try_from(retain_until_ms).unwrap_or(u64::MAX);
             // Record once that this store's proof claims expire.
             store
                 .update(AUTHENTICATED_PROOF_DOMAIN, |current| match current {

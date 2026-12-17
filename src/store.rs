@@ -543,12 +543,16 @@ impl FileStore {
             .map(|record| record.value))
     }
 
-    /// Writes `contents` to a new temp file beside `path` and returns the temp file's path.
+    /// Writes `contents` to a new temp file beside `path`, flushes it to disk and returns the
+    /// temp file's path.
     fn stage(path: &std::path::Path, contents: &str) -> Result<std::path::PathBuf, StoreError> {
         let tmp_path = Self::tmp_path(path);
         let result = (|| {
             let mut f = std::fs::File::create(&tmp_path)?;
             f.write_all(contents.as_bytes())?;
+            // Flush before the file is linked or renamed into place, so a crash cannot
+            // leave the key pointing at an empty or partial record.
+            f.sync_all()?;
             Ok::<(), std::io::Error>(())
         })();
         match result {
