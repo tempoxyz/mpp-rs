@@ -18,7 +18,7 @@ use crate::identity::{
     BoxFuture, Handle, IdentityRequest, MemoKey, PaymentCheck, PaymentCheckInput, Rejection,
     RejectionStatus, Requirement, Verification, Verifier,
 };
-use crate::store::Store;
+use crate::store::AtomicStore;
 
 /// Decides whether a verified user may call the API.
 pub type AllowFn = Arc<dyn Fn(&Payer) -> BoxFuture<'static, bool> + Send + Sync>;
@@ -30,7 +30,7 @@ pub struct Config {
     chain_id: u64,
     /// `None` accepts any app's tokens.
     client_ids: Option<Vec<String>>,
-    store: Option<Arc<dyn Store>>,
+    store: Option<Arc<dyn AtomicStore>>,
     audience: Option<String>,
     issuer: String,
     origin: Option<String>,
@@ -96,8 +96,8 @@ impl Config {
     }
 
     /// Accepts each DPoP proof once. Without it, a proof can be replayed for
-    /// five minutes. The store must implement `put_if_absent_with_ttl` atomically.
-    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+    /// five minutes, as a replay claim ([`try_claim`](crate::store::try_claim)).
+    pub fn store(mut self, store: Arc<dyn AtomicStore>) -> Self {
         self.store = Some(store);
         self
     }
@@ -623,9 +623,8 @@ impl Core {
             );
             // Held one second past expiry: the proof still verifies through
             // the whole second `now == expires`.
-            let ttl = std::time::Duration::from_secs_f64((expires - now as f64 + 1.0).max(1.0));
-            let claimed = store
-                .put_if_absent_with_ttl(&key, Value::Bool(true), ttl)
+            let claim_expires = ((expires + 1.0).max(now as f64 + 1.0) * 1_000.0) as u64;
+            let claimed = crate::store::try_claim(store.as_ref(), &key, claim_expires, None)
                 .await
                 .map_err(|_| ProofError::StoreUnavailable)?;
             if !claimed {

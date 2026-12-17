@@ -259,12 +259,11 @@ where
             let check_error =
                 |e| VerificationError::internal(format!("Failed to check Zone withdrawal: {e}"));
             let used = if reserve {
-                !store
-                    .put_if_absent(&replay_key, serde_json::Value::Bool(true))
+                !super::claim_replay_key(store.as_ref(), &replay_key, None)
                     .await
                     .map_err(record_error)?
             } else {
-                store.get(&replay_key).await.map_err(check_error)?.is_some()
+                super::holds_replay_key(store.get(&replay_key).await.map_err(check_error)?.as_ref())
             };
             if used {
                 return Err(VerificationError::credential_replayed(

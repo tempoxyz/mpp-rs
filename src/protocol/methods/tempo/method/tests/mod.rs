@@ -21,6 +21,7 @@ use super::{
     *,
 };
 use crate::protocol::core::{Base64UrlJson, PaymentChallenge};
+use crate::store::Store;
 use crate::tempo::attribution;
 
 mod fee_payer;

@@ -12,6 +12,7 @@ use tempo_alloy::TempoNetwork;
 
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::VerificationError;
+use crate::store::{AtomicStoreExt, Change};
 
 use super::super::transfers::Transfer;
 use super::super::{proof, TempoChargeExt};
@@ -770,33 +771,17 @@ where
             .saturating_add(60_000);
         let key = own_broadcast_key(tx_hash);
         let record = serde_json::json!({ "challengeId": challenge_id, "expires": record_expiry });
-        for _ in 0..2 {
-            if store
-                .put_if_absent(&key, record.clone())
-                .await
-                .map_err(failed)?
-            {
-                return Ok(true);
-            }
-            let Some(existing) = store.get(&key).await.map_err(failed)? else {
-                // The record was deleted between the two calls: write it again.
-                continue;
-            };
-            if broadcast_record_holds(&existing, challenge_id, now) {
-                return Ok(true);
-            }
-            if broadcast_record_live(&existing, now) {
-                return Ok(false);
-            }
-            // A lapsed record proves nothing: replace it. Best-effort: a
-            // record left in place proves no send of this Challenge, so its
-            // receipt is refused rather than accepted.
-            return Ok(store
-                .compare_exchange(&key, Some(existing), Some(record.clone()))
-                .await
-                .unwrap_or(false));
-        }
-        Ok(false)
+        store
+            .update(&key, |existing| match existing {
+                Some(existing) if broadcast_record_holds(&existing, challenge_id, now) => {
+                    Change::noop(true)
+                }
+                Some(existing) if broadcast_record_live(&existing, now) => Change::noop(false),
+                // Missing, or a lapsed record, which proves nothing: write it.
+                _ => Change::set(record.clone(), true),
+            })
+            .await
+            .map_err(failed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -981,17 +966,19 @@ where
 
         // Pre-broadcast dedup of the final tx bytes. Separate namespace from
         // the post-broadcast hash dedup in verify_hash.
+        // Owns the submission claim, so a failed settlement releases only its own.
+        let submission_owner = uuid::Uuid::new_v4().to_string();
         let submission_key = match &self.store {
             Some(store) => {
                 let tx_hash_pre = keccak256(&final_tx_bytes);
                 let dedup_key = format!("mpp:charge:submission:{:#x}", tx_hash_pre);
-                // Atomically reserve before broadcasting.
-                let claimed = store
-                    .put_if_absent(&dedup_key, serde_json::Value::Bool(true))
-                    .await
-                    .map_err(|e| {
-                        VerificationError::internal(format!("Failed to record tx: {e}"))
-                    })?;
+                // Atomically claim before broadcasting.
+                let claimed =
+                    super::claim_replay_key(store.as_ref(), &dedup_key, Some(&submission_owner))
+                        .await
+                        .map_err(|e| {
+                            VerificationError::internal(format!("Failed to record tx: {e}"))
+                        })?;
                 if !claimed {
                     return Err(VerificationError::credential_replayed(
                         "Transaction has already been submitted.",
@@ -1026,9 +1013,12 @@ where
             if let (Some(store), Some(key), Some(fill)) =
                 (&self.store, &hosted_record, hosted_fill.take())
             {
-                store.put(key, fill).await.map_err(|e| {
-                    VerificationError::internal(format!("Failed to record sponsorship: {e}"))
-                })?;
+                store
+                    .put(key, fill, crate::store::PutOptions::default())
+                    .await
+                    .map_err(|e| {
+                        VerificationError::internal(format!("Failed to record sponsorship: {e}"))
+                    })?;
             }
 
             // Use eth_sendRawTransactionSync (EIP-7966) for single-call broadcast +
@@ -1184,8 +1174,7 @@ where
             // also succeed.
             if let Some(store) = &self.store {
                 let replay_key = format!("mpp:charge:{:#x}", receipt.transaction_hash());
-                let claimed = store
-                    .put_if_absent(&replay_key, serde_json::Value::Bool(true))
+                let claimed = super::claim_replay_key(store.as_ref(), &replay_key, None)
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to record tx hash: {e}"))
@@ -1208,7 +1197,7 @@ where
         // caught by its transaction hash claim.
         if result.is_err() {
             if let (Some(store), Some(key)) = (&self.store, &submission_key) {
-                let _ = store.delete(key).await;
+                let _ = crate::store::release_claim(store.as_ref(), key, &submission_owner).await;
             }
         } else if let Some(store) = &self.store {
             // Settled: the transaction hash claim now guards it.

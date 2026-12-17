@@ -259,7 +259,7 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
     use std::pin::Pin;
     use std::time::Duration;
 
-    // Delays the claim so both verifiers reach `put_if_absent` together.
+    // Delays the claim so both verifiers reach `try_claim` together.
     struct SlowStore {
         inner: MemoryStore,
         delay: Duration,
@@ -276,26 +276,15 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.inner.put(key, value)
+            self.inner.put(key, value, options)
         }
         fn delete(
             &self,
             key: &str,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             self.inner.delete(key)
-        }
-        fn put_if_absent(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            let key = key.to_string();
-            let delay = self.delay;
-            Box::pin(async move {
-                tokio::time::sleep(delay).await;
-                self.inner.put_if_absent(&key, value).await
-            })
         }
     }
 
@@ -316,6 +305,37 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
         proof::proof_source(signer.address(), 42431),
         crate::protocol::core::PaymentPayload::proof(signature),
     );
+
+    impl crate::store::AtomicStore for SlowStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut crate::store::UpdateFn<'a>,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            self.inner.update_raw(key, f)
+        }
+
+        fn try_claim<'a>(
+            &'a self,
+            key: &'a str,
+            expires: u64,
+            owner: Option<&'a str>,
+        ) -> crate::store::BoxFuture<'a, Result<bool, crate::store::StoreError>> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                crate::store::AtomicStore::try_claim(&self.inner, key, expires, owner).await
+            })
+        }
+
+        fn release_claim<'a>(
+            &'a self,
+            key: &'a str,
+            owner: &'a str,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            crate::store::AtomicStore::release_claim(&self.inner, key, owner)
+        }
+    }
 
     let store = Arc::new(SlowStore {
         inner: MemoryStore::new(),
@@ -372,28 +392,15 @@ async fn proof_expiring_during_reservation_is_rejected() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.inner.put(key, value)
+            self.inner.put(key, value, options)
         }
         fn delete(
             &self,
             key: &str,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             self.inner.delete(key)
-        }
-        fn put_if_absent(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            let key = key.to_string();
-            let expires = self.expires;
-            Box::pin(async move {
-                while time::OffsetDateTime::now_utc() <= expires {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                self.inner.put_if_absent(&key, value).await
-            })
         }
     }
 
@@ -421,6 +428,39 @@ async fn proof_expiring_during_reservation_is_rejected() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
+    impl crate::store::AtomicStore for SlowStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut crate::store::UpdateFn<'a>,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            self.inner.update_raw(key, f)
+        }
+
+        fn try_claim<'a>(
+            &'a self,
+            key: &'a str,
+            expires: u64,
+            owner: Option<&'a str>,
+        ) -> crate::store::BoxFuture<'a, Result<bool, crate::store::StoreError>> {
+            let challenge_expires = self.expires;
+            Box::pin(async move {
+                while time::OffsetDateTime::now_utc() <= challenge_expires {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                crate::store::AtomicStore::try_claim(&self.inner, key, expires, owner).await
+            })
+        }
+
+        fn release_claim<'a>(
+            &'a self,
+            key: &'a str,
+            owner: &'a str,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            crate::store::AtomicStore::release_claim(&self.inner, key, owner)
+        }
+    }
+
     let store = Arc::new(SlowStore {
         inner: MemoryStore::new(),
         expires,
@@ -437,7 +477,7 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
     use crate::store::{MemoryStore, Store, StoreError};
     use std::{future::Future, pin::Pin, sync::Mutex, time::Duration};
 
-    struct RecordingStore(MemoryStore, Mutex<Option<Duration>>);
+    struct RecordingStore(MemoryStore, Mutex<Option<u64>>);
     impl Store for RecordingStore {
         fn get(
             &self,
@@ -450,8 +490,9 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.0.put(key, value)
+            self.0.put(key, value, options)
         }
         fn delete(
             &self,
@@ -459,21 +500,35 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             self.0.delete(key)
         }
-        fn put_if_absent(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            self.0.put_if_absent(key, value)
+    }
+
+    impl crate::store::AtomicStore for RecordingStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut crate::store::UpdateFn<'a>,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            self.0.update_raw(key, f)
         }
-        fn put_if_absent_with_ttl(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-            ttl: Duration,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            *self.1.lock().unwrap() = Some(ttl);
-            self.0.put_if_absent_with_ttl(key, value, ttl)
+
+        fn try_claim<'a>(
+            &'a self,
+            key: &'a str,
+            expires: u64,
+            owner: Option<&'a str>,
+        ) -> crate::store::BoxFuture<'a, Result<bool, crate::store::StoreError>> {
+            if key.starts_with("mpp:charge:proof:") {
+                *self.1.lock().unwrap() = Some(expires);
+            }
+            crate::store::AtomicStore::try_claim(&self.0, key, expires, owner)
+        }
+
+        fn release_claim<'a>(
+            &'a self,
+            key: &'a str,
+            owner: &'a str,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            crate::store::AtomicStore::release_claim(&self.0, key, owner)
         }
     }
 
@@ -495,8 +550,9 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
     let store = Arc::new(RecordingStore(MemoryStore::new(), Mutex::new(None)));
     let mut method = ChargeMethod::new(provider).with_store(store.clone());
     method.reserve_proof_credential(&credential).await.unwrap();
-    assert!(
-        store.1.lock().unwrap().is_none(),
+    assert_eq!(
+        store.1.lock().unwrap().take(),
+        Some(crate::store::NEVER_EXPIRES),
         "direct verification retains permanent markers"
     );
     store
@@ -506,8 +562,12 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
         .unwrap();
     method.authenticated_expiry = true;
     method.reserve_proof_credential(&credential).await.unwrap();
-    let ttl = store.1.lock().unwrap().unwrap();
-    assert!(ttl > Duration::from_secs(329) && ttl <= Duration::from_secs(330));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let ttl = Duration::from_millis(store.1.lock().unwrap().unwrap() - now_ms);
+    assert!(ttl > Duration::from_secs(328) && ttl <= Duration::from_secs(330));
     assert!(method.reserve_proof_credential(&credential).await.is_err());
     // Simulate ordinary TTL reclamation, then strip the unsigned expiry before direct reuse.
     store

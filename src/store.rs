@@ -1,31 +1,81 @@
-//! Pluggable key-value store abstraction.
+//! Pluggable key-value store abstraction, with the same interface as mppx's `Store`.
 //!
-//! Modeled after the TypeScript SDK's Store interface (Cloudflare KV API style).
-//! Implementations handle serialization internally.
+//! - [`Store`]: `get`, `put` (with an optional TTL in [`PutOptions`], mppx's `ttlMs`)
+//!   and `delete`, modeled after Cloudflare KV. Implementations handle serialization.
+//! - [`AtomicStore`]: the optional atomic capability. [`AtomicStoreExt::update`] reads a
+//!   key, passes its value to a function and performs the [`Change`] it returns
+//!   (`Noop`, `Set` or `Delete`, each with a result for the caller).
+//! - [`try_claim`] and [`release_claim`]: replay claims built on `update`, as mppx's
+//!   `Store.tryClaim` and `Store.releaseClaim`.
+//!
+//! [`MemoryStore`], [`FileStore`] and `SqlStore` (feature `sql-store`) implement both traits.
 
 use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-/// Async key-value store interface.
+/// Options for [`Store::put`], as mppx's `Store.PutOptions`.
+///
+/// With a [`ttl`](Self::ttl), reads return `None` once the value expires, as for a
+/// missing key, and [`AtomicStoreExt::update`] and [`try_claim`] see it as absent. A later
+/// `put` or `update` of the key replaces the value and its expiry.
+///
+/// ```
+/// use std::time::Duration;
+/// use mpp::store::{MemoryStore, PutOptions, Store};
+///
+/// # async fn run() -> Result<(), mpp::StoreError> {
+/// let store = MemoryStore::new();
+/// store.put("forever", 1.into(), PutOptions::default()).await?;
+/// store
+///     .put("nonce", true.into(), PutOptions::with_ttl(Duration::from_secs(300)))
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PutOptions {
+    /// How long until the value expires, as mppx's `ttlMs`; must be greater than zero.
+    /// `None` (the default) keeps the value until it is replaced or deleted.
+    pub ttl: Option<Duration>,
+}
+
+impl PutOptions {
+    /// Options for a value that expires after `ttl`.
+    pub const fn with_ttl(ttl: Duration) -> Self {
+        Self { ttl: Some(ttl) }
+    }
+}
+
+/// Async key-value store interface, as mppx's `Store`.
 ///
 /// Simple `get`/`put`/`delete` API compatible with various backends:
 /// - In-memory (for development/testing)
 /// - File-system (for simple persistence)
 /// - Redis, SQLite, etc. (for production)
+///
+/// Stores with atomic read-modify-write also implement [`AtomicStore`].
 pub trait Store: Send + Sync {
-    /// Get a value by key. Returns None if not found.
+    /// Get a value by key. Returns None if not found or expired.
     fn get(
         &self,
         key: &str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<serde_json::Value>, StoreError>> + Send + '_>>;
 
-    /// Put a value by key.
+    /// Writes `value` at `key`, as mppx's `Store.put`; with [`PutOptions::ttl`], until it
+    /// expires (see [`PutOptions`]).
+    ///
+    /// Fails for a zero `ttl`, as mppx rejects a `ttlMs` that is not positive. A store
+    /// without TTL support keeps the value permanently, as mppx stores whose `put`
+    /// ignores `ttlMs` do.
     fn put(
         &self,
         key: &str,
         value: serde_json::Value,
+        options: PutOptions,
     ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>>;
 
     /// Delete a value by key.
@@ -33,93 +83,60 @@ pub trait Store: Send + Sync {
         &self,
         key: &str,
     ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>>;
+}
 
-    /// Atomically replace or delete a value only if it equals `expected`.
-    ///
-    /// `None` represents an absent key. Backends must perform comparison and
-    /// mutation in one transaction across all clients/processes sharing storage.
-    /// The default fails closed; get-then-put is not a valid implementation.
-    fn compare_exchange(
-        &self,
-        _key: &str,
-        _expected: Option<serde_json::Value>,
-        _value: Option<serde_json::Value>,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        Box::pin(async { Err(StoreError::AtomicUnsupported) })
-    }
-
-    /// Atomically store `value` only if `key` is absent; returns `true` if inserted.
-    ///
-    /// A generic `get`-then-`put` is racy, so the default **fails closed** with
-    /// [`StoreError::AtomicUnsupported`]. Backends used for replay protection
-    /// must override this with native atomics (Redis `SET NX`, SQL
-    /// `ON CONFLICT DO NOTHING`, CAS, etc.).
-    fn put_if_absent(
-        &self,
-        _key: &str,
-        _value: serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        Box::pin(async { Err(StoreError::AtomicUnsupported) })
-    }
-
-    /// Atomically reserve a key for at least `ttl`. Expiration must never evict a live reservation.
-    ///
-    /// Backends without TTL support retain the reservation permanently using their atomic insert.
-    /// Redis implementations should use SET NX with expiration in the same operation.
-    fn put_if_absent_with_ttl(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-        _ttl: std::time::Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        self.put_if_absent(key, value)
-    }
-
-    /// Put a value by key that expires after `ttl`, as mppx's `Store.put` with `ttlMs`.
-    ///
-    /// Once the value expires, [`get`](Self::get) returns `None` and the atomic methods
-    /// see the key as absent. A later `put`, `put_with_ttl` or `compare_exchange` of the
-    /// key replaces the value and its expiry. `ttl` must be greater than zero.
-    ///
-    /// [`MemoryStore`] and [`SqlStore`] honor the expiry. Backends without TTL support,
-    /// including [`FileStore`], keep the value permanently through [`put`](Self::put),
-    /// as mppx stores whose `put` ignores `ttlMs` do.
-    fn put_with_ttl(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-        ttl: std::time::Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-        if let Err(error) = validate_ttl(ttl) {
-            return Box::pin(async move { Err(error) });
-        }
-        self.put(key, value)
+/// The TTL of `options`, rejecting a zero one as mppx rejects a `ttlMs` that is not positive.
+pub(crate) fn validate_ttl(options: PutOptions) -> Result<Option<Duration>, StoreError> {
+    match options.ttl {
+        Some(ttl) if ttl.is_zero() => Err(StoreError::Internal(
+            "Store::put: `ttl` must be greater than zero".into(),
+        )),
+        ttl => Ok(ttl),
     }
 }
 
-/// Rejects a zero `ttl` for [`Store::put_with_ttl`], as mppx rejects a `ttlMs` that is not positive.
-pub(crate) fn validate_ttl(ttl: std::time::Duration) -> Result<(), StoreError> {
-    if ttl.is_zero() {
-        return Err(StoreError::Internal(
-            "Store::put_with_ttl: `ttl` must be greater than zero".into(),
-        ));
-    }
-    Ok(())
-}
+mod atomic;
+pub use atomic::{
+    release_claim, try_claim, AtomicStore, AtomicStoreExt, BoxFuture, Change, ReplayMarker,
+    UpdateFn, DEFAULT_MAX_UPDATE_ATTEMPTS,
+};
 
 #[cfg(feature = "sql-store")]
 mod sql;
 #[cfg(feature = "sql-store")]
 pub use sql::{SqlDialect, SqlDriver, SqlParam, SqlStore};
 
+#[cfg(test)]
+mod contract;
+
+/// The `expires` of a replay claim or record that never expires: the largest valid
+/// JavaScript `Date`, as mppx's `never`.
+pub(crate) const NEVER_EXPIRES: u64 = 8_640_000_000_000_000;
+
+/// Errors from a [`Store`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
+    /// The backend failed.
     #[error("Store error: {0}")]
     Internal(String),
+    /// A value could not be serialized or parsed.
     #[error("Serialization error: {0}")]
     Serialization(String),
+    /// The store has no atomic support for the operation.
     #[error("required atomic operation is not supported by this store backend")]
     AtomicUnsupported,
+    /// An [`AtomicStoreExt::update`] lost its compare-and-swap `attempts` times in a row
+    /// to other writers, with mppx's message: `SQL store update of "k" conflicted 32 times.`
+    #[error("{store} update of \"{key}\" conflicted {attempts} times.")]
+    UpdateConflict {
+        /// The store that conflicted, such as `SQL store`.
+        store: String,
+        /// The key being updated.
+        key: String,
+        /// Attempts made before giving up.
+        attempts: usize,
+    },
 }
 
 // ==================== MemoryStore ====================
@@ -141,18 +158,10 @@ impl MemoryData {
         self.values.get(key).map(|(value, _)| value)
     }
 
-    fn contains_key(&self, key: &str) -> bool {
-        self.values.contains_key(key)
-    }
-
     fn remove(&mut self, key: &str) {
         if let Some((_, Some(deadline))) = self.values.remove(key) {
             self.expirations.remove(&(deadline, key.to_owned()));
         }
-    }
-
-    fn insert(&mut self, key: String, value: String) {
-        self.insert_until(key, value, None);
     }
 
     fn insert_until(
@@ -204,8 +213,58 @@ impl MemoryStore {
         }
     }
 
+    /// Writes `value` at `key` until the earlier of `ttl` from now and, for a replay
+    /// marker, the marker's expiry, as mppx's `Store.memory()` does. A store at its
+    /// [expiring capacity](Self::with_expiring_capacity) refuses a new expiring value.
+    fn set(
+        &self,
+        data: &mut MemoryData,
+        key: String,
+        value: &serde_json::Value,
+        ttl: Option<Duration>,
+    ) -> Result<(), StoreError> {
+        let raw =
+            serde_json::to_string(value).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let ttl_deadline = ttl
+            .map(|ttl| {
+                std::time::SystemTime::now()
+                    .checked_add(ttl)
+                    .ok_or_else(|| {
+                        StoreError::Internal("value lifetime exceeds clock range".into())
+                    })
+            })
+            .transpose()?;
+        // A marker that never expires (`NEVER_EXPIRES`, or an expiry past the clock's
+        // range) takes no expiry slot.
+        let marker_deadline = ReplayMarker::from_value(value)
+            .filter(|marker| marker.expires < NEVER_EXPIRES)
+            .and_then(|marker| {
+                std::time::UNIX_EPOCH.checked_add(Duration::from_millis(marker.expires))
+            });
+        let deadline = match (ttl_deadline, marker_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let already_expiring = matches!(data.values.get(&key), Some((_, Some(_))));
+        if deadline.is_some()
+            && !already_expiring
+            && data.expirations.len() >= self.expiring_capacity
+        {
+            return Err(StoreError::Internal(
+                "live replay reservation capacity reached".into(),
+            ));
+        }
+        data.insert_until(key, raw, deadline);
+        Ok(())
+    }
+
+    /// The data with expired values removed. A panic in an `update` function leaves the
+    /// data unchanged (writes happen after it returns), so a poisoned lock is still usable.
     fn lock(&self) -> std::sync::MutexGuard<'_, MemoryData> {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         data.expire(std::time::SystemTime::now());
         data
     }
@@ -230,18 +289,19 @@ impl Store for MemoryStore {
         })
     }
 
+    /// Drops the value at its expiry: the earlier of the `ttl` and, for a replay marker,
+    /// the marker's own expiry, as mppx's `Store.memory()` does.
     fn put(
         &self,
         key: &str,
         value: serde_json::Value,
+        options: PutOptions,
     ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-        let key = key.to_string();
-        let serialized =
-            serde_json::to_string(&value).map_err(|e| StoreError::Serialization(e.to_string()));
+        let key = key.to_owned();
         Box::pin(async move {
-            let serialized = serialized?;
-            self.lock().insert(key, serialized);
-            Ok(())
+            let ttl = validate_ttl(options)?;
+            let mut data = self.lock();
+            self.set(&mut data, key, &value, ttl)
         })
     }
 
@@ -252,106 +312,29 @@ impl Store for MemoryStore {
         self.lock().remove(key);
         Box::pin(async { Ok(()) })
     }
+}
 
-    fn compare_exchange(
-        &self,
-        key: &str,
-        expected: Option<serde_json::Value>,
-        value: Option<serde_json::Value>,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        let key = key.to_string();
+impl AtomicStore for MemoryStore {
+    /// Runs `f` once, under the store's lock, so updates never conflict. A replay
+    /// marker written by `f` (as [`try_claim`] writes) is dropped at its expiry, as
+    /// mppx's `Store.memory()` does.
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut UpdateFn<'a>,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut data = self.lock();
             let current = data
-                .get(&key)
+                .get(key)
                 .map(|raw| serde_json::from_str(raw))
                 .transpose()
                 .map_err(|e| StoreError::Serialization(e.to_string()))?;
-            if current != expected {
-                return Ok(false);
+            match f(current) {
+                Change::Noop { .. } => {}
+                Change::Delete { .. } => data.remove(key),
+                Change::Set { value, .. } => self.set(&mut data, key.to_owned(), &value, None)?,
             }
-            if let Some(value) = value {
-                let raw = serde_json::to_string(&value)
-                    .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                data.insert(key, raw);
-            } else {
-                data.remove(&key);
-            }
-            Ok(true)
-        })
-    }
-
-    fn put_if_absent(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        let key = key.to_string();
-        let serialized =
-            serde_json::to_string(&value).map_err(|e| StoreError::Serialization(e.to_string()));
-        Box::pin(async move {
-            let serialized = serialized?;
-            // Check-and-insert under one mutex guard.
-            let mut data = self.lock();
-            if data.contains_key(&key) {
-                return Ok(false);
-            }
-            data.insert(key, serialized);
-            Ok(true)
-        })
-    }
-
-    fn put_if_absent_with_ttl(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-        ttl: std::time::Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-        let key = key.to_owned();
-        Box::pin(async move {
-            let serialized = serde_json::to_string(&value)
-                .map_err(|e| StoreError::Serialization(e.to_string()))?;
-            let deadline = std::time::SystemTime::now()
-                .checked_add(ttl)
-                .ok_or_else(|| {
-                    StoreError::Internal("reservation lifetime exceeds clock range".into())
-                })?;
-            let mut data = self.lock();
-            if data.contains_key(&key) {
-                return Ok(false);
-            }
-            if data.expirations.len() >= self.expiring_capacity {
-                return Err(StoreError::Internal(
-                    "live replay reservation capacity reached".into(),
-                ));
-            }
-            data.insert_until(key, serialized, Some(deadline));
-            Ok(true)
-        })
-    }
-
-    fn put_with_ttl(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-        ttl: std::time::Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-        let key = key.to_owned();
-        Box::pin(async move {
-            validate_ttl(ttl)?;
-            let serialized = serde_json::to_string(&value)
-                .map_err(|e| StoreError::Serialization(e.to_string()))?;
-            let deadline = std::time::SystemTime::now()
-                .checked_add(ttl)
-                .ok_or_else(|| StoreError::Internal("value lifetime exceeds clock range".into()))?;
-            let mut data = self.lock();
-            let already_expiring = matches!(data.values.get(&key), Some((_, Some(_))));
-            if !already_expiring && data.expirations.len() >= self.expiring_capacity {
-                return Err(StoreError::Internal(
-                    "live replay reservation capacity reached".into(),
-                ));
-            }
-            data.insert_until(key, serialized, Some(deadline));
             Ok(())
         })
     }
@@ -362,8 +345,118 @@ impl Store for MemoryStore {
 /// File-system backed store. Each key is stored as a JSON file.
 ///
 /// Useful for development and simple deployments where a database is overkill.
+///
+/// Writes take an exclusive lock on `.mpp-store.lock` in the directory, so
+/// [`AtomicStoreExt::update`] is atomic across threads and processes sharing it. A value
+/// without an expiry is stored as its plain JSON, as before TTL support. A value put with
+/// a TTL, or a replay marker, is stored after a header holding its expiry,
+/// `{"expires": <Unix ms>, "type": "mppx:expiring"}`, and reads as missing once it
+/// expires. Only a file holding two JSON documents has a header, so no plain value is
+/// ever read as one.
 pub struct FileStore {
     dir: std::path::PathBuf,
+    /// This process's writers to [`dir`](Self::dir), shared by every handle on it.
+    writers: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+/// Name of the lock file [`FileStore`] takes for writes. Key files end in `.json`, so
+/// no key maps to it.
+const FILE_STORE_LOCK: &str = ".mpp-store.lock";
+
+/// The mutex serializing this process's [`FileStore`] writers to `dir`. On some
+/// platforms (Solaris) `File::lock` is a record lock held by the whole process, which
+/// doesn't exclude the process's other threads. Each directory has its own, so a
+/// contended directory never holds up writes to another.
+fn file_store_writers(dir: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type Writers =
+        std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>;
+    static WRITERS: std::sync::OnceLock<std::sync::Mutex<Writers>> = std::sync::OnceLock::new();
+    WRITERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(dir.to_path_buf())
+        .or_default()
+        .clone()
+}
+
+/// The contents of a [`FileStore`] key file.
+struct FileRecord {
+    value: serde_json::Value,
+    /// When the value expires, in Unix milliseconds; `None` for a file without a header.
+    expires: Option<f64>,
+}
+
+impl FileRecord {
+    /// The record for `value`, expiring at the earlier of `ttl_expires` and, for a replay
+    /// marker, the marker's own expiry, as [`MemoryStore`] drops values.
+    fn new(value: serde_json::Value, ttl_expires: Option<u64>) -> Self {
+        let marker_expires = ReplayMarker::from_value(&value).map(|marker| marker.expires);
+        let expires = match (ttl_expires, marker_expires) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            value,
+            expires: expires.map(|expires| expires as f64),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        self.expires
+            .is_none_or(|expires| expires > atomic::now_ms())
+    }
+
+    /// Parses a key file: one JSON document is a plain value; two are a header and a value.
+    fn parse(raw: &str) -> Result<Self, StoreError> {
+        let invalid = |message: &str| StoreError::Serialization(message.to_owned());
+        let mut documents =
+            serde_json::Deserializer::from_str(raw).into_iter::<serde_json::Value>();
+        let mut next = || {
+            documents
+                .next()
+                .transpose()
+                .map_err(|e| StoreError::Serialization(e.to_string()))
+        };
+        let first = next()?.ok_or_else(|| invalid("empty store file"))?;
+        let Some(value) = next()? else {
+            return Ok(Self {
+                value: first,
+                expires: None,
+            });
+        };
+        if next()?.is_some() {
+            return Err(invalid("store file holds more than a header and a value"));
+        }
+        let expires = first
+            .as_object()
+            .filter(|header| {
+                header.get("type").and_then(serde_json::Value::as_str) == Some("mppx:expiring")
+            })
+            .and_then(|header| header.get("expires")?.as_f64())
+            .ok_or_else(|| invalid("store file has an invalid header"))?;
+        Ok(Self {
+            value,
+            expires: Some(expires),
+        })
+    }
+
+    /// The file contents for this record. Fails for a value that would not read back,
+    /// such as one nested past serde_json's recursion limit.
+    fn serialize(&self) -> Result<String, StoreError> {
+        let value = serde_json::to_string_pretty(&self.value)
+            .map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let contents = match self.expires {
+            None => value,
+            Some(expires) => {
+                let header =
+                    serde_json::json!({"expires": expires as u64, "type": "mppx:expiring"});
+                format!("{header}\n{value}")
+            }
+        };
+        Self::parse(&contents)?;
+        Ok(contents)
+    }
 }
 
 impl FileStore {
@@ -374,7 +467,10 @@ impl FileStore {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)
             .map_err(|e| StoreError::Internal(format!("Failed to create store dir: {}", e)))?;
-        Ok(Self { dir })
+        // Handles opened through different paths to one directory share its writers.
+        let writers =
+            file_store_writers(&std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()));
+        Ok(Self { dir, writers })
     }
 
     fn key_path(&self, key: &str) -> std::path::PathBuf {
@@ -402,6 +498,108 @@ impl FileStore {
             TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ))
     }
+
+    /// Runs `f` holding the directory's exclusive write lock, released when `f` returns
+    /// (or the process exits). Keep `f` to a few metadata operations: other writers wait.
+    fn locked<T>(&self, f: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
+        let _writers = self
+            .writers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = self.dir.join(FILE_STORE_LOCK);
+        // Open for writing where permitted: NFS emulates the lock with a POSIX write lock,
+        // which needs a writable descriptor. A lock file another user created opens
+        // read-only, which local file systems accept, so shared directories keep working.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => std::fs::File::open(&path),
+                _ => Err(e),
+            })
+            .map_err(|e| StoreError::Internal(format!("Failed to open store lock: {e}")))?;
+        lock.lock()
+            .map_err(|e| StoreError::Internal(format!("Failed to lock store: {e}")))?;
+        let result = f();
+        let _ = lock.unlock();
+        result
+    }
+
+    /// The record at `path`, expired or not.
+    fn read_record(path: &std::path::Path) -> Result<Option<FileRecord>, StoreError> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => FileRecord::parse(&raw).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::Internal(e.to_string())),
+        }
+    }
+
+    /// The live value at `path`: `None` when missing or expired.
+    fn read_live(path: &std::path::Path) -> Result<Option<serde_json::Value>, StoreError> {
+        Ok(Self::read_record(path)?
+            .filter(FileRecord::is_live)
+            .map(|record| record.value))
+    }
+
+    /// Writes `contents` to a new temp file beside `path`, flushes it to disk and returns the
+    /// temp file's path.
+    fn stage(path: &std::path::Path, contents: &str) -> Result<std::path::PathBuf, StoreError> {
+        let tmp_path = Self::tmp_path(path);
+        let result = (|| {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(contents.as_bytes())?;
+            // Flush before the file is linked or renamed into place, so a crash cannot
+            // leave the key pointing at an empty or partial record.
+            f.sync_all()?;
+            Ok::<(), std::io::Error>(())
+        })();
+        match result {
+            Ok(()) => Ok(tmp_path),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(StoreError::Internal(e.to_string()))
+            }
+        }
+    }
+
+    /// Renames the staged file over `path`. Readers see either the old or the new value,
+    /// never a truncated one, and a failed write leaves the old value in place.
+    fn replace(staged: &std::path::Path, path: &std::path::Path) -> Result<(), StoreError> {
+        std::fs::rename(staged, path).map_err(|e| {
+            let _ = std::fs::remove_file(staged);
+            StoreError::Internal(e.to_string())
+        })
+    }
+
+    /// Hard-links the staged file at `path` unless a file is there, then removes the
+    /// staged file. Returns `false` when the key is taken, also by a writer that predates
+    /// the lock. The key path never points at a partially written file.
+    fn link(staged: &std::path::Path, path: &std::path::Path) -> Result<bool, StoreError> {
+        let result = std::fs::hard_link(staged, path);
+        let _ = std::fs::remove_file(staged);
+        match result {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(StoreError::Internal(e.to_string())),
+        }
+    }
+
+    fn remove(path: &std::path::Path) -> Result<(), StoreError> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Internal(e.to_string())),
+        }
+    }
+}
+
+/// Unix milliseconds `ttl` from now for an expiring record, rounded up so the value lives
+/// at least `ttl`.
+fn expires_after(ttl: Duration) -> u64 {
+    // The cast saturates for a `ttl` past the clock's range.
+    (atomic::now_ms() + ttl.as_secs_f64() * 1000.0).ceil() as u64
 }
 
 impl Store for FileStore {
@@ -411,38 +609,35 @@ impl Store for FileStore {
     ) -> Pin<Box<dyn Future<Output = Result<Option<serde_json::Value>, StoreError>> + Send + '_>>
     {
         let path = self.key_path(key);
-        Box::pin(async move {
-            match std::fs::read_to_string(&path) {
-                Ok(raw) => {
-                    let value = serde_json::from_str(&raw)
-                        .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                    Ok(Some(value))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(StoreError::Internal(e.to_string())),
-            }
-        })
+        Box::pin(async move { Self::read_live(&path) })
     }
 
+    /// Stores a value with a `ttl`, or a replay marker, after a header holding its
+    /// expiry, and any other value as its plain JSON. The file is written before taking
+    /// the lock; a `ttl` that ran out while waiting for the lock is counted again from
+    /// then, so the value never starts out expired.
     fn put(
         &self,
         key: &str,
         value: serde_json::Value,
+        options: PutOptions,
     ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
         let path = self.key_path(key);
-        let tmp_path = Self::tmp_path(&path);
         Box::pin(async move {
-            let serialized = serde_json::to_string_pretty(&value)
-                .map_err(|e| StoreError::Serialization(e.to_string()))?;
-            // Write the full value to a private temp file, then rename it over the key
-            // path. Readers see either the old or the new value, never a truncated one,
-            // and a failed write leaves the old value in place.
-            let result = std::fs::write(&tmp_path, serialized)
-                .and_then(|()| std::fs::rename(&tmp_path, &path));
-            if result.is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-            result.map_err(|e| StoreError::Internal(e.to_string()))
+            let ttl = validate_ttl(options)?;
+            let record = FileRecord::new(value, ttl.map(expires_after));
+            let staged = Self::stage(&path, &record.serialize()?)?;
+            let result = self.locked(|| {
+                if ttl.is_none() || record.is_live() {
+                    return Self::replace(&staged, &path);
+                }
+                let fresh = FileRecord::new(record.value.clone(), ttl.map(expires_after));
+                let restaged = Self::stage(&path, &fresh.serialize()?)?;
+                Self::replace(&restaged, &path)
+            });
+            // Gone after a successful rename; left behind by a failed or repeated one.
+            let _ = std::fs::remove_file(&staged);
+            result
         })
     }
 
@@ -451,40 +646,49 @@ impl Store for FileStore {
         key: &str,
     ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
         let path = self.key_path(key);
-        Box::pin(async move {
-            match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(StoreError::Internal(e.to_string())),
-            }
-        })
+        Box::pin(async move { self.locked(|| Self::remove(&path)) })
     }
+}
 
-    fn put_if_absent(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
+impl AtomicStore for FileStore {
+    /// Runs `f` holding the directory's write lock, so updates never conflict. When the
+    /// value `f` saw expires while it runs, `f` runs again on the key as it is then, so
+    /// no reader sees an expired value come back.
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut UpdateFn<'a>,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
         let path = self.key_path(key);
-        let tmp_path = Self::tmp_path(&path);
         Box::pin(async move {
-            let serialized = serde_json::to_string_pretty(&value)
-                .map_err(|e| StoreError::Serialization(e.to_string()))?;
-            // Write the full value to a private temp file, then hard-link it into place.
-            // The link fails with `AlreadyExists` if the key is taken, and the key path
-            // never points at a partially written file, so a failed or interrupted write
-            // cannot poison the key.
-            let result = (|| {
-                let mut f = std::fs::File::create(&tmp_path)?;
-                f.write_all(serialized.as_bytes())?;
-                f.sync_all()?;
-                std::fs::hard_link(&tmp_path, &path)
-            })();
-            let _ = std::fs::remove_file(&tmp_path);
-            match result {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(StoreError::Internal(e.to_string())),
+            loop {
+                let done = self.locked(|| {
+                    let existing = Self::read_record(&path)?;
+                    let live = existing.as_ref().filter(|record| record.is_live());
+                    let read_expires = live.and_then(|record| record.expires);
+                    let change = f(live.map(|record| record.value.clone()));
+                    if read_expires.is_some_and(|expires| expires <= atomic::now_ms()) {
+                        return Ok(false);
+                    }
+                    match change {
+                        Change::Noop { .. } => Ok(true),
+                        Change::Delete { .. } => Self::remove(&path).map(|()| true),
+                        Change::Set { value, .. } => {
+                            let record = FileRecord::new(value, None);
+                            let staged = Self::stage(&path, &record.serialize()?)?;
+                            if existing.is_some() {
+                                Self::replace(&staged, &path).map(|()| true)
+                            } else {
+                                // Linked rather than renamed, so a key that a writer predating
+                                // the lock created meanwhile isn't replaced: read it again.
+                                Self::link(&staged, &path)
+                            }
+                        }
+                    }
+                })?;
+                if done {
+                    return Ok(());
+                }
             }
         })
     }
@@ -492,15 +696,15 @@ impl Store for FileStore {
 
 // ==================== ChannelStoreAdapter ====================
 
-/// Adapter that implements `ChannelStore` using a generic `Store` backend.
+/// Adapter that implements `ChannelStore` on an [`AtomicStore`].
 ///
-/// Local locks reduce contention; correctness requires backend-native
-/// [`Store::compare_exchange`]. Unsupported stores (including `FileStore`) fail
-/// closed on updates. A conflict returns an error before authorizing delivery;
-/// the caller may retry its operation against fresh state.
+/// Local locks reduce contention; each update commits with
+/// [`AtomicStoreExt::update`], only if the channel still holds the state the
+/// updater saw. A conflict returns an error before authorizing delivery; the
+/// caller may retry its operation against fresh state.
 #[cfg(all(feature = "server", feature = "tempo"))]
 pub struct ChannelStoreAdapter {
-    store: std::sync::Arc<dyn Store>,
+    store: std::sync::Arc<dyn AtomicStore>,
     prefix: String,
     channel_locks:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
@@ -509,7 +713,7 @@ pub struct ChannelStoreAdapter {
 #[cfg(all(feature = "server", feature = "tempo"))]
 impl ChannelStoreAdapter {
     /// Create a new adapter with the given store and key prefix.
-    pub fn new(store: std::sync::Arc<dyn Store>, prefix: impl Into<String>) -> Self {
+    pub fn new(store: std::sync::Arc<dyn AtomicStore>, prefix: impl Into<String>) -> Self {
         Self {
             store,
             prefix: prefix.into(),
@@ -545,7 +749,7 @@ impl crate::protocol::methods::tempo::session_method::ChannelStore for ChannelSt
         Box::pin(async move {
             let key = format!("{}:atomic-probe", self.prefix);
             self.store
-                .compare_exchange(&key, None, None)
+                .update(&key, |_| Change::noop(()))
                 .await
                 .map_err(|e| crate::protocol::traits::VerificationError::internal(e.to_string()))?;
             Ok(())
@@ -636,9 +840,18 @@ impl crate::protocol::methods::tempo::session_method::ChannelStore for ChannelSt
                 .map(serde_json::to_value)
                 .transpose()
                 .map_err(|e| crate::protocol::traits::VerificationError::internal(e.to_string()))?;
+            // Commit only if the channel still holds the state the updater saw.
             let committed = self
                 .store
-                .compare_exchange(&key, current_value, value)
+                .update(&key, move |stored| {
+                    if stored != current_value {
+                        return Change::noop(false);
+                    }
+                    match &value {
+                        Some(value) => Change::set(value.clone(), true),
+                        None => Change::delete(true),
+                    }
+                })
                 .await
                 .map_err(|e| crate::protocol::traits::VerificationError::internal(e.to_string()))?;
             if !committed {
@@ -664,24 +877,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ttl_reservations_expire_without_evicting_live_or_permanent_entries() {
+    async fn ttl_values_expire_without_evicting_live_or_permanent_entries() {
         use std::time::{Duration, SystemTime};
         let store = MemoryStore::with_expiring_capacity(2);
-        store.put("permanent", serde_json::json!(1)).await.unwrap();
-        assert!(store
-            .put_if_absent_with_ttl("soon", serde_json::json!(true), Duration::from_secs(10))
+        let ttl = |secs| PutOptions::with_ttl(Duration::from_secs(secs));
+        store
+            .put("permanent", serde_json::json!(1), PutOptions::default())
             .await
-            .unwrap());
-        assert!(store
-            .put_if_absent_with_ttl("live", serde_json::json!(true), Duration::from_secs(100))
+            .unwrap();
+        store
+            .put("soon", serde_json::json!(true), ttl(10))
             .await
-            .unwrap());
+            .unwrap();
+        store
+            .put("live", serde_json::json!(true), ttl(100))
+            .await
+            .unwrap();
         assert!(store
-            .put_if_absent_with_ttl("overflow", serde_json::json!(true), Duration::from_secs(10))
+            .put("overflow", serde_json::json!(true), ttl(10))
             .await
             .is_err());
-        assert!(!store
-            .put_if_absent_with_ttl("live", serde_json::json!(false), Duration::ZERO)
+        // A claim that never expires takes no expiry slot.
+        assert!(try_claim(&store, "forever", NEVER_EXPIRES, None)
             .await
             .unwrap());
         store
@@ -698,10 +915,11 @@ mod tests {
             store.get("permanent").await.unwrap(),
             Some(serde_json::json!(1))
         );
-        assert!(store
-            .put_if_absent_with_ttl("new", serde_json::json!(true), Duration::from_secs(10))
+        assert!(store.get("forever").await.unwrap().is_some());
+        store
+            .put("new", serde_json::json!(true), ttl(10))
             .await
-            .unwrap());
+            .unwrap();
     }
 
     #[tokio::test]
@@ -710,12 +928,20 @@ mod tests {
         let store = MemoryStore::new();
         for key in ["replaced", "deleted"] {
             store
-                .put_if_absent_with_ttl(key, serde_json::json!(true), Duration::from_secs(10))
+                .put(
+                    key,
+                    serde_json::json!(true),
+                    PutOptions::with_ttl(Duration::from_secs(10)),
+                )
                 .await
                 .unwrap();
         }
         store
-            .put("replaced", serde_json::json!("persistent"))
+            .put(
+                "replaced",
+                serde_json::json!("persistent"),
+                PutOptions::default(),
+            )
             .await
             .unwrap();
         store.delete("deleted").await.unwrap();
@@ -726,21 +952,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ttl_reservation_is_atomic_and_reclaims_all_expired_keys() {
+    async fn claims_are_atomic_and_expired_claims_are_reclaimed() {
         use std::time::{Duration, SystemTime};
         let store = std::sync::Arc::new(MemoryStore::new());
+        let expires = atomic::now_ms() as u64 + 10_000;
         let mut tasks = Vec::new();
         for _ in 0..32 {
             let store = store.clone();
             tasks.push(tokio::spawn(async move {
-                store
-                    .put_if_absent_with_ttl(
-                        "same",
-                        serde_json::json!(true),
-                        Duration::from_secs(10),
-                    )
-                    .await
-                    .unwrap()
+                try_claim(&*store, "same", expires, None).await.unwrap()
             }));
         }
         let mut successes = 0;
@@ -749,14 +969,9 @@ mod tests {
         }
         assert_eq!(successes, 1);
         for i in 0..1000 {
-            store
-                .put_if_absent_with_ttl(
-                    &format!("proof-{i}"),
-                    serde_json::json!(true),
-                    Duration::from_secs(10),
-                )
+            assert!(try_claim(&*store, &format!("proof-{i}"), expires, None)
                 .await
-                .unwrap();
+                .unwrap());
         }
         let mut data = store.data.lock().unwrap();
         data.expire(SystemTime::now() + Duration::from_secs(20));
@@ -765,27 +980,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_with_ttl_expires_and_a_later_put_replaces_the_expiry() {
+    async fn put_with_a_ttl_expires_and_a_later_put_replaces_the_expiry() {
         use std::time::{Duration, SystemTime};
         let store = MemoryStore::new();
         store
-            .put_with_ttl("k", serde_json::json!({"n": 1}), Duration::from_secs(10))
+            .put(
+                "k",
+                serde_json::json!({"n": 1}),
+                PutOptions::with_ttl(Duration::from_secs(10)),
+            )
             .await
             .unwrap();
         store
-            .put_with_ttl("replaced", serde_json::json!(1), Duration::from_secs(10))
+            .put(
+                "replaced",
+                serde_json::json!(1),
+                PutOptions::with_ttl(Duration::from_secs(10)),
+            )
             .await
             .unwrap();
-        store.put("replaced", serde_json::json!(2)).await.unwrap();
+        store
+            .put("replaced", serde_json::json!(2), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(
             store.get("k").await.unwrap(),
             Some(serde_json::json!({"n": 1}))
         );
-        // A live value blocks an insert; an expired one does not.
-        assert!(!store
-            .put_if_absent("k", serde_json::json!(2))
-            .await
-            .unwrap());
+        // A live value blocks a claim; an expired one does not.
+        let expires = atomic::now_ms() as u64 + 60_000;
+        assert!(!try_claim(&store, "k", expires, None).await.unwrap());
         store
             .data
             .lock()
@@ -796,17 +1020,18 @@ mod tests {
             store.get("replaced").await.unwrap(),
             Some(serde_json::json!(2))
         );
-        assert!(store
-            .put_if_absent("k", serde_json::json!(2))
-            .await
-            .unwrap());
+        assert!(try_claim(&store, "k", expires, None).await.unwrap());
     }
 
     #[tokio::test]
-    async fn put_with_ttl_rejects_a_zero_ttl() {
+    async fn put_rejects_a_zero_ttl() {
         let store = MemoryStore::new();
         let error = store
-            .put_with_ttl("k", serde_json::json!(1), std::time::Duration::ZERO)
+            .put(
+                "k",
+                serde_json::json!(1),
+                PutOptions::with_ttl(std::time::Duration::ZERO),
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("`ttl` must be"), "{error}");
@@ -814,18 +1039,279 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_with_ttl_keeps_the_value_on_stores_without_ttl_support() {
-        let dir = std::env::temp_dir().join(format!("mpp-put-ttl-{}", std::process::id()));
-        let store = FileStore::new(&dir).unwrap();
+    async fn memory_store_put_of_a_replay_marker_drops_it_at_its_expiry() {
+        let store = MemoryStore::new();
+        let expires = atomic::now_ms() as u64 + 50;
+        let marker = ReplayMarker::new(expires, None).to_value();
         store
-            .put_with_ttl(
-                "k",
-                serde_json::json!(1),
-                std::time::Duration::from_millis(1),
+            .put("marker", marker.clone(), PutOptions::default())
+            .await
+            .unwrap();
+        // The earlier of the TTL and the marker's expiry wins.
+        store
+            .put(
+                "marker-ttl",
+                marker.clone(),
+                PutOptions::with_ttl(std::time::Duration::from_secs(60)),
             )
             .await
             .unwrap();
+        assert_eq!(store.get("marker").await.unwrap(), Some(marker));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(store.get("marker").await.unwrap(), None);
+        assert_eq!(store.get("marker-ttl").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn memory_store_survives_a_panicking_update() {
+        let store = std::sync::Arc::new(MemoryStore::new());
+        let panicking = store.clone();
+        let result = tokio::spawn(async move {
+            panicking
+                .update("k", |_| -> Change<serde_json::Value> { panic!("boom") })
+                .await
+        })
+        .await;
+        assert!(result.is_err());
+        store
+            .put("k", serde_json::json!(1), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(store.get("k").await.unwrap(), Some(serde_json::json!(1)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_store_writes_with_a_read_only_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_dir("mpp-file-ro-lock");
+        let store = FileStore::new(&dir).unwrap();
+        // Another user's lock file: readable, not writable.
+        let lock = dir.join(FILE_STORE_LOCK);
+        std::fs::write(&lock, "").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+        store
+            .put("k", serde_json::json!(1), PutOptions::default())
+            .await
+            .unwrap();
+        let expires = atomic::now_ms() as u64 + 60_000;
+        assert!(try_claim(&store, "n", expires, None).await.unwrap());
+        assert_eq!(store.get("k").await.unwrap(), Some(serde_json::json!(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_store_ttl_value_never_starts_out_expired_after_waiting_for_the_lock() {
+        let dir = fresh_dir("mpp-file-lock-wait");
+        let store = FileStore::new(&dir).unwrap();
+        // Another writer holds the lock for longer than the value's TTL.
+        let (held, wait) = std::sync::mpsc::channel();
+        let lock_path = dir.join(FILE_STORE_LOCK);
+        let holder = std::thread::spawn(move || {
+            let lock = std::fs::File::create(lock_path).unwrap();
+            lock.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            lock.unlock().unwrap();
+        });
+        wait.recv().unwrap();
+        store
+            .put(
+                "nonce",
+                serde_json::json!(true),
+                PutOptions::with_ttl(std::time::Duration::from_millis(200)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get("nonce").await.unwrap(),
+            Some(serde_json::json!(true)),
+            "a value must not start out expired"
+        );
+        holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_conflict_has_mppx_message() {
+        let error = atomic::update_conflict("SQL store", "k", 32);
+        assert!(matches!(
+            error,
+            StoreError::UpdateConflict { attempts: 32, .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "SQL store update of \"k\" conflicted 32 times."
+        );
+    }
+
+    /// A new directory for one test, never one an earlier run (or another user) left.
+    fn fresh_dir(name: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "{name}-{}-{}-{}",
+            std::process::id(),
+            atomic::now_ms() as u64,
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn file_store_writes_expiring_values_after_a_header_and_reads_plain_files() {
+        let dir = fresh_dir("mpp-file-expiring");
+        let store = FileStore::new(&dir).unwrap();
+
+        // A file written before TTL support (or by hand) reads as written, even one
+        // shaped like mppx's expiring record.
+        std::fs::write(dir.join("legacy.json"), r#"{"n": 1}"#).unwrap();
+        assert_eq!(
+            store.get("legacy").await.unwrap(),
+            Some(serde_json::json!({"n": 1}))
+        );
+        let shaped = serde_json::json!({"expires": 1, "type": "mppx:expiring", "value": 3});
+        std::fs::write(dir.join("shaped-legacy.json"), shaped.to_string()).unwrap();
+        assert_eq!(
+            store.get("shaped-legacy").await.unwrap(),
+            Some(shaped.clone())
+        );
+        let expires = atomic::now_ms() as u64 + 60_000;
+        assert!(!try_claim(&store, "shaped-legacy", expires, None)
+            .await
+            .unwrap());
+
+        // A plain value of that shape is written and read back as is.
+        store
+            .put("shaped", shaped.clone(), PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(store.get("shaped").await.unwrap(), Some(shaped.clone()));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("shaped.json"))
+                .unwrap()
+                .parse::<serde_json::Value>()
+                .unwrap(),
+            shaped
+        );
+
+        // A put with a TTL writes a header with the expiry, then the value.
+        store
+            .put(
+                "k",
+                serde_json::json!(1),
+                PutOptions::with_ttl(std::time::Duration::from_secs(60)),
+            )
+            .await
+            .unwrap();
+        let raw = std::fs::read_to_string(dir.join("k.json")).unwrap();
+        let (header, value) = raw.split_once('\n').unwrap();
+        let header: serde_json::Value = serde_json::from_str(header).unwrap();
+        assert_eq!(header["type"], "mppx:expiring");
+        assert!(header["expires"].as_f64().unwrap() > atomic::now_ms());
+        assert_eq!(value.trim(), "1");
+        assert_eq!(store.get("k").await.unwrap(), Some(serde_json::json!(1)));
+
+        // A record that expired reads as missing, and a claim replaces it.
+        std::fs::write(
+            dir.join("old.json"),
+            "{\"expires\": 1, \"type\": \"mppx:expiring\"}\ntrue",
+        )
+        .unwrap();
+        assert_eq!(store.get("old").await.unwrap(), None);
+        assert!(try_claim(&store, "old", expires, None).await.unwrap());
+        assert_eq!(
+            store.get("old").await.unwrap(),
+            Some(ReplayMarker::new(expires, None).to_value())
+        );
+
+        // A file that can't be read holds its key: a claim fails rather than replace it.
+        std::fs::write(dir.join("corrupt.json"), "{").unwrap();
+        assert!(store.get("corrupt").await.is_err());
+        assert!(try_claim(&store, "corrupt", expires, None).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("corrupt.json")).unwrap(),
+            "{"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_store_reads_back_deeply_nested_values_put_with_a_ttl() {
+        let dir = fresh_dir("mpp-file-nested");
+        let store = FileStore::new(&dir).unwrap();
+        // 127 levels: the deepest value serde_json parses.
+        let raw = format!("{}1{}", "[".repeat(126), "]".repeat(126));
+        let nested: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        store
+            .put(
+                "nested",
+                nested.clone(),
+                PutOptions::with_ttl(std::time::Duration::from_secs(60)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get("nested").await.unwrap(), Some(nested));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_store_drops_a_replay_marker_at_its_expiry() {
+        let dir = fresh_dir("mpp-file-marker");
+        let store = FileStore::new(&dir).unwrap();
+        let expires = atomic::now_ms() as u64 + 150;
+        assert!(try_claim(&store, "claim", expires, Some("a"))
+            .await
+            .unwrap());
+        assert!(store.get("claim").await.unwrap().is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_eq!(store.get("claim").await.unwrap(), None);
+        assert!(try_claim(&store, "claim", expires + 60_000, None)
+            .await
+            .unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replay keys written by released versions' `put_if_absent` (a plain `true`, or any
+    /// other value that isn't a replay marker) count as claimed forever.
+    async fn assert_legacy_replay_records_block<S: AtomicStore>(store: &S) {
+        let expires = atomic::now_ms() as u64 + 60_000;
+        for (key, value) in [
+            ("legacy-true", serde_json::json!(true)),
+            (
+                "legacy-object",
+                serde_json::json!({"challengeId": "c", "expires": 1}),
+            ),
+        ] {
+            store
+                .put(key, value.clone(), PutOptions::default())
+                .await
+                .unwrap();
+            assert!(
+                !try_claim(store, key, expires, None).await.unwrap(),
+                "{key} must stay claimed"
+            );
+            release_claim(store, key, "anyone").await.unwrap();
+            assert_eq!(store.get(key).await.unwrap(), Some(value));
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_store_legacy_replay_records_block_claims() {
+        assert_legacy_replay_records_block(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn file_store_legacy_replay_records_block_claims() {
+        let dir = fresh_dir("mpp-file-legacy");
+        let store = FileStore::new(&dir).unwrap();
+        assert_legacy_replay_records_block(&store).await;
+        // A file exactly as mpp-rs 0.26's `put_if_absent` wrote it (pretty JSON).
+        std::fs::write(dir.join("mpp_charge_0xabc.json"), "true").unwrap();
+        let expires = atomic::now_ms() as u64 + 60_000;
+        assert!(!try_claim(&store, "mpp:charge:0xabc", expires, None)
+            .await
+            .unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -838,7 +1324,10 @@ mod tests {
 
         // Put and get
         let value = serde_json::json!({"name": "alice", "balance": 100});
-        store.put("user:1", value.clone()).await.unwrap();
+        store
+            .put("user:1", value.clone(), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(store.get("user:1").await.unwrap(), Some(value));
 
         // Delete
@@ -850,29 +1339,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_store_put_if_absent() {
-        let store = MemoryStore::new();
-
-        // First reservation succeeds.
-        assert!(store
-            .put_if_absent("k", serde_json::json!(true))
-            .await
-            .unwrap());
-        assert_eq!(store.get("k").await.unwrap(), Some(serde_json::json!(true)));
-
-        // Second reservation of the same key fails and does not overwrite.
-        assert!(!store
-            .put_if_absent("k", serde_json::json!("other"))
-            .await
-            .unwrap());
-        assert_eq!(store.get("k").await.unwrap(), Some(serde_json::json!(true)));
-    }
-
-    #[tokio::test]
     async fn memory_store_overwrite() {
         let store = MemoryStore::new();
-        store.put("k", serde_json::json!("first")).await.unwrap();
-        store.put("k", serde_json::json!("second")).await.unwrap();
+        store
+            .put("k", serde_json::json!("first"), PutOptions::default())
+            .await
+            .unwrap();
+        store
+            .put("k", serde_json::json!("second"), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(
             store.get("k").await.unwrap(),
             Some(serde_json::json!("second"))
@@ -890,7 +1366,10 @@ mod tests {
 
         // Put and get
         let value = serde_json::json!({"name": "bob", "items": [1, 2, 3]});
-        store.put("data:1", value.clone()).await.unwrap();
+        store
+            .put("data:1", value.clone(), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(store.get("data:1").await.unwrap(), Some(value));
 
         // Delete
@@ -905,139 +1384,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_put_if_absent_fails_closed() {
-        // Inherited default must refuse rather than silently race.
-        struct MinimalStore;
-        impl Store for MinimalStore {
-            fn get(
-                &self,
-                _key: &str,
-            ) -> Pin<
-                Box<dyn Future<Output = Result<Option<serde_json::Value>, StoreError>> + Send + '_>,
-            > {
-                Box::pin(async { Ok(None) })
-            }
-            fn put(
-                &self,
-                _key: &str,
-                _value: serde_json::Value,
-            ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn delete(
-                &self,
-                _key: &str,
-            ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-                Box::pin(async { Ok(()) })
-            }
-        }
-
-        let err = MinimalStore
-            .put_if_absent("k", serde_json::json!(true))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, StoreError::AtomicUnsupported));
-    }
-
-    #[tokio::test]
-    async fn memory_store_put_if_absent_sequential() {
-        let store = MemoryStore::new();
-        assert!(store
-            .put_if_absent("k", serde_json::json!("first"))
-            .await
-            .unwrap());
-        assert!(!store
-            .put_if_absent("k", serde_json::json!("second"))
-            .await
-            .unwrap());
-        assert_eq!(
-            store.get("k").await.unwrap(),
-            Some(serde_json::json!("first"))
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn memory_store_put_if_absent_concurrent_exactly_one_wins() {
-        let store = std::sync::Arc::new(MemoryStore::new());
-        let start = std::sync::Arc::new(tokio::sync::Barrier::new(16));
-        let mut handles = Vec::new();
-        for i in 0..16 {
-            let store = store.clone();
-            let start = start.clone();
-            handles.push(tokio::spawn(async move {
-                start.wait().await;
-                store
-                    .put_if_absent("k", serde_json::json!(i))
-                    .await
-                    .unwrap()
-            }));
-        }
-        let mut winners = 0;
-        for h in handles {
-            if h.await.unwrap() {
-                winners += 1;
-            }
-        }
-        assert_eq!(winners, 1, "exactly one put_if_absent must win");
-        assert!(store.get("k").await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn file_store_put_if_absent_sequential() {
-        let tmp =
-            std::env::temp_dir().join(format!("mpp_file_store_pia_seq_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let store = FileStore::new(&tmp).unwrap();
-        assert!(store
-            .put_if_absent("k", serde_json::json!("first"))
-            .await
-            .unwrap());
-        assert!(!store
-            .put_if_absent("k", serde_json::json!("second"))
-            .await
-            .unwrap());
-        assert_eq!(
-            store.get("k").await.unwrap(),
-            Some(serde_json::json!("first"))
-        );
-        let files: Vec<_> = std::fs::read_dir(&tmp)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(files, ["k.json"], "temp files must not be left behind");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn file_store_put_if_absent_concurrent_exactly_one_wins() {
-        let tmp =
-            std::env::temp_dir().join(format!("mpp_file_store_pia_conc_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let store = std::sync::Arc::new(FileStore::new(&tmp).unwrap());
-        let start = std::sync::Arc::new(tokio::sync::Barrier::new(16));
-        let mut handles = Vec::new();
-        for i in 0..16 {
-            let store = store.clone();
-            let start = start.clone();
-            handles.push(tokio::spawn(async move {
-                start.wait().await;
-                store
-                    .put_if_absent("k", serde_json::json!(i))
-                    .await
-                    .unwrap()
-            }));
-        }
-        let mut winners = 0;
-        for h in handles {
-            if h.await.unwrap() {
-                winners += 1;
-            }
-        }
-        assert_eq!(winners, 1, "exactly one put_if_absent must win");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
     async fn file_store_overwrite() {
         let tmp = std::env::temp_dir().join(format!(
             "mpp_file_store_overwrite_test_{}",
@@ -1046,8 +1392,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let store = FileStore::new(&tmp).unwrap();
 
-        store.put("k", serde_json::json!("first")).await.unwrap();
-        store.put("k", serde_json::json!("second")).await.unwrap();
+        store
+            .put("k", serde_json::json!("first"), PutOptions::default())
+            .await
+            .unwrap();
+        store
+            .put("k", serde_json::json!("second"), PutOptions::default())
+            .await
+            .unwrap();
         assert_eq!(
             store.get("k").await.unwrap(),
             Some(serde_json::json!("second"))
@@ -1067,7 +1419,10 @@ mod tests {
             serde_json::json!("a".repeat(256 * 1024)),
             serde_json::json!("b".repeat(128 * 1024)),
         ];
-        store.put("k", values[0].clone()).await.unwrap();
+        store
+            .put("k", values[0].clone(), PutOptions::default())
+            .await
+            .unwrap();
 
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut readers = Vec::new();
@@ -1090,7 +1445,10 @@ mod tests {
         }
 
         for i in 0..100 {
-            store.put("k", values[i % 2].clone()).await.unwrap();
+            store
+                .put("k", values[i % 2].clone(), PutOptions::default())
+                .await
+                .unwrap();
         }
         done.store(true, Ordering::Relaxed);
         for reader in readers {
@@ -1100,6 +1458,7 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&tmp)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != FILE_STORE_LOCK)
             .collect();
         assert_eq!(files, ["k.json"], "temp files must not be left behind");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1143,25 +1502,17 @@ mod adapter_tests {
             })
         }
 
-        fn compare_exchange(
-            &self,
-            key: &str,
-            expected: Option<serde_json::Value>,
-            value: Option<serde_json::Value>,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            self.inner.compare_exchange(key, expected, value)
-        }
-
         fn put(
             &self,
             key: &str,
             value: serde_json::Value,
+            options: PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             let key = key.to_string();
             let delay = self.delay;
             Box::pin(async move {
                 tokio::time::sleep(delay).await;
-                self.inner.put(&key, value).await
+                self.inner.put(&key, value, options).await
             })
         }
 
@@ -1175,6 +1526,16 @@ mod adapter_tests {
                 tokio::time::sleep(delay).await;
                 self.inner.delete(&key).await
             })
+        }
+    }
+
+    impl AtomicStore for SlowMemoryStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut UpdateFn<'a>,
+        ) -> BoxFuture<'a, Result<(), StoreError>> {
+            self.inner.update_raw(key, f)
         }
     }
 
@@ -1200,8 +1561,9 @@ mod adapter_tests {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.inner.put(key, value)
+            self.inner.put(key, value, options)
         }
         fn delete(
             &self,
@@ -1209,13 +1571,15 @@ mod adapter_tests {
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             self.inner.delete(key)
         }
-        fn compare_exchange(
-            &self,
-            key: &str,
-            expected: Option<serde_json::Value>,
-            value: Option<serde_json::Value>,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            self.inner.compare_exchange(key, expected, value)
+    }
+
+    impl AtomicStore for SynchronizedStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut UpdateFn<'a>,
+        ) -> BoxFuture<'a, Result<(), StoreError>> {
+            self.inner.update_raw(key, f)
         }
     }
 
@@ -1229,7 +1593,11 @@ mod adapter_tests {
         state.highest_voucher_amount = 10_000;
         store
             .inner
-            .put("channels:ch1", serde_json::to_value(state).unwrap())
+            .put(
+                "channels:ch1",
+                serde_json::to_value(state).unwrap(),
+                PutOptions::default(),
+            )
             .await
             .unwrap();
         let first = ChannelStoreAdapter::new(store.clone(), "channels:");
@@ -1247,16 +1615,26 @@ mod adapter_tests {
     }
 
     #[tokio::test]
-    async fn adapter_requires_native_compare_exchange() {
-        let dir = std::env::temp_dir().join(format!("mpp_cas_unsupported_{}", std::process::id()));
+    async fn channel_store_adapter_works_on_file_store() {
+        let dir = std::env::temp_dir().join(format!("mpp_adapter_file_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let adapter =
             ChannelStoreAdapter::new(Arc::new(FileStore::new(&dir).unwrap()), "channels:");
-        assert!(adapter.check_writable().await.is_err());
-        let result = adapter
+        adapter.check_writable().await.unwrap();
+        adapter
             .update_channel("ch1", Box::new(|_| Ok(Some(test_channel_state("ch1")))))
-            .await;
-        assert!(result.unwrap_err().to_string().contains("atomic operation"));
-        assert!(adapter.get_channel("ch1").await.unwrap().is_none());
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter
+                .get_channel("ch1")
+                .await
+                .unwrap()
+                .unwrap()
+                .channel_id,
+            "ch1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_channel_state(channel_id: &str) -> ChannelState {
@@ -1336,7 +1714,11 @@ mod adapter_tests {
     async fn channel_store_adapter_reports_store_failures_as_internal() {
         let store = Arc::new(MemoryStore::new());
         store
-            .put("channels:ch1", serde_json::json!("not a channel"))
+            .put(
+                "channels:ch1",
+                serde_json::json!("not a channel"),
+                PutOptions::default(),
+            )
             .await
             .unwrap();
         let adapter = ChannelStoreAdapter::new(store, "channels:");
