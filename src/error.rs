@@ -499,7 +499,11 @@ impl<T, E: std::fmt::Display> ResultExt<T> for std::result::Result<T, E> {
 
 fn format_malformed_credential(reason: &Option<String>) -> String {
     match reason {
-        Some(r) => format!("Credential is malformed: {}.", r),
+        // A reason that ends a sentence keeps one period, as mppx does.
+        Some(r) => format!(
+            "Credential is malformed: {}.",
+            r.strip_suffix('.').unwrap_or(r)
+        ),
         None => "Credential is malformed.".to_string(),
     }
 }

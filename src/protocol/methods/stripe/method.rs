@@ -22,6 +22,10 @@ use crate::protocol::core::{PaymentCredential, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ChargeMethod as ChargeMethodTrait, VerificationError};
 
+use super::error::{
+    api_error_fields, classify, is_not_charged_status, StripeChargeCode, StripeChargeError,
+    StripeChargeOutcome, StripeErrorFields,
+};
 use super::types::{ConnectSettlement, StripeCredentialPayload, StripeMethodDetails};
 use super::{DEFAULT_STRIPE_API_BASE, METHOD_NAME};
 
@@ -236,22 +240,79 @@ impl ChargeMethod {
             .send()
             .await
             .map_err(|e| {
-                VerificationError::network_error(format!("Stripe API request failed: {e}"))
+                // A request that could not be built was never sent.
+                if e.is_builder() {
+                    return VerificationError::internal("Failed to build the Stripe request");
+                }
+                // No response: Stripe may have created and confirmed the
+                // PaymentIntent.
+                charge_failure(StripeErrorFields::default())
             })?;
 
         if !response.status().is_success() {
             let status = response.status();
+            // A 409 means the first request with this idempotency key is
+            // still in flight; a replayed client error is its final answer.
+            // Either way this credential was already used, as mppx's
+            // `CredentialReplayedError`. A different Challenge uses a
+            // different key. A replayed server error leaves the first
+            // request's outcome unknown, so it is classified below.
+            if status == reqwest::StatusCode::CONFLICT {
+                return Err(VerificationError::credential_replayed(
+                    "Payment is already being processed",
+                ));
+            }
+            if !status.is_server_error()
+                && response
+                    .headers()
+                    .get("idempotent-replayed")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("true")
+            {
+                return Err(VerificationError::credential_replayed(
+                    "Payment has already been processed",
+                ));
+            }
+            let request_id = response
+                .headers()
+                .get("request-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
             let body = response.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<serde_json::Value>(&body)
+            let error = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                .unwrap_or_else(|| format!("HTTP {status}"));
-            let message = format!("Stripe PaymentIntent creation failed: {message}");
-            return Err(if status.is_server_error() {
-                VerificationError::internal(message)
-            } else {
-                VerificationError::new(message)
-            });
+                .map(|v| v["error"].clone())
+                .filter(serde_json::Value::is_object);
+            let Some(error) = error else {
+                // Without a readable error, nothing shows the request was
+                // refused.
+                return Err(charge_error(
+                    StripeChargeCode::OutcomeUnknown,
+                    StripeErrorFields {
+                        status_code: Some(status.as_u16()),
+                        request_id,
+                        ..Default::default()
+                    },
+                ));
+            };
+            // The first request with this key may still complete, as mppx
+            // answers an idempotency conflict. Stripe reports one as a client
+            // error: a server error carrying these markers leaves the outcome
+            // unknown, so it never asks for a new payment.
+            if !status.is_server_error()
+                && (error["type"] == "idempotency_error"
+                    || error["code"] == "idempotency_key_in_use")
+            {
+                return Err(VerificationError::credential_replayed(
+                    "Payment is already being processed",
+                ));
+            }
+            return Err(charge_failure(StripeErrorFields {
+                status_code: Some(status.as_u16()),
+                request_id,
+                ..api_error_fields(&error)
+            }));
         }
 
         // https://docs.stripe.com/error-low-level#idempotency
@@ -468,12 +529,41 @@ impl ChargeMethodTrait for ChargeMethod {
                 "requires_action" => Err(VerificationError::payment_action_required(
                     "Stripe PaymentIntent requires action",
                 )),
-                other => Err(VerificationError::new(format!(
-                    "Stripe PaymentIntent status: {other}"
-                ))),
+                other => Err(charge_error(
+                    if is_not_charged_status(other) {
+                        StripeChargeCode::PaymentFailed
+                    } else {
+                        StripeChargeCode::OutcomeUnknown
+                    },
+                    StripeErrorFields {
+                        payment_intent: Some(pi_id),
+                        status: Some(other.to_owned()),
+                        ..Default::default()
+                    },
+                )),
             }
         }
     }
+}
+
+/// The error a verification returns for a failed Stripe request, classified
+/// from Stripe's structured fields, never its message.
+fn charge_failure(stripe: StripeErrorFields) -> VerificationError {
+    charge_error(classify(&stripe), stripe)
+}
+
+/// The error a verification returns for a Stripe charge failure, as mppx's:
+/// a 402 `verification-failed` problem with a fixed reason when Stripe did
+/// not charge, so the client may pay another way, or an internal error when
+/// Stripe may have charged, so the client does not pay again. Either way the
+/// [`StripeChargeError`] is its source.
+fn charge_error(code: StripeChargeCode, stripe: StripeErrorFields) -> VerificationError {
+    let error = StripeChargeError::new(code, stripe);
+    let verification = match error.outcome() {
+        StripeChargeOutcome::NotCharged => VerificationError::new(code.reason()),
+        StripeChargeOutcome::Unknown => VerificationError::internal(code.reason()),
+    };
+    verification.with_source(error)
 }
 
 #[cfg(test)]
@@ -564,6 +654,111 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_problem_details(None).status, 500, "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_idempotency_conflict_is_invalid_challenge() {
+        use crate::error::PaymentError;
+        use axum::http::StatusCode;
+
+        let cases = [
+            (
+                StatusCode::CONFLICT,
+                false,
+                serde_json::json!({ "error": { "code": "idempotency_key_in_use" } }),
+                "already being processed",
+            ),
+            (
+                StatusCode::PAYMENT_REQUIRED,
+                true,
+                serde_json::json!({}),
+                "already been processed",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                false,
+                serde_json::json!({ "error": { "type": "idempotency_error" } }),
+                "already being processed",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                false,
+                serde_json::json!({ "error": { "code": "idempotency_key_in_use" } }),
+                "already being processed",
+            ),
+        ];
+        for (status, replayed, body, detail) in cases {
+            let app = axum::Router::new().route(
+                "/v1/payment_intents",
+                axum::routing::post(move || async move {
+                    let mut headers = axum::http::HeaderMap::new();
+                    if replayed {
+                        headers.insert("idempotent-replayed", "true".parse().unwrap());
+                    }
+                    (status, headers, axum::Json(body))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let method =
+                ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+            let err = method
+                .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
+                .await
+                .unwrap_err();
+            let problem = err.to_problem_details(None);
+            assert_eq!(problem.status, 402, "{status}: {err}");
+            assert_eq!(
+                problem.problem_type,
+                format!("{}/invalid-challenge", crate::error::CORE_PROBLEM_TYPE_BASE),
+                "{status}: {err}"
+            );
+            assert!(problem.detail.contains(detail), "{status}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_other_stripe_error_is_verification_failed() {
+        use crate::error::PaymentError;
+
+        let app = axum::Router::new().route(
+            "/v1/payment_intents",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                    axum::Json(serde_json::json!({
+                        "error": { "type": "card_error", "message": "Your card was declined." }
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let method =
+            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+        let err = method
+            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
+            .await
+            .unwrap_err();
+        // A refusal carries a fixed detail; Stripe's fields stay in the source.
+        assert!(
+            !err.to_string().contains("Your card was declined."),
+            "{err}"
+        );
+        let failure = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<StripeChargeError>())
+            .expect("a Stripe charge failure");
+        assert_eq!(failure.code, StripeChargeCode::CardDeclined);
+        assert!(
+            !err.to_problem_details(None)
+                .problem_type
+                .ends_with("/invalid-challenge"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -912,6 +1107,213 @@ mod tests {
             .unwrap();
         let (_, params) = seen.lock().unwrap().take().unwrap();
         assert!(params.keys().all(|key| !key.starts_with("transfer_")));
+    }
+
+    /// A mock Stripe API answering every PaymentIntent create with `status`
+    /// and `body`, and a `request-id` header.
+    async fn start_answering_mock(status: u16, body: serde_json::Value) -> String {
+        let app = axum::Router::new().route(
+            "/v1/payment_intents",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        [("request-id", "req_123")],
+                        axum::Json(body),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// Verifies a Credential against a mock answering with `status` and
+    /// `body`, returning the error and its Stripe failure.
+    async fn charge_failure_from(
+        status: u16,
+        body: serde_json::Value,
+    ) -> (VerificationError, Option<StripeChargeError>) {
+        let url = start_answering_mock(status, body).await;
+        let method =
+            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+        let err =
+            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+                .await
+                .unwrap_err();
+        let failure = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<StripeChargeError>())
+            .cloned();
+        (err, failure)
+    }
+
+    fn stripe_error(
+        error_type: &str,
+        code: &str,
+        param: Option<&str>,
+        decline_code: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "error": {
+                "type": error_type,
+                "code": code,
+                "param": param,
+                "decline_code": decline_code,
+                "message": "Stripe secret message",
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_stripe_refusals_are_payer_safe_verification_failures() {
+        use crate::error::PaymentError;
+
+        for (status, body, code, detail) in [
+            (
+                402,
+                stripe_error("card_error", "card_declined", None, Some("stolen_card")),
+                StripeChargeCode::CardDeclined,
+                "Payment verification failed: Stripe declined the payment method.",
+            ),
+            (
+                400,
+                stripe_error("invalid_request_error", "amount_too_small", Some("amount"), None),
+                StripeChargeCode::AmountTooSmall,
+                "Payment verification failed: the amount is below the Stripe minimum for this payment method.",
+            ),
+            (
+                400,
+                stripe_error(
+                    "invalid_request_error",
+                    "resource_missing",
+                    Some("shared_payment_granted_token"),
+                    None,
+                ),
+                StripeChargeCode::TokenRejected,
+                "Payment verification failed: Stripe rejected the shared payment token.",
+            ),
+            (
+                400,
+                stripe_error("invalid_request_error", "parameter_invalid", Some("currency"), None),
+                StripeChargeCode::RequestRejected,
+                "Payment verification failed: Stripe rejected the payment request.",
+            ),
+            (
+                429,
+                stripe_error("invalid_request_error", "rate_limit", None, None),
+                StripeChargeCode::RequestRejected,
+                "Payment verification failed: Stripe rejected the payment request.",
+            ),
+        ] {
+            let (err, failure) = charge_failure_from(status, body).await;
+            let failure = failure.expect("a Stripe charge failure");
+            assert_eq!(failure.code, code);
+            assert_eq!(failure.outcome(), StripeChargeOutcome::NotCharged);
+            assert_eq!(failure.stripe.status_code, Some(status));
+            assert_eq!(failure.stripe.request_id.as_deref(), Some("req_123"));
+            let problem = err.to_problem_details(None);
+            assert_eq!(problem.status, 402);
+            assert!(problem.problem_type.ends_with("/verification-failed"));
+            assert_eq!(problem.detail, detail);
+            let json = serde_json::to_string(&problem).unwrap();
+            assert!(!json.contains("Stripe secret message"), "{json}");
+            assert!(!json.contains("stolen_card"), "{json}");
+        }
+        let (_, failure) = charge_failure_from(
+            402,
+            stripe_error("card_error", "card_declined", None, Some("stolen_card")),
+        )
+        .await;
+        assert_eq!(
+            failure.unwrap().stripe.decline_code.as_deref(),
+            Some("stolen_card")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stripe_server_errors_are_unknown_outcomes() {
+        use crate::error::PaymentError;
+
+        for (status, body) in [
+            (500, stripe_error("api_error", "", None, None)),
+            (503, serde_json::json!("unavailable")),
+            (400, serde_json::json!({ "unexpected": true })),
+            // A server error never asks for a new payment, even with an
+            // idempotency marker.
+            (
+                500,
+                stripe_error("idempotency_error", "idempotency_key_in_use", None, None),
+            ),
+        ] {
+            let (err, failure) = charge_failure_from(status, body).await;
+            let failure = failure.expect("a Stripe charge failure");
+            assert_eq!(failure.code, StripeChargeCode::OutcomeUnknown, "{status}");
+            assert_eq!(failure.outcome(), StripeChargeOutcome::Unknown);
+            assert_eq!(err.to_problem_details(None).status, 500, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stripe_idempotency_conflict_is_a_replay() {
+        let (err, failure) = charge_failure_from(
+            409,
+            stripe_error("idempotency_error", "idempotency_key_in_use", None, None),
+        )
+        .await;
+        assert!(failure.is_none());
+        assert_eq!(
+            err.code,
+            Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_payment_intent_statuses() {
+        use crate::error::PaymentError;
+
+        for (status, code, http) in [
+            (
+                "requires_payment_method",
+                StripeChargeCode::PaymentFailed,
+                402,
+            ),
+            (
+                "requires_confirmation",
+                StripeChargeCode::PaymentFailed,
+                402,
+            ),
+            ("canceled", StripeChargeCode::PaymentFailed, 402),
+            ("processing", StripeChargeCode::OutcomeUnknown, 500),
+            ("requires_capture", StripeChargeCode::OutcomeUnknown, 500),
+            ("something_new", StripeChargeCode::OutcomeUnknown, 500),
+        ] {
+            let (err, failure) =
+                charge_failure_from(200, serde_json::json!({ "id": "pi_1", "status": status }))
+                    .await;
+            let failure = failure.expect("a Stripe charge failure");
+            assert_eq!(failure.code, code, "{status}");
+            assert_eq!(failure.stripe.payment_intent.as_deref(), Some("pi_1"));
+            assert_eq!(failure.stripe.status.as_deref(), Some(status));
+            assert_eq!(err.to_problem_details(None).status, http, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_api_is_an_unknown_outcome() {
+        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_api_base("http://127.0.0.1:1");
+        let err = method
+            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
+            .await
+            .unwrap_err();
+        let failure = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<StripeChargeError>())
+            .expect("a Stripe charge failure");
+        assert_eq!(failure.code, StripeChargeCode::OutcomeUnknown);
+        assert_eq!(failure.stripe.status_code, None);
     }
 
     #[test]

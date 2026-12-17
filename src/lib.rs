@@ -86,7 +86,9 @@ pub use protocol::core::{
 pub use protocol::core::accept_payment;
 
 // Store types
-pub use store::{FileStore, MemoryStore, Store, StoreError};
+pub use store::{
+    AtomicStore, AtomicStoreExt, FileStore, MemoryStore, PutOptions, Store, StoreError,
+};
 
 #[cfg(feature = "sql-store")]
 pub use store::{SqlDialect, SqlDriver, SqlParam, SqlStore};

@@ -23,6 +23,7 @@ use super::events::{
 use super::provider::{PaymentContext, PaymentProvider, PendingPayment};
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
+use crate::protocol::core::challenge::constant_time_eq;
 use crate::protocol::core::headers::parse_received_authorization;
 use crate::protocol::core::{
     extract_payment_scheme, format_authorization, parse_payable_challenges, PaymentChallenge,
@@ -244,6 +245,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // A Payment credential the caller attached whose funds already moved:
         // a 402 answering it is not paid again.
         let mut attached_broadcast = attached_broadcast_credential(request.headers());
+
+        // A response to HEAD has no body, so a 402 answering a HEAD that
+        // carried a Credential cannot say it was a replay (invalid-challenge).
+        // Set while the last request sent is such a HEAD.
+        let head = *request.method() == Method::HEAD;
+        let mut head_credential_sent = head && carries_payment_credential(request.headers());
 
         let retry = request.try_clone();
         // The provider sees the request as the caller built it.
@@ -532,12 +539,25 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 return Err(error.into());
             }
 
+            // As mppx does, a 402 answering a HEAD that carried a Credential is
+            // final unless it offers again the Challenge of the Credential this
+            // flow sent, which is resent below: it may answer a replay, so
+            // paying a new Challenge could pay twice.
+            if head_credential_sent
+                && previous
+                    .as_ref()
+                    .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
+            {
+                reject(previous.take()).await?;
+                return Ok(resp);
+            }
+
             // As mppx does, the Challenge just answered, offered again, gets the
             // same Credential resent rather than a second payment. Any other
             // Challenge is a new attempt, so the previous one was refused.
             let selected_id = challenge.id.clone();
             let reused = match previous.take() {
-                Some((id, pending)) if id == selected_id => Some(pending),
+                Some((id, pending)) if constant_time_eq(&id, &selected_id) => Some(pending),
                 Some((id, pending)) => {
                     pending.rollback().await.map_err(HttpError::Payment)?;
                     unvoided_challenge_ids.remove(&id);
@@ -643,6 +663,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             refreshed_after_provider_setup = true;
                             paid_challenge_ids.clear();
                             unvoided_challenge_ids.clear();
+                            head_credential_sent = false;
                             resp = exchange
                                 .send(retry.try_clone().ok_or(HttpError::CloneFailed)?)
                                 .await
@@ -766,6 +787,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             pending.roll_back_if_dropped_while(unsent_on_drop);
             let sent = exchange.send(paid).await;
             pending.roll_back_if_dropped_while(None);
+            head_credential_sent = head;
             resp = match sent {
                 Ok(resp) => resp,
                 Err(err) if exchange.unsent() && !already_settled(&credential) => {
@@ -847,6 +869,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 retried_stale_session = true;
                 paid_challenge_ids.clear();
                 unvoided_challenge_ids.clear();
+                head_credential_sent = false;
                 resp = exchange
                     .send(retry.try_clone().ok_or(HttpError::CloneFailed)?)
                     .await
@@ -895,8 +918,10 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 && payment_attempt < self.max_payment_retries
             {
                 // Settled by the next round: resent if it offers this
-                // Challenge again, refused otherwise.
-                previous = Some((selected_id, pending));
+                // Challenge again, refused otherwise. Keyed by the prepared
+                // Challenge the Credential answers, which preparation may
+                // have given a different ID from the one selected.
+                previous = Some((challenge.id.clone(), pending));
                 continue;
             } else {
                 pending.rollback().await.map_err(HttpError::Payment)?;
@@ -1323,6 +1348,21 @@ fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, Payment
             broadcast_hash(&credential)?;
             Some((value.to_owned(), credential))
         })
+}
+
+/// Whether request headers carry a Payment credential: a non-empty
+/// `Payment-Authorization`, or a `Payment` scheme with a token in
+/// `Authorization` (mppx's `hasPaymentCredential`).
+fn carries_payment_credential(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(PAYMENT_AUTHORIZATION_HEADER)
+        .iter()
+        .any(|value| !value.as_bytes().trim_ascii().is_empty())
+        || headers
+            .get_all(AUTHORIZATION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| extract_payment_scheme(value).is_some())
 }
 
 /// Whether two Credentials serialize identically, so sending either is the
