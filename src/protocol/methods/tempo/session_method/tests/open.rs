@@ -730,9 +730,40 @@ async fn unsupported_store_rejects_open_before_transaction_processing() {
     use alloy::providers::{mock::Asserter, ProviderBuilder};
     use tempo_alloy::TempoNetwork;
 
-    let directory = std::env::temp_dir().join(format!("mpp-open-{}", uuid::Uuid::new_v4()));
+    use crate::store::{
+        AtomicStore, BoxFuture, MemoryStore, PutOptions, Store, StoreError, UpdateFn,
+    };
+
+    // A custom store whose backend has no atomic update.
+    struct UnsupportedStore(MemoryStore);
+    impl Store for UnsupportedStore {
+        fn get(&self, key: &str) -> BoxFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
+            self.0.get(key)
+        }
+        fn put(
+            &self,
+            key: &str,
+            value: serde_json::Value,
+            options: PutOptions,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
+            self.0.put(key, value, options)
+        }
+        fn delete(&self, key: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+            self.0.delete(key)
+        }
+    }
+    impl AtomicStore for UnsupportedStore {
+        fn update_raw<'a>(
+            &'a self,
+            _key: &'a str,
+            _f: &'a mut UpdateFn<'a>,
+        ) -> BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(async { Err(StoreError::AtomicUnsupported) })
+        }
+    }
+
     let store = Arc::new(crate::store::ChannelStoreAdapter::new(
-        Arc::new(crate::store::FileStore::new(&directory).unwrap()),
+        Arc::new(UnsupportedStore(MemoryStore::new())),
         "channels:",
     ));
     // Any RPC call would fail: store capability must be checked before funding.
@@ -766,7 +797,6 @@ async fn unsupported_store_rejects_open_before_transaction_processing() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("atomic operation"), "{error}");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// An opening credential's source must be the payer its transaction's

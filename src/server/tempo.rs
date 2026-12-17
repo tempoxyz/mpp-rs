@@ -48,7 +48,7 @@ pub struct TempoBuilder {
     pub(crate) fee_payer_allowed_fee_tokens: Option<Vec<Address>>,
     pub(crate) fee_payer_fee_token: Option<Address>,
     pub(crate) remote_fee_payer: Option<TempoRemoteFeePayer>,
-    pub(crate) store: Option<std::sync::Arc<dyn crate::store::Store>>,
+    pub(crate) store: Option<std::sync::Arc<dyn crate::store::AtomicStore>>,
     /// Whether [`store`](Self::store) or [`without_store`](Self::without_store)
     /// was called, so `store` is not the default in-memory one.
     pub(crate) store_configured: bool,
@@ -258,7 +258,7 @@ impl TempoBuilder {
     /// deployments, such as Kubernetes replicas, are not detected and must
     /// pass a shared store themselves. Pass `Arc::new(MemoryStore::new())`
     /// explicitly to accept replay protection scoped to one instance.
-    pub fn store(mut self, store: std::sync::Arc<dyn crate::store::Store>) -> Self {
+    pub fn store(mut self, store: std::sync::Arc<dyn crate::store::AtomicStore>) -> Self {
         self.store = Some(store);
         self.store_configured = true;
         self
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn tempo_builder_store_override_and_opt_out() {
-        let custom: std::sync::Arc<dyn crate::store::Store> =
+        let custom: std::sync::Arc<dyn crate::store::AtomicStore> =
             std::sync::Arc::new(crate::store::MemoryStore::new());
         let builder = tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",

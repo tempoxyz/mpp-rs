@@ -259,7 +259,7 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
     use std::pin::Pin;
     use std::time::Duration;
 
-    // Delays the claim so both verifiers reach `put_if_absent` together.
+    // Delays the claim so both verifiers reach `try_claim` together.
     struct SlowStore {
         inner: MemoryStore,
         delay: Duration,
@@ -276,26 +276,15 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.inner.put(key, value)
+            self.inner.put(key, value, options)
         }
         fn delete(
             &self,
             key: &str,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             self.inner.delete(key)
-        }
-        fn put_if_absent(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            let key = key.to_string();
-            let delay = self.delay;
-            Box::pin(async move {
-                tokio::time::sleep(delay).await;
-                self.inner.put_if_absent(&key, value).await
-            })
         }
     }
 
@@ -316,6 +305,37 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
         proof::proof_source(signer.address(), 42431),
         crate::protocol::core::PaymentPayload::proof(signature),
     );
+
+    impl crate::store::AtomicStore for SlowStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut crate::store::UpdateFn<'a>,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            self.inner.update_raw(key, f)
+        }
+
+        fn try_claim<'a>(
+            &'a self,
+            key: &'a str,
+            expires: u64,
+            owner: Option<&'a str>,
+        ) -> crate::store::BoxFuture<'a, Result<bool, crate::store::StoreError>> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                crate::store::AtomicStore::try_claim(&self.inner, key, expires, owner).await
+            })
+        }
+
+        fn release_claim<'a>(
+            &'a self,
+            key: &'a str,
+            owner: &'a str,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            crate::store::AtomicStore::release_claim(&self.inner, key, owner)
+        }
+    }
 
     let store = Arc::new(SlowStore {
         inner: MemoryStore::new(),
@@ -372,28 +392,15 @@ async fn proof_expiring_during_reservation_is_rejected() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.inner.put(key, value)
+            self.inner.put(key, value, options)
         }
         fn delete(
             &self,
             key: &str,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             self.inner.delete(key)
-        }
-        fn put_if_absent(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            let key = key.to_string();
-            let expires = self.expires;
-            Box::pin(async move {
-                while time::OffsetDateTime::now_utc() <= expires {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                self.inner.put_if_absent(&key, value).await
-            })
         }
     }
 
@@ -421,6 +428,39 @@ async fn proof_expiring_during_reservation_is_rejected() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
+    impl crate::store::AtomicStore for SlowStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut crate::store::UpdateFn<'a>,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            self.inner.update_raw(key, f)
+        }
+
+        fn try_claim<'a>(
+            &'a self,
+            key: &'a str,
+            expires: u64,
+            owner: Option<&'a str>,
+        ) -> crate::store::BoxFuture<'a, Result<bool, crate::store::StoreError>> {
+            let challenge_expires = self.expires;
+            Box::pin(async move {
+                while time::OffsetDateTime::now_utc() <= challenge_expires {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                crate::store::AtomicStore::try_claim(&self.inner, key, expires, owner).await
+            })
+        }
+
+        fn release_claim<'a>(
+            &'a self,
+            key: &'a str,
+            owner: &'a str,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            crate::store::AtomicStore::release_claim(&self.inner, key, owner)
+        }
+    }
+
     let store = Arc::new(SlowStore {
         inner: MemoryStore::new(),
         expires,
@@ -437,7 +477,7 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
     use crate::store::{MemoryStore, Store, StoreError};
     use std::{future::Future, pin::Pin, sync::Mutex, time::Duration};
 
-    struct RecordingStore(MemoryStore, Mutex<Option<Duration>>);
+    struct RecordingStore(MemoryStore, Mutex<Option<u64>>);
     impl Store for RecordingStore {
         fn get(
             &self,
@@ -450,8 +490,9 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
             &self,
             key: &str,
             value: serde_json::Value,
+            options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-            self.0.put(key, value)
+            self.0.put(key, value, options)
         }
         fn delete(
             &self,
@@ -459,21 +500,35 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             self.0.delete(key)
         }
-        fn put_if_absent(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            self.0.put_if_absent(key, value)
+    }
+
+    impl crate::store::AtomicStore for RecordingStore {
+        fn update_raw<'a>(
+            &'a self,
+            key: &'a str,
+            f: &'a mut crate::store::UpdateFn<'a>,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            self.0.update_raw(key, f)
         }
-        fn put_if_absent_with_ttl(
-            &self,
-            key: &str,
-            value: serde_json::Value,
-            ttl: Duration,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
-            *self.1.lock().unwrap() = Some(ttl);
-            self.0.put_if_absent_with_ttl(key, value, ttl)
+
+        fn try_claim<'a>(
+            &'a self,
+            key: &'a str,
+            expires: u64,
+            owner: Option<&'a str>,
+        ) -> crate::store::BoxFuture<'a, Result<bool, crate::store::StoreError>> {
+            if key.starts_with("mpp:charge:proof:") {
+                *self.1.lock().unwrap() = Some(expires);
+            }
+            crate::store::AtomicStore::try_claim(&self.0, key, expires, owner)
+        }
+
+        fn release_claim<'a>(
+            &'a self,
+            key: &'a str,
+            owner: &'a str,
+        ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+            crate::store::AtomicStore::release_claim(&self.0, key, owner)
         }
     }
 
@@ -495,8 +550,9 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
     let store = Arc::new(RecordingStore(MemoryStore::new(), Mutex::new(None)));
     let mut method = ChargeMethod::new(provider).with_store(store.clone());
     method.reserve_proof_credential(&credential).await.unwrap();
-    assert!(
-        store.1.lock().unwrap().is_none(),
+    assert_eq!(
+        store.1.lock().unwrap().take(),
+        Some(crate::store::NEVER_EXPIRES),
         "direct verification retains permanent markers"
     );
     store
@@ -506,8 +562,12 @@ async fn proof_reservation_lifetime_covers_challenge_expiry_and_skew() {
         .unwrap();
     method.authenticated_expiry = true;
     method.reserve_proof_credential(&credential).await.unwrap();
-    let ttl = store.1.lock().unwrap().unwrap();
-    assert!(ttl > Duration::from_secs(329) && ttl <= Duration::from_secs(330));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let ttl = Duration::from_millis(store.1.lock().unwrap().unwrap() - now_ms);
+    assert!(ttl > Duration::from_secs(328) && ttl <= Duration::from_secs(330));
     assert!(method.reserve_proof_credential(&credential).await.is_err());
     // Simulate ordinary TTL reclamation, then strip the unsigned expiry before direct reuse.
     store
@@ -628,6 +688,260 @@ async fn test_keychain_proof_for_another_account_is_rejected() {
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
     let err = method.verify(&credential, &request).await.unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("Proof signature does not match source"));
+}
+
+/// A TIP-1165 pre-authorized proof for `keychain_proof_credential`'s
+/// challenge: access key 0x22..22 signs for root account 0x11..11 and bundles
+/// `authorization`, which root key `root` signs.
+fn pre_authorized_credential(
+    root: u8,
+    authorization: tempo_alloy::primitives::transaction::KeyAuthorization,
+) -> (PaymentCredential, ChargeRequest) {
+    use alloy::signers::SignerSync;
+    use tempo_alloy::primitives::transaction::{
+        KeychainSignature, PrimitiveSignature, SignedKeyAuthorization,
+    };
+
+    let (credential, request) = keychain_proof_credential();
+    let account = fixture_key(0x11).address();
+    let hash = proof::signing_hash(
+        account,
+        42431,
+        &credential.challenge.id,
+        &credential.challenge.realm,
+    );
+    let root_signature = fixture_key(root)
+        .sign_hash_sync(&authorization.signature_hash())
+        .unwrap();
+    let key_authorization =
+        SignedKeyAuthorization::new(authorization, PrimitiveSignature::Secp256k1(root_signature));
+    let keychain = KeychainSignature::new(
+        account,
+        PrimitiveSignature::Secp256k1(
+            fixture_key(0x22)
+                .sign_hash_sync(&KeychainSignature::signing_hash(hash, account))
+                .unwrap(),
+        ),
+    );
+    let signature = super::super::super::pre_authorized::encode(&keychain, &key_authorization);
+    let credential = PaymentCredential::with_source(
+        credential.challenge,
+        proof::proof_source(account, 42431),
+        crate::protocol::core::PaymentPayload::proof(alloy::hex::encode_prefixed(signature)),
+    );
+    (credential, request)
+}
+
+fn access_key_authorization() -> tempo_alloy::primitives::transaction::KeyAuthorization {
+    tempo_alloy::primitives::transaction::KeyAuthorization::unrestricted(
+        42431,
+        tempo_alloy::primitives::transaction::SignatureType::Secp256k1,
+        fixture_key(0x22).address(),
+    )
+}
+
+/// The AccountKeychain `getKey` answer for a key the chain never registered.
+fn unregistered_key_result(revoked: bool) -> serde_json::Value {
+    serde_json::Value::String(format!(
+        "0x{}{:064x}",
+        "0".repeat(64 * 4),
+        u8::from(revoked)
+    ))
+}
+
+fn bool_result(value: bool) -> serde_json::Value {
+    serde_json::Value::String(format!("0x{:064x}", u8::from(value)))
+}
+
+/// A mocked RPC answer: `Ok` with a result, `Err` with a JSON-RPC error.
+type MockResponse = Result<serde_json::Value, &'static str>;
+
+/// A method whose provider answers each call in order: `Ok` with a result,
+/// `Err` with a JSON-RPC error (a reverted call).
+fn mocked_method(
+    responses: Vec<MockResponse>,
+) -> ChargeMethod<impl alloy::providers::Provider<tempo_alloy::TempoNetwork> + Clone> {
+    let asserter = alloy::providers::mock::Asserter::new();
+    for response in responses {
+        match response {
+            Ok(value) => asserter.push_success(&value),
+            Err(message) => asserter.push_failure_msg(message),
+        }
+    }
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(42431).unwrap();
+    method
+}
+
+/// A proof from an access key the chain has not registered yet verifies
+/// through its bundled key authorization (mppx#1465): the root key signed it,
+/// the root key is active, and the access key was never registered.
+#[tokio::test]
+async fn test_pre_authorized_proof_accepted_for_unregistered_access_key() {
+    let (credential, request) = pre_authorized_credential(0x11, access_key_authorization());
+    let method = mocked_method(vec![
+        Ok(unregistered_key_result(false)),
+        Ok(bool_result(true)),
+        Ok(bool_result(true)),
+        Ok(bool_result(true)),
+    ]);
+    let receipt = method.verify(&credential, &request).await.unwrap();
+    assert_eq!(receipt.reference, "kM9xPqWvT2nJrHsY4aDfEb");
+}
+
+/// An access key the AccountKeychain lists as active verifies without its
+/// key authorization; a revoked one is rejected even though the signature
+/// still carries a valid key authorization.
+#[tokio::test]
+async fn test_pre_authorized_proof_for_registered_access_key() {
+    let (credential, request) = pre_authorized_credential(0x11, access_key_authorization());
+    let method = mocked_method(vec![Ok(get_key_result(u64::MAX, false))]);
+    method.verify(&credential, &request).await.unwrap();
+
+    for result in [
+        get_key_result(u64::MAX, true),
+        unregistered_key_result(true),
+    ] {
+        let err = mocked_method(vec![Ok(result)])
+            .verify(&credential, &request)
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Proof signature does not match source"));
+    }
+}
+
+/// A pre-authorized proof whose key authorization makes it longer than any
+/// configurable-account signature still reaches verification.
+#[tokio::test]
+async fn test_large_pre_authorized_proof_verifies() {
+    use tempo_alloy::primitives::transaction::{CallScope, SelectorRule};
+
+    let scopes = (1..=13u8)
+        .map(|target| CallScope {
+            target: Address::from_slice(&[&[0x20, 0xc0][..], &[0; 17], &[target]].concat()),
+            selector_rules: vec![SelectorRule {
+                selector: [0xa9, 0x05, 0x9c, 0xbb],
+                recipients: (1..=64u8).map(Address::repeat_byte).collect(),
+            }],
+        })
+        .collect();
+    let (credential, request) =
+        pre_authorized_credential(0x11, access_key_authorization().with_allowed_calls(scopes));
+    let signature = credential.payload["signature"].as_str().unwrap().to_owned();
+    assert!(
+        (signature.len() - 2) / 2
+            > crate::protocol::methods::tempo::configurable_account::MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES
+    );
+    mocked_method(vec![Ok(get_key_result(u64::MAX, false))])
+        .verify(&credential, &request)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_pre_authorized_proof_rejected() {
+    let expired = access_key_authorization().with_expiry(1);
+    let other_chain = tempo_alloy::primitives::transaction::KeyAuthorization::unrestricted(
+        4217,
+        tempo_alloy::primitives::transaction::SignatureType::Secp256k1,
+        fixture_key(0x22).address(),
+    );
+    let witness = access_key_authorization().with_witness(B256::repeat_byte(0x77));
+    let unregistered = || Ok(unregistered_key_result(false));
+    let cases: Vec<(&str, u8, _, Vec<MockResponse>)> = vec![
+        ("expired", 0x11, expired, vec![unregistered()]),
+        ("other chain", 0x11, other_chain, vec![unregistered()]),
+        (
+            "another root key",
+            0x33,
+            access_key_authorization(),
+            vec![unregistered(), Ok(bool_result(false))],
+        ),
+        (
+            "reverted root check",
+            0x11,
+            access_key_authorization(),
+            vec![unregistered(), Err("execution reverted")],
+        ),
+        (
+            "retired root key",
+            0x11,
+            access_key_authorization(),
+            vec![
+                unregistered(),
+                Ok(bool_result(true)),
+                Ok(bool_result(false)),
+            ],
+        ),
+        (
+            "burned witness",
+            0x11,
+            witness.clone(),
+            vec![
+                unregistered(),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+            ],
+        ),
+        (
+            "failed witness check",
+            0x11,
+            witness.clone(),
+            vec![
+                unregistered(),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Err("internal error"),
+            ],
+        ),
+        (
+            "undecodable witness check",
+            0x11,
+            witness,
+            vec![
+                unregistered(),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(bool_result(true)),
+                Ok(serde_json::Value::String("0x".into())),
+            ],
+        ),
+    ];
+    for (name, root, authorization, responses) in cases {
+        let (credential, request) = pre_authorized_credential(root, authorization);
+        let err = mocked_method(responses)
+            .verify(&credential, &request)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Proof signature does not match source"),
+            "{name}: {err}"
+        );
+    }
+}
+
+/// A pre-authorized signature whose Keychain envelope names another account
+/// is rejected before any chain read.
+#[tokio::test]
+async fn test_pre_authorized_proof_for_another_account_is_rejected() {
+    let (mut credential, request) = pre_authorized_credential(0x11, access_key_authorization());
+    credential.source = Some(proof::proof_source(fixture_key(0x33).address(), 42431));
+    let err = mocked_method(vec![])
+        .verify(&credential, &request)
+        .await
+        .unwrap_err();
     assert!(err
         .to_string()
         .contains("Proof signature does not match source"));
@@ -779,6 +1093,43 @@ async fn test_proof_root_key_accepted_on_empty_commitment_output() {
 
     let receipt = method.verify(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, challenge.id);
+}
+
+/// A credential for a request with `splits: []` or more than 10 splits is
+/// refused before the proof is checked, as mppx does (req-tempo-charge-010,
+/// req-tempo-charge-042).
+#[tokio::test]
+async fn test_proof_rejected_for_request_with_out_of_bound_splits() {
+    let split = serde_json::json!({
+        "amount": "1",
+        "recipient": "0x0000000000000000000000000000000000000001",
+    });
+    for (splits, expected) in [
+        (Vec::new(), "1 to 10 splits, not 0."),
+        (vec![split; 11], "1 to 10 splits, not 11."),
+    ] {
+        let mut request = test_charge_request_with_amount("0");
+        request.method_details = Some(serde_json::json!({ "chainId": 42431, "splits": splits }));
+        let challenge = test_proof_challenge(&request);
+        let credential = PaymentCredential::with_source(
+            challenge.to_echo(),
+            "did:pkh:eip155:42431:0x0000000000000000000000000000000000000001",
+            crate::protocol::core::PaymentPayload::proof("0x00"),
+        );
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(alloy::providers::mock::Asserter::new());
+        let method = ChargeMethod::new(provider);
+        method.cached_chain_id.set(42431).unwrap();
+
+        let err = method.verify(&credential, &request).await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        let err = method
+            .validate_local(&credential, &request)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 }
 
 #[tokio::test]

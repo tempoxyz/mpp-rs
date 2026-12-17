@@ -54,7 +54,7 @@ stripe = ["dep:reqwest", "reqwest?/form", "dep:getrandom"]
 sqlite = ["client", "tempo", "dep:fs2", "dep:rusqlite", "dep:libc"]
 
 # Server-side SQL store (SqlStore), with drivers for Postgres and SQLite
-sql-store = []
+sql-store = ["tokio"]
 postgres-store = ["sql-store", "dep:tokio-postgres"]
 sqlite-store = ["sql-store", "dep:rusqlite", "tokio"]
 
