@@ -9,7 +9,7 @@ use tempo_alloy::TempoNetwork;
 
 use crate::protocol::core::PaymentCredential;
 use crate::protocol::traits::VerificationError;
-use crate::store::Store;
+use crate::store::{AtomicStore, AtomicStoreExt, Change};
 
 use super::super::configurable_account::{
     get_config_commitment, ConfigurableAccountSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES,
@@ -136,7 +136,7 @@ where
 
     /// The configured proof store, else the default one, which only
     /// HMAC-authenticated verification uses.
-    pub(super) fn active_proof_store(&self) -> Option<&Arc<dyn Store>> {
+    pub(super) fn active_proof_store(&self) -> Option<&Arc<dyn AtomicStore>> {
         self.proof_store.as_ref().or(self
             .authenticated_proof_store
             .as_ref()
@@ -152,8 +152,7 @@ where
         };
         self.ensure_proof_domain().await?;
         let key = Self::proof_replay_key(credential);
-        let value = serde_json::Value::Bool(true);
-        let reservation = if let Some(expires) = credential
+        let claim_expires = if let Some(expires) = credential
             .challenge
             .expires
             .as_deref()
@@ -165,21 +164,28 @@ where
             )
             .map_err(|_| VerificationError::invalid_challenge("Invalid proof challenge expiry."))?;
             // Retain beyond the challenge's acceptance window, including clock skew.
-            let remaining = expires - time::OffsetDateTime::now_utc() + time::Duration::seconds(30);
-            let ttl = std::time::Duration::try_from(remaining)
-                .map_err(|_| VerificationError::expired("Proof challenge has expired."))?;
+            let retain_until = expires + time::Duration::seconds(30);
+            if retain_until <= time::OffsetDateTime::now_utc() {
+                return Err(VerificationError::expired("Proof challenge has expired."));
+            }
+            let claim_expires =
+                u64::try_from(retain_until.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+            // Record once that this store's proof claims expire.
             store
-                .put_if_absent(AUTHENTICATED_PROOF_DOMAIN, serde_json::Value::Bool(true))
+                .update(AUTHENTICATED_PROOF_DOMAIN, |current| match current {
+                    Some(_) => Change::noop(()),
+                    None => Change::set(serde_json::Value::Bool(true), ()),
+                })
                 .await
                 .map_err(|e| {
                     VerificationError::internal(format!("Failed to record proof domain: {e}"))
                 })?;
-            store.put_if_absent_with_ttl(&key, value, ttl)
+            claim_expires
         } else {
-            // A challenge that never expires requires a permanent replay reservation.
-            store.put_if_absent(&key, value)
+            // A challenge that never expires requires a permanent replay claim.
+            crate::store::NEVER_EXPIRES
         };
-        let reserved = reservation
+        let reserved = crate::store::try_claim(store.as_ref(), &key, claim_expires, None)
             .await
             .map_err(|e| VerificationError::internal(format!("Failed to record proof: {e}")))?;
         // A concurrent authenticated verifier may have enabled expiry while we awaited insertion.

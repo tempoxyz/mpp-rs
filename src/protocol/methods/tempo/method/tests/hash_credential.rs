@@ -385,11 +385,11 @@ async fn test_store_dedup_case_insensitive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_concurrent_replay_rejected_via_put_if_absent() {
-    use crate::store::{MemoryStore, Store};
+async fn test_concurrent_replay_rejected_via_try_claim() {
+    use crate::store::{AtomicStore, MemoryStore};
     use std::sync::Arc;
 
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let store: Arc<dyn AtomicStore> = Arc::new(MemoryStore::new());
     let hash = "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
     let key = format!("mpp:charge:{}", hash.parse::<B256>().unwrap());
 
@@ -401,8 +401,7 @@ async fn test_concurrent_replay_rejected_via_put_if_absent() {
         let start = start.clone();
         handles.push(tokio::spawn(async move {
             start.wait().await;
-            store
-                .put_if_absent(&key, serde_json::Value::Bool(true))
+            super::super::claim_replay_key(store.as_ref(), &key, None)
                 .await
                 .unwrap()
         }));
@@ -547,11 +546,11 @@ async fn test_new_rejects_replayed_hash_by_default() {
 /// `Mpp::create` refuses the default in-memory store in production.
 #[tokio::test]
 async fn test_instances_sharing_a_store_reject_a_replayed_hash() {
-    use crate::store::{MemoryStore, Store};
+    use crate::store::MemoryStore;
 
     let (request, credential, receipt) = hash_replay_fixture();
 
-    let shared: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let shared: Arc<dyn crate::store::AtomicStore> = Arc::new(MemoryStore::new());
     let first = mocked_hash_method(&receipt, 2).with_store(Arc::clone(&shared));
     let second = mocked_hash_method(&receipt, 2).with_store(shared);
     first.verify(&credential, &request).await.unwrap();
@@ -566,6 +565,49 @@ async fn test_instances_sharing_a_store_reject_a_replayed_hash() {
     let second = mocked_hash_method(&receipt, 2);
     first.verify(&credential, &request).await.unwrap();
     second.verify(&credential, &request).await.unwrap();
+}
+
+/// A transaction hash recorded by a released version's `put_if_absent` (a plain
+/// `true`) stays claimed on every built-in store, so upgrading never reopens it.
+#[tokio::test]
+async fn test_hash_recorded_by_put_if_absent_stays_claimed() {
+    use crate::store::{AtomicStore, FileStore, MemoryStore, PutOptions};
+
+    let (request, credential, receipt) = hash_replay_fixture();
+    let hash: B256 = receipt["transactionHash"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let key = format!("mpp:charge:{hash:#x}");
+
+    let dir = std::env::temp_dir().join(format!("mpp-legacy-hash-{}", uuid::Uuid::new_v4()));
+    #[allow(unused_mut)]
+    let mut stores: Vec<Arc<dyn AtomicStore>> = vec![
+        Arc::new(MemoryStore::new()),
+        Arc::new(FileStore::new(&dir).unwrap()),
+    ];
+    #[cfg(feature = "sqlite-store")]
+    stores.push(Arc::new(crate::store::SqlStore::new(Arc::new(
+        std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+    ))));
+    for store in stores {
+        store
+            .put(&key, serde_json::Value::Bool(true), PutOptions::default())
+            .await
+            .unwrap();
+        let err = mocked_hash_method(&receipt, 2)
+            .with_store(store)
+            .verify(&credential, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+            "got: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ==================== Credential grace ====================

@@ -274,8 +274,7 @@ where
 
         if let Some(store) = &self.store {
             if reserve {
-                let claimed = store
-                    .put_if_absent(&replay_key, serde_json::Value::Bool(true))
+                let claimed = super::claim_replay_key(store.as_ref(), &replay_key, None)
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to record tx hash: {e}"))
@@ -285,12 +284,15 @@ where
                         "Transaction hash has already been used.",
                     ));
                 }
-            } else if store
-                .get(&replay_key)
-                .await
-                .map_err(|e| VerificationError::internal(format!("Failed to check tx hash: {e}")))?
-                .is_some()
-            {
+            } else if super::holds_replay_key(
+                store
+                    .get(&replay_key)
+                    .await
+                    .map_err(|e| {
+                        VerificationError::internal(format!("Failed to check tx hash: {e}"))
+                    })?
+                    .as_ref(),
+            ) {
                 return Err(VerificationError::credential_replayed(
                     "Transaction hash has already been used.",
                 ));
