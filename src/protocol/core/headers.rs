@@ -2688,6 +2688,38 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_www_authenticate_all_checks_padding_once_beside_line_breaks() {
+        // A CR, LF or FF elsewhere in the field doesn't make each Payment
+        // Challenge read its own SP/HTAB padding again: positions are found
+        // once, and every Challenge still parses or fails on its own bytes.
+        let padding: String = (0..2048)
+            .map(|i| if i % 3 == 0 { '\t' } else { ' ' })
+            .collect();
+        let challenge = format!(
+            "Payment id=a,{padding}realm=api,{padding}method=tempo,{padding}intent=charge,{padding}request=e30"
+        );
+        let header = format!(
+            "Basic realm=\"x\r\nx\", {}",
+            vec![challenge.as_str(); 48].join(", ")
+        );
+        let all = parse_www_authenticate_all([header.as_str()]);
+        assert_eq!(all.len(), 48);
+        assert!(all.iter().all(Result::is_ok));
+
+        let broken = format!(
+            "{header}, Payment id=b,{padding}\nrealm=api, method=tempo, intent=charge, request=e30"
+        );
+        let all = parse_www_authenticate_all([broken.as_str()]);
+        assert_eq!(all.len(), 49);
+        assert!(all[..48].iter().all(Result::is_ok));
+        assert!(all[48]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("whitespace other than SP or HTAB"));
+    }
+
+    #[test]
     fn test_parse_www_authenticate_ends_params_at_tchar_scheme() {
         for header in [
             "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, Custom.Auth realm=\"x\"",
