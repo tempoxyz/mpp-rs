@@ -39,7 +39,7 @@ use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{
     ChargeMethod as ChargeMethodTrait, ChargeValidation, VerificationError,
 };
-use crate::store::Store;
+use crate::store::AtomicStore;
 
 use super::transfers::{get_request_transfers, Transfer, MAX_SPLITS};
 use super::{
@@ -230,12 +230,12 @@ fn ensure_submission_mode_allowed(
 pub struct ChargeMethod<P> {
     provider: Arc<P>,
     fee_payer_signer: Option<Arc<super::DynSigner>>,
-    store: Option<Arc<dyn Store>>,
+    store: Option<Arc<dyn AtomicStore>>,
     authenticated_expiry: bool,
-    proof_store: Option<Arc<dyn Store>>,
+    proof_store: Option<Arc<dyn AtomicStore>>,
     /// Proof store for HMAC-authenticated verification when [`Self::proof_store`]
     /// is unset. Its reservations expire with their Challenge, so it stays bounded.
-    authenticated_proof_store: Option<Arc<dyn Store>>,
+    authenticated_proof_store: Option<Arc<dyn AtomicStore>>,
     cached_chain_id: Arc<OnceCell<u64>>,
     fee_payer_policy_override: Option<FeePayerPolicyOverride>,
     validate_sender: Option<Arc<ValidateSenderCallback>>,
@@ -484,12 +484,13 @@ where
     /// per challenge id. Pass a shared backend (Redis, SQL, etc.) when several
     /// instances verify credentials for the same realm.
     ///
-    /// The store must support atomic [`Store::put_if_absent`], else verification
-    /// fails closed with `StoreError::AtomicUnsupported`.
+    /// Replay keys are claimed with [`try_claim`](crate::store::try_claim), as
+    /// mppx's charge server claims them, so the store must be an [`AtomicStore`].
+    /// Keys recorded by earlier versions stay claimed.
     /// Once authenticated proof verification enables expiry in this store, all proof
     /// consumers sharing it must use the HMAC-authenticated server path. Direct
     /// verification then fails closed, even after individual replay markers expire.
-    pub fn with_store(mut self, store: Arc<dyn Store>) -> Self {
+    pub fn with_store(mut self, store: Arc<dyn AtomicStore>) -> Self {
         self.proof_store = Some(Arc::clone(&store));
         self.store = Some(store);
         self
@@ -649,14 +650,13 @@ where
                 )
                 .await?;
             if let Some(store) = self.active_proof_store() {
-                if store
+                let recorded = store
                     .get(&Self::proof_replay_key(credential))
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to check proof: {e}"))
-                    })?
-                    .is_some()
-                {
+                    })?;
+                if holds_replay_key(recorded.as_ref()) {
                     return Err(VerificationError::credential_replayed(
                         "Proof credential has already been used.",
                     ));
@@ -988,3 +988,33 @@ fn ensure_challenge_not_expired(expires: Option<&str>) -> Result<(), Verificatio
 
 #[cfg(test)]
 mod tests;
+
+/// Claims the replay key `key` with no expiry (mppx's `never`), as charge replay keys
+/// have always been kept, optionally for `owner` to release with
+/// [`release_claim`](crate::store::release_claim).
+///
+/// A key an earlier version recorded with `put_if_absent` holds a value that isn't a
+/// replay marker, so it stays claimed.
+pub(super) async fn claim_replay_key(
+    store: &dyn AtomicStore,
+    key: &str,
+    owner: Option<&str>,
+) -> Result<bool, crate::store::StoreError> {
+    crate::store::try_claim(store, key, crate::store::NEVER_EXPIRES, owner).await
+}
+
+/// Whether a value read at a replay key holds it: any value but a replay marker whose
+/// expiry has passed, as mppx reads a hash claim without claiming it.
+pub(super) fn holds_replay_key(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|value| {
+        crate::store::ReplayMarker::from_value(value)
+            .is_none_or(|marker| marker.expires as u128 > unix_now_millis())
+    })
+}
+
+fn unix_now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
