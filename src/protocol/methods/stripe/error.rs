@@ -91,6 +91,9 @@ pub struct StripeErrorFields {
     pub payment_intent: Option<String>,
     /// That PaymentIntent's status, when known.
     pub status: Option<String>,
+    /// Whether Stripe replayed the stored answer to an earlier request with
+    /// the same idempotency key.
+    pub replayed: bool,
 }
 
 /// A Stripe charge's PaymentIntent was refused or did not succeed, as mppx's
