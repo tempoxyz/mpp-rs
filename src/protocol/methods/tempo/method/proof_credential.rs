@@ -8,7 +8,7 @@ use alloy::sol_types::SolCall;
 use tempo_alloy::contracts::precompiles::{
     IAccountKeychain, ISignatureVerifier, ACCOUNT_KEYCHAIN_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
 };
-use tempo_alloy::primitives::transaction::KeychainVersion;
+use tempo_alloy::primitives::transaction::{AccountSignature, KeychainVersion};
 use tempo_alloy::TempoNetwork;
 
 use crate::protocol::core::PaymentCredential;
@@ -237,6 +237,9 @@ where
             return Ok(false);
         }
 
+        let AccountSignature::Primitive(root_signature) = authorization.signature() else {
+            return Ok(false);
+        };
         // The account's root key signed the authorization and is still active,
         // and `authorizeKey` would not refuse the access key or its witness.
         let root_signed = self
@@ -245,7 +248,7 @@ where
                 ISignatureVerifier::verifyCall {
                     signer: account,
                     hash: authorization.signature_hash(),
-                    signature: authorization.signature.to_bytes(),
+                    signature: root_signature.to_bytes(),
                 },
                 false,
             )
