@@ -4,6 +4,12 @@
 //! Shared Payment Token (SPT). Supports both a pre-configured Stripe SDK
 //! client and raw secret key modes.
 //!
+//! Each Credential's charge is recorded in an [`AtomicStore`], as mppx's
+//! `stripe.charge({ store })`: a charge whose outcome is unknown is answered
+//! with a 500 and `Retry-After`, and the same Credential sent again pays for
+//! the request once Stripe's PaymentIntent succeeded (see
+//! [`ChargeMethod::with_store`]).
+//!
 //! # Example
 //!
 //! ```ignore
@@ -17,10 +23,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use crate::protocol::core::{PaymentCredential, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ChargeMethod as ChargeMethodTrait, VerificationError};
+use crate::store::{AtomicStore, AtomicStoreExt, Change, MemoryStore, PutOptions};
 
 use super::error::{
     api_error_fields, classify, is_not_charged_status, StripeChargeCode, StripeChargeError,
@@ -35,11 +45,254 @@ const SDK_IDENTIFIER: &str = concat!("mpp-rs/", env!("CARGO_PKG_VERSION"));
 /// Stripe's limit for a metadata value, in characters.
 const MAX_METADATA_VALUE_CHARS: usize = 500;
 
+/// Seconds a client waits before sending a Credential with an unknown
+/// outcome again, as mppx's `retryAfterSeconds`.
+const RETRY_AFTER_SECONDS: f64 = 2.0;
+
+/// How long a reservation stands for its request while it waits on Stripe,
+/// in milliseconds, as mppx's `leaseMs`: longer than the Stripe SDKs'
+/// 80-second request timeout. Past it, the reservation counts as pending.
+const LEASE_MS: u64 = 90_000;
+
+/// How long Stripe keeps an idempotency key's result, in milliseconds.
+const IDEMPOTENCY_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// Minimal Stripe PaymentIntent response fields.
 #[derive(serde::Deserialize)]
 struct PaymentIntentResponse {
     id: String,
     status: String,
+    /// Read only to check a PaymentIntent against a request, so a create's
+    /// answer never fails on its shape.
+    #[serde(default)]
+    amount: serde_json::Value,
+    #[serde(default)]
+    currency: serde_json::Value,
+}
+
+impl PaymentIntentResponse {
+    /// Whether the PaymentIntent charges the request's amount and currency.
+    fn charges(&self, request: &ChargeRequest) -> bool {
+        let amount = self
+            .amount
+            .as_u64()
+            .or_else(|| self.amount.as_str()?.parse().ok());
+        amount.is_some()
+            && request.amount.trim().parse::<u64>().ok() == amount
+            && self
+                .currency
+                .as_str()
+                .is_some_and(|currency| currency.eq_ignore_ascii_case(&request.currency))
+    }
+}
+
+/// A PaymentIntent a create returned: its ID and status, and whether Stripe
+/// replayed the stored result of an earlier request with the same
+/// idempotency key.
+struct CreatedIntent {
+    id: String,
+    status: String,
+    replayed: bool,
+}
+
+/// Why a PaymentIntent create failed.
+enum CreateFailure {
+    /// Stripe refused the charge, or its outcome is unknown.
+    Charge(Box<StripeChargeError>),
+    /// Stripe replayed a 5xx it stored for this idempotency key: the first
+    /// request's outcome stays unknown, and sending it again replays the same
+    /// 5xx, so it is answered without `Retry-After`.
+    ReplayedUnknown(Box<StripeChargeError>),
+    /// The first request with this idempotency key is still in flight.
+    InFlight,
+    /// Any other failure, such as a request that could not be built.
+    Other(VerificationError),
+}
+
+impl CreateFailure {
+    fn charge(error: StripeChargeError) -> Self {
+        Self::Charge(Box::new(error))
+    }
+}
+
+/// A Credential's charge record in the method's store, as mppx's
+/// `charge.ChargeRecord`: `reserved` by the request sending it to Stripe
+/// until its lease runs out, `pending` once its outcome is unknown, and
+/// `served` once a success pays for a request. Each keeps its own expiry, in
+/// Unix milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+enum ChargeRecord {
+    Pending {
+        expires: u64,
+        /// The pending charge's PaymentIntent, once Stripe returned one.
+        payment_intent: Option<String>,
+        /// The `mpp_sdk` metadata the charge was first sent with.
+        sdk: Option<String>,
+        /// The Connect account the charge was first sent to, when not the
+        /// platform's.
+        stripe_account: Option<String>,
+    },
+    Served {
+        expires: u64,
+        /// The request that claimed it, so a claim whose store write landed
+        /// but reported an error can tell its own write from another
+        /// request's. mppx doesn't write it, and reading ignores it.
+        owner: Option<String>,
+    },
+    Reserved {
+        expires: u64,
+        /// When the reservation stops standing for its request.
+        lease: u64,
+        /// The request that reserved it.
+        owner: String,
+        /// The `mpp_sdk` metadata the charge is sent with.
+        sdk: Option<String>,
+        /// The Connect account the charge is sent to, when not the
+        /// platform's.
+        stripe_account: Option<String>,
+    },
+}
+
+impl ChargeRecord {
+    const PENDING: &'static str = "mppx:stripe:pending";
+    const SERVED: &'static str = "mppx:stripe:served";
+    const RESERVED: &'static str = "mppx:stripe:reserved";
+
+    /// The record `value` holds if it is one that hasn't expired, as mppx's
+    /// `isLive`. An `sdk` other than a string reads as none, as mppx's
+    /// `sdkOf`.
+    fn live(value: Option<&serde_json::Value>) -> Option<Self> {
+        let value = value?;
+        let number = |name: &str| value.get(name)?.as_f64().filter(|n| n.is_finite());
+        let string = |name: &str| value.get(name)?.as_str().map(str::to_owned);
+        let expires = number("expires")?;
+        if expires <= now_ms() as f64 {
+            return None;
+        }
+        let expires = expires as u64;
+        match value.get("type")?.as_str()? {
+            Self::PENDING => Some(Self::Pending {
+                expires,
+                payment_intent: string("paymentIntent").filter(|id| !id.is_empty()),
+                sdk: string("sdk"),
+                stripe_account: string("stripeAccount").filter(|id| !id.is_empty()),
+            }),
+            Self::SERVED => Some(Self::Served {
+                expires,
+                owner: string("owner"),
+            }),
+            Self::RESERVED => Some(Self::Reserved {
+                expires,
+                lease: number("lease")? as u64,
+                owner: string("owner")?,
+                sdk: string("sdk"),
+                stripe_account: string("stripeAccount").filter(|id| !id.is_empty()),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The record as mppx stores it.
+    fn to_value(&self) -> serde_json::Value {
+        let mut value = serde_json::Map::new();
+        let mut insert = |name: &str, field: Option<&str>| {
+            if let Some(field) = field {
+                value.insert(name.into(), field.into());
+            }
+        };
+        match self {
+            Self::Pending {
+                expires,
+                payment_intent,
+                sdk,
+                stripe_account,
+            } => {
+                insert("paymentIntent", payment_intent.as_deref());
+                // An empty identifier is still the one the create was sent with.
+                insert("sdk", sdk.as_deref());
+                insert("stripeAccount", stripe_account.as_deref());
+                insert("type", Some(Self::PENDING));
+                value.insert("expires".into(), (*expires).into());
+            }
+            Self::Served { expires, owner } => {
+                insert("owner", owner.as_deref());
+                insert("type", Some(Self::SERVED));
+                value.insert("expires".into(), (*expires).into());
+            }
+            Self::Reserved {
+                expires,
+                lease,
+                owner,
+                sdk,
+                stripe_account,
+            } => {
+                insert("owner", Some(owner));
+                insert("sdk", sdk.as_deref());
+                insert("stripeAccount", stripe_account.as_deref());
+                insert("type", Some(Self::RESERVED));
+                value.insert("expires".into(), (*expires).into());
+                value.insert("lease".into(), (*lease).into());
+            }
+        }
+        serde_json::Value::Object(value)
+    }
+
+    fn expires(&self) -> u64 {
+        match self {
+            Self::Pending { expires, .. }
+            | Self::Served { expires, .. }
+            | Self::Reserved { expires, .. } => *expires,
+        }
+    }
+
+    fn sdk(&self) -> Option<&str> {
+        match self {
+            Self::Pending { sdk, .. } | Self::Reserved { sdk, .. } => sdk.as_deref(),
+            Self::Served { .. } => None,
+        }
+    }
+
+    fn stripe_account(&self) -> Option<&str> {
+        match self {
+            Self::Pending { stripe_account, .. } | Self::Reserved { stripe_account, .. } => {
+                stripe_account.as_deref()
+            }
+            Self::Served { .. } => None,
+        }
+    }
+}
+
+/// This request's reservation of a Credential's charge.
+#[derive(Debug, Clone)]
+struct Reservation {
+    lease: u64,
+    owner: String,
+}
+
+/// A reserved charge: when its record expires, the Connect account and SDK
+/// identifier it was first sent with, and either this request's
+/// reservation or, when recovering a charge an earlier request left pending,
+/// the PaymentIntent that request got, when known.
+#[derive(Debug, Clone)]
+struct Reserved {
+    expires: u64,
+    payment_intent: Option<String>,
+    sdk: Option<String>,
+    stripe_account: Option<String>,
+    reservation: Option<Reservation>,
+}
+
+/// The facts about one charge attempt that recording its outcome needs.
+struct Attempt<'a> {
+    key: &'a str,
+    /// When the Credential's record expires.
+    expires: u64,
+    challenge_expires: Option<&'a str>,
+    /// The Connect account the charge was sent to, or was first sent to when
+    /// recovering, when not the platform's: the one its PaymentIntent is on.
+    stripe_account: Option<&'a str>,
+    /// The SDK identifier the charge's create was sent with, once known.
+    sent_sdk: Option<&'a str>,
 }
 
 /// Future returned by a Stripe Connect settlement resolver.
@@ -92,6 +345,10 @@ pub struct ChargeMethod {
     api_base: String,
     client: reqwest::Client,
     connect: Option<Connect>,
+    store: Arc<dyn AtomicStore>,
+    /// Whether `store` is this method's own in-memory store, which drops
+    /// expired pending records itself.
+    own_store: bool,
 }
 
 impl ChargeMethod {
@@ -114,6 +371,43 @@ impl ChargeMethod {
             api_base: DEFAULT_STRIPE_API_BASE.to_string(),
             client: reqwest::Client::new(),
             connect: None,
+            store: Arc::new(MemoryStore::new()),
+            own_store: true,
+        }
+    }
+
+    /// Record each Credential's charge in `store`, as mppx's `store` option
+    /// does (default: an in-memory store for this method and its clones).
+    ///
+    /// Records are keyed by the Challenge and a SHA-256 digest of the shared
+    /// payment token, the scope of Stripe's idempotency key. A charge is
+    /// reserved before it is sent to Stripe, so a copy of the Credential sent
+    /// meanwhile is refused; if that write fails, verification fails with an
+    /// internal error and Stripe is not called. A charge whose outcome is
+    /// unknown (no response from Stripe, a Stripe 5xx, or a PaymentIntent
+    /// still `processing`) is recorded as pending and answered with a 500
+    /// and `Retry-After`. The same Credential sent again gets Stripe's stored
+    /// result for the first request (same idempotency key) and, once the
+    /// PaymentIntent succeeded, pays for that request once.
+    ///
+    /// A charge sent to Stripe runs to completion on its own task, so its
+    /// outcome is recorded even when the request that sent it is dropped.
+    ///
+    /// Share one store across instances so a retry can land on any of them.
+    /// Records stop counting a minute after the Challenge expires (at most 24
+    /// hours); a served record is written with that expiry, a refused
+    /// charge's record is deleted, and a pending record that is never retried
+    /// stays in a shared store until the store reclaims it.
+    pub fn with_store(mut self, store: Arc<dyn AtomicStore>) -> Self {
+        self.store = store;
+        self.own_store = false;
+        self
+    }
+
+    pub(crate) fn with_store_config(self, store: Option<Arc<dyn AtomicStore>>) -> Self {
+        match store {
+            Some(store) => self.with_store(store),
+            None => self,
         }
     }
 
@@ -177,7 +471,7 @@ impl ChargeMethod {
         idempotency_key: &str,
         metadata: &HashMap<String, String>,
         settlement: Option<&ConnectSettlement>,
-    ) -> Result<(String, String), VerificationError> {
+    ) -> Result<CreatedIntent, CreateFailure> {
         let url = format!("{}/v1/payment_intents", self.api_base);
 
         let mut params = vec![
@@ -225,16 +519,7 @@ impl ChargeMethod {
         }
         let response = builder
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .header(
-                "Authorization",
-                format!(
-                    "Basic {}",
-                    base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        format!("{}:", self.secret_key)
-                    )
-                ),
-            )
+            .header("Authorization", self.authorization())
             .header("Idempotency-Key", idempotency_key)
             .form(&params)
             .send()
@@ -242,59 +527,66 @@ impl ChargeMethod {
             .map_err(|e| {
                 // A request that could not be built was never sent.
                 if e.is_builder() {
-                    return VerificationError::internal("Failed to build the Stripe request");
+                    return CreateFailure::Other(VerificationError::internal(
+                        "Failed to build the Stripe request",
+                    ));
                 }
                 // No response: Stripe may have created and confirmed the
                 // PaymentIntent.
-                charge_failure(StripeErrorFields::default())
+                let stripe = StripeErrorFields::default();
+                CreateFailure::charge(StripeChargeError::new(classify(&stripe), stripe))
             })?;
+
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        // https://docs.stripe.com/error-low-level#idempotency
+        let replayed = header("idempotent-replayed").as_deref() == Some("true");
+        let request_id = header("request-id").filter(|v| !v.is_empty());
 
         if !response.status().is_success() {
             let status = response.status();
-            // A 409 means the first request with this idempotency key is
-            // still in flight; a replayed client error is its final answer.
-            // Either way this credential was already used, as mppx's
-            // `CredentialReplayedError`. A different Challenge uses a
-            // different key. A replayed server error leaves the first
-            // request's outcome unknown, so it is classified below.
+            // Stripe stored a 5xx for this idempotency key: the first
+            // request's outcome stays unknown, and sending it again replays
+            // the same 5xx, so it is answered without `Retry-After`.
+            // Its body can name the PaymentIntent, which recovery then reads.
+            if status.is_server_error() && replayed {
+                let body = response.text().await.unwrap_or_default();
+                let error = error_object(&body);
+                return Err(CreateFailure::ReplayedUnknown(Box::new(
+                    StripeChargeError::new(
+                        StripeChargeCode::OutcomeUnknown,
+                        StripeErrorFields {
+                            status_code: Some(status.as_u16()),
+                            request_id,
+                            replayed,
+                            ..error.as_ref().map(api_error_fields).unwrap_or_default()
+                        },
+                    ),
+                )));
+            }
+            // The first request with this idempotency key is still in
+            // flight. A different Challenge uses a different key.
             if status == reqwest::StatusCode::CONFLICT {
-                return Err(VerificationError::credential_replayed(
-                    "Payment is already being processed",
-                ));
+                return Err(CreateFailure::InFlight);
             }
-            if !status.is_server_error()
-                && response
-                    .headers()
-                    .get("idempotent-replayed")
-                    .and_then(|v| v.to_str().ok())
-                    == Some("true")
-            {
-                return Err(VerificationError::credential_replayed(
-                    "Payment has already been processed",
-                ));
-            }
-            let request_id = response
-                .headers()
-                .get("request-id")
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned);
             let body = response.text().await.unwrap_or_default();
-            let error = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .map(|v| v["error"].clone())
-                .filter(serde_json::Value::is_object);
-            let Some(error) = error else {
+            let Some(error) = error_object(&body) else {
                 // Without a readable error, nothing shows the request was
                 // refused.
-                return Err(charge_error(
+                return Err(CreateFailure::charge(StripeChargeError::new(
                     StripeChargeCode::OutcomeUnknown,
                     StripeErrorFields {
                         status_code: Some(status.as_u16()),
                         request_id,
+                        replayed,
                         ..Default::default()
                     },
-                ));
+                )));
             };
             // The first request with this key may still complete, as mppx
             // answers an idempotency conflict. Stripe reports one as a client
@@ -304,36 +596,537 @@ impl ChargeMethod {
                 && (error["type"] == "idempotency_error"
                     || error["code"] == "idempotency_key_in_use")
             {
-                return Err(VerificationError::credential_replayed(
-                    "Payment is already being processed",
-                ));
+                return Err(CreateFailure::InFlight);
             }
-            return Err(charge_failure(StripeErrorFields {
+            // A replayed refusal is the first request's final answer.
+            let stripe = StripeErrorFields {
                 status_code: Some(status.as_u16()),
                 request_id,
+                replayed,
                 ..api_error_fields(&error)
-            }));
+            };
+            return Err(CreateFailure::charge(StripeChargeError::new(
+                classify(&stripe),
+                stripe,
+            )));
         }
 
-        // https://docs.stripe.com/error-low-level#idempotency
-        let replayed = response
-            .headers()
-            .get("idempotent-replayed")
-            .and_then(|v| v.to_str().ok())
-            == Some("true");
-        let pi: PaymentIntentResponse = response.json().await.map_err(|e| {
-            VerificationError::internal(format!("Failed to parse Stripe response: {e}"))
+        let status = response.status();
+        // Stripe answered with a success, so the PaymentIntent exists and may
+        // have charged: a body that can't be read leaves the outcome unknown.
+        let pi: PaymentIntentResponse = response.json().await.map_err(|_| {
+            CreateFailure::charge(StripeChargeError::new(
+                StripeChargeCode::OutcomeUnknown,
+                StripeErrorFields {
+                    status_code: Some(status.as_u16()),
+                    request_id,
+                    replayed,
+                    ..Default::default()
+                },
+            ))
         })?;
         // A replayed response is the PaymentIntent an earlier request with
-        // this idempotency key created, whatever its status, so this
-        // credential was already used, as mppx's `CredentialReplayedError`.
-        if replayed {
-            return Err(VerificationError::credential_replayed(
-                "Payment has already been processed",
-            ));
-        }
+        // this idempotency key created, whatever its status: `verify` decides
+        // whether it pays for this request.
+        Ok(CreatedIntent {
+            id: pi.id,
+            status: pi.status,
+            replayed,
+        })
+    }
 
-        Ok((pi.id, pi.status))
+    /// The `Authorization` header for the secret key.
+    fn authorization(&self) -> String {
+        format!(
+            "Basic {}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                format!("{}:", self.secret_key)
+            )
+        )
+    }
+
+    /// Reads a PaymentIntent's current status, on the Connect account it was
+    /// created on (none for the platform), as mppx's
+    /// `GET /v1/payment_intents/:id`.
+    async fn retrieve_payment_intent(
+        &self,
+        id: &str,
+        stripe_account: Option<&str>,
+    ) -> Result<PaymentIntentResponse, ()> {
+        let mut url = reqwest::Url::parse(&self.api_base).map_err(drop)?;
+        url.path_segments_mut()
+            .map_err(drop)?
+            .pop_if_empty()
+            .extend(["v1", "payment_intents", id]);
+        let mut builder = self.client.get(url);
+        if let Some(account) = stripe_account {
+            builder = builder.header("Stripe-Account", account);
+        }
+        let response = builder
+            .header("Authorization", self.authorization())
+            .send()
+            .await
+            .map_err(drop)?;
+        if !response.status().is_success() {
+            return Err(());
+        }
+        response.json().await.map_err(drop)
+    }
+
+    /// Reads a PaymentIntent's status again, on the Connect account the
+    /// charge is on; a failed read leaves the outcome unknown, with `status`
+    /// the one last seen. A PaymentIntent for another amount or currency
+    /// than `request` doesn't pay for it, and its record is left as is.
+    async fn read(
+        &self,
+        attempt: &Attempt<'_>,
+        id: &str,
+        status: &str,
+        request: &ChargeRequest,
+    ) -> Result<String, VerificationError> {
+        match self
+            .retrieve_payment_intent(id, attempt.stripe_account)
+            .await
+        {
+            Ok(pi) if pi.charges(request) => Ok(pi.status),
+            Ok(_) => Err(VerificationError::new(
+                "Stripe PaymentIntent does not match the request",
+            )),
+            Err(()) => Err(self.unsettled(status_error(id, status), attempt).await),
+        }
+    }
+
+    /// Reserves a Credential's charge before it is sent to Stripe, as mppx's
+    /// `reserve`. Returns this request's reservation, or none when an earlier
+    /// request left the charge pending: the only case in which Stripe's
+    /// replayed result can pay for this request. A Credential already served
+    /// is a replay, one reserved by a request still in flight is already
+    /// being processed, and a store that can't be written stops the charge
+    /// before Stripe sees it. A reservation whose lease ran out (its request
+    /// crashed, or couldn't record a success) counts as pending.
+    async fn reserve(
+        &self,
+        key: &str,
+        expires: u64,
+        stripe_account: Option<&str>,
+        sdk: Option<&str>,
+        owner: &str,
+    ) -> Result<Reserved, VerificationError> {
+        enum Outcome {
+            Reserved(Reserved),
+            /// A reservation whose lease ran out, now pending.
+            Lapsed(Reserved),
+            Served,
+            InFlight,
+        }
+        let reservation = Reservation {
+            lease: now_ms().saturating_add(LEASE_MS),
+            owner: owner.to_owned(),
+        };
+        let outcome = self
+            .store
+            .update(key, |current| match ChargeRecord::live(current.as_ref()) {
+                None => {
+                    let record = ChargeRecord::Reserved {
+                        expires,
+                        lease: reservation.lease,
+                        owner: reservation.owner.clone(),
+                        sdk: sdk.map(str::to_owned),
+                        stripe_account: stripe_account.map(str::to_owned),
+                    };
+                    Change::set(
+                        record.to_value(),
+                        Outcome::Reserved(Reserved {
+                            expires,
+                            payment_intent: None,
+                            sdk: sdk.map(str::to_owned),
+                            stripe_account: stripe_account.map(str::to_owned),
+                            reservation: Some(reservation.clone()),
+                        }),
+                    )
+                }
+                Some(ChargeRecord::Reserved {
+                    expires,
+                    lease,
+                    sdk,
+                    stripe_account,
+                    ..
+                }) if lease <= now_ms() => {
+                    let record = ChargeRecord::Pending {
+                        expires,
+                        payment_intent: None,
+                        sdk: sdk.clone(),
+                        stripe_account: stripe_account.clone(),
+                    };
+                    Change::set(
+                        record.to_value(),
+                        Outcome::Lapsed(Reserved {
+                            expires,
+                            payment_intent: None,
+                            sdk,
+                            stripe_account,
+                            reservation: None,
+                        }),
+                    )
+                }
+                Some(ChargeRecord::Pending {
+                    expires,
+                    payment_intent,
+                    sdk,
+                    stripe_account,
+                }) => Change::noop(Outcome::Reserved(Reserved {
+                    expires,
+                    payment_intent,
+                    sdk,
+                    stripe_account,
+                    reservation: None,
+                })),
+                Some(ChargeRecord::Served { .. }) => Change::noop(Outcome::Served),
+                Some(ChargeRecord::Reserved { .. }) => Change::noop(Outcome::InFlight),
+            })
+            .await
+            .map_err(|e| {
+                VerificationError::internal("Failed to record the Stripe charge").with_source(e)
+            })?;
+        match outcome {
+            Outcome::Reserved(reserved) => Ok(reserved),
+            Outcome::Lapsed(reserved) => {
+                self.drop_expired(key, reserved.expires);
+                Ok(reserved)
+            }
+            Outcome::Served => Err(VerificationError::credential_replayed(
+                "Payment has already been processed",
+            )),
+            Outcome::InFlight => Err(VerificationError::credential_replayed(
+                "Payment is already being processed",
+            )),
+        }
+    }
+
+    /// Deletes a Credential's record once Stripe has definitively not
+    /// charged for it: this request's own reservation (`owner`) or, when
+    /// recovering, the pending record.
+    async fn release(&self, key: &str, owner: Option<&str>) {
+        let _ = self
+            .store
+            .update(key, |current| {
+                let releasable = match (ChargeRecord::live(current.as_ref()), owner) {
+                    (Some(ChargeRecord::Reserved { owner: held, .. }), Some(owner)) => {
+                        held == owner
+                    }
+                    (Some(ChargeRecord::Pending { .. }), None) => true,
+                    _ => false,
+                };
+                if releasable {
+                    Change::delete(())
+                } else {
+                    Change::noop(())
+                }
+            })
+            .await;
+    }
+
+    /// Answers a charge whose outcome is unknown with an internal error
+    /// caused by it, and records the charge as pending, with its
+    /// PaymentIntent when known, so the same Credential sent again recovers
+    /// Stripe's result, as mppx's `unsettled`. It adds `Retry-After` when the
+    /// record was written and a retry can land before the Challenge or the
+    /// record expires. A pending record keeps its expiry, Connect account and
+    /// SDK identifier; a served one is left as is, without `Retry-After`.
+    async fn unsettled(
+        &self,
+        error: StripeChargeError,
+        attempt: &Attempt<'_>,
+    ) -> VerificationError {
+        let recorded = self
+            .store
+            .update(attempt.key, |current| {
+                let current = ChargeRecord::live(current.as_ref());
+                if let Some(ChargeRecord::Served { .. }) = current {
+                    return Change::noop(None);
+                }
+                let record = pending(
+                    current.as_ref(),
+                    attempt,
+                    error.stripe.payment_intent.as_deref(),
+                );
+                let expires = record.expires();
+                let was_pending = matches!(current, Some(ChargeRecord::Pending { .. }));
+                Change::set(record.to_value(), Some((expires, was_pending)))
+            })
+            .await
+            .ok()
+            .flatten();
+        match recorded {
+            Some((expires, was_pending)) => {
+                // A record that was already pending has its cleanup.
+                if !was_pending {
+                    self.drop_expired(attempt.key, expires);
+                }
+                unknown(
+                    error,
+                    Some(RETRY_AFTER_SECONDS),
+                    attempt.challenge_expires,
+                    Some(expires),
+                )
+            }
+            None => unknown(error, None, attempt.challenge_expires, None),
+        }
+    }
+
+    /// Claims a success for its request, once, as mppx's `claim`: the
+    /// Credential's record becomes served unless it already is, which makes
+    /// this request a replay. `claimant` marks the served record as this
+    /// request's.
+    ///
+    /// When that write fails, the record is read again: the write may have
+    /// landed though the store reported an error, and otherwise the charge
+    /// is recorded as pending with its PaymentIntent, so the same Credential
+    /// sent again recovers it at once. When neither can be written, the
+    /// request gets an internal error with `Retry-After` for when its record
+    /// can be recovered: after the reservation's lease, or at once when the
+    /// charge was already pending.
+    async fn claim(
+        &self,
+        attempt: &Attempt<'_>,
+        payment_intent: &str,
+        reservation: Option<&Reservation>,
+        claimant: &str,
+    ) -> Result<(), VerificationError> {
+        enum Found {
+            Claimed,
+            Served,
+            Pending { expires: u64, was_pending: bool },
+        }
+        let expires = attempt.expires;
+        let served = ChargeRecord::Served {
+            expires,
+            owner: Some(claimant.to_owned()),
+        };
+        let claimed = self
+            .store
+            .update(attempt.key, |current| {
+                match ChargeRecord::live(current.as_ref()) {
+                    Some(ChargeRecord::Served { .. }) => Change::noop(false),
+                    _ => Change::set(served.to_value(), true),
+                }
+            })
+            .await;
+        let found = match claimed {
+            Ok(true) => Ok(Found::Claimed),
+            Ok(false) => Ok(Found::Served),
+            Err(_) => {
+                self.store
+                    .update(attempt.key, |current| {
+                        let current = ChargeRecord::live(current.as_ref());
+                        match &current {
+                            Some(ChargeRecord::Served { owner, .. }) => {
+                                Change::noop(if owner.as_deref() == Some(claimant) {
+                                    Found::Claimed
+                                } else {
+                                    Found::Served
+                                })
+                            }
+                            _ => {
+                                let record =
+                                    pending(current.as_ref(), attempt, Some(payment_intent));
+                                let found = Found::Pending {
+                                    expires: record.expires(),
+                                    was_pending: matches!(
+                                        current,
+                                        Some(ChargeRecord::Pending { .. })
+                                    ),
+                                };
+                                Change::set(record.to_value(), found)
+                            }
+                        }
+                    })
+                    .await
+            }
+        };
+        let succeeded = || {
+            StripeChargeError::new(
+                StripeChargeCode::OutcomeUnknown,
+                StripeErrorFields {
+                    payment_intent: Some(payment_intent.to_owned()),
+                    status: Some("succeeded".to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        match found {
+            Ok(Found::Claimed) => {
+                self.expire_served(attempt.key, &served).await;
+                Ok(())
+            }
+            Ok(Found::Served) => Err(VerificationError::credential_replayed(
+                "Payment has already been processed",
+            )),
+            Ok(Found::Pending {
+                expires,
+                was_pending,
+            }) => {
+                if !was_pending {
+                    self.drop_expired(attempt.key, expires);
+                }
+                Err(unknown(
+                    succeeded(),
+                    Some(RETRY_AFTER_SECONDS),
+                    attempt.challenge_expires,
+                    Some(expires),
+                ))
+            }
+            Err(_) => {
+                self.drop_expired(attempt.key, expires);
+                let retry_after = match reservation {
+                    Some(reservation) => (reservation.lease as f64 - now_ms() as f64) / 1000.0,
+                    None => RETRY_AFTER_SECONDS,
+                };
+                Err(unknown(
+                    succeeded(),
+                    Some(retry_after),
+                    attempt.challenge_expires,
+                    Some(expires),
+                ))
+            }
+        }
+    }
+
+    /// Gives a served record its expiry in the store's backend, so the store
+    /// can reclaim it. Served is final (nothing moves a record out of it), so
+    /// writing it again can't undo a transition. When the store refuses it
+    /// (a store that is full, or unavailable), the record is deleted once it
+    /// expires instead, whatever the store.
+    async fn expire_served(&self, key: &str, served: &ChargeRecord) {
+        let expires = served.expires();
+        let ttl = expires.saturating_sub(now_ms());
+        if ttl == 0 {
+            return;
+        }
+        if self
+            .store
+            .put(
+                key,
+                served.to_value(),
+                PutOptions::with_ttl(Duration::from_millis(ttl)),
+            )
+            .await
+            .is_err()
+        {
+            // The store's own error can hold its backend's text: never logged.
+            tracing::error!("mpp: stripe charge record failed");
+            self.delete_when_expired(key, expires);
+        }
+    }
+
+    /// With the method's own in-memory store, deletes a record left pending
+    /// or reserved once it expires, as mppx's `dropExpired`. A shared store
+    /// keeps it until the key is written again or its own cleanup runs.
+    fn drop_expired(&self, key: &str, expires: u64) {
+        if self.own_store {
+            self.delete_when_expired(key, expires);
+        }
+    }
+
+    /// Deletes the record at `key` once it has expired, unless it was
+    /// written again meanwhile.
+    fn delete_when_expired(&self, key: &str, expires: u64) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let store = self.store.clone();
+        let key = key.to_owned();
+        runtime.spawn(async move {
+            loop {
+                let now = now_ms();
+                if now > expires {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(expires - now + 1)).await;
+            }
+            let _ = store
+                .update(&key, |current| match current {
+                    Some(value) if ChargeRecord::live(Some(&value)).is_none() => Change::delete(()),
+                    _ => Change::noop(()),
+                })
+                .await;
+        });
+    }
+
+    /// Answers a failed create, as mppx's handler of a create's error: it
+    /// releases this request's reservation when Stripe did not charge for
+    /// it, records an unknown outcome as pending, and, when recovering, lets
+    /// only a refusal that settles the earlier request's charge release the
+    /// pending record.
+    async fn create_failed(
+        &self,
+        failure: CreateFailure,
+        attempt: &Attempt<'_>,
+        reserved: &Reserved,
+        stripe_account: Option<&str>,
+    ) -> VerificationError {
+        let owner = reserved.reservation.as_ref().map(|r| r.owner.as_str());
+        match failure {
+            // An error Stripe replayed answered an earlier request that this
+            // server did not leave pending: the Credential is being used again.
+            CreateFailure::Charge(error) if owner.is_some() && error.stripe.replayed => {
+                self.release(attempt.key, owner).await;
+                VerificationError::credential_replayed("Payment has already been processed")
+            }
+            CreateFailure::Charge(error) if error.outcome() == StripeChargeOutcome::Unknown => {
+                self.unsettled(*error, attempt).await
+            }
+            // Stripe did not charge for this request: its reservation is
+            // released.
+            failure if owner.is_some() => {
+                self.release(attempt.key, owner).await;
+                match failure {
+                    CreateFailure::Charge(error) => refusal(*error),
+                    CreateFailure::ReplayedUnknown(error) => internal(*error),
+                    CreateFailure::InFlight => {
+                        VerificationError::credential_replayed("Payment is already being processed")
+                    }
+                    CreateFailure::Other(error) => error,
+                }
+            }
+            // Recovering: a refusal that settles the earlier request's charge
+            // releases the pending record and is the answer. Stripe keeps
+            // idempotency keys per account, so only a refusal from the account
+            // the charge was first sent to settles it.
+            CreateFailure::Charge(error)
+                if reserved.stripe_account.as_deref() == stripe_account && settles(&error) =>
+            {
+                self.release(attempt.key, None).await;
+                refusal(*error)
+            }
+            // A replayed Stripe 5xx that names the PaymentIntent records it,
+            // so the same Credential sent again reads it.
+            CreateFailure::ReplayedUnknown(error) if error.stripe.payment_intent.is_some() => {
+                self.unsettled(*error, attempt).await
+            }
+            // Any other replayed Stripe 5xx keeps its answer.
+            CreateFailure::ReplayedUnknown(error) => internal(*error),
+            // Any other answer (such as a 429) says nothing about the earlier
+            // request's charge, which stays pending.
+            CreateFailure::Charge(error) => {
+                self.unsettled(
+                    StripeChargeError::new(StripeChargeCode::OutcomeUnknown, error.stripe),
+                    attempt,
+                )
+                .await
+            }
+            CreateFailure::InFlight | CreateFailure::Other(_) => {
+                self.unsettled(
+                    StripeChargeError::new(
+                        StripeChargeCode::OutcomeUnknown,
+                        StripeErrorFields::default(),
+                    ),
+                    attempt,
+                )
+                .await
+            }
+        }
     }
 
     /// Validate a Stripe Connect settlement against the PaymentIntent amount
@@ -454,11 +1247,36 @@ impl ChargeMethodTrait for ChargeMethod {
         credential: &PaymentCredential,
         request: &ChargeRequest,
     ) -> impl Future<Output = Result<Receipt, VerificationError>> + Send {
-        let credential = credential.clone();
-        let charge_request = request.clone();
-        let this = self.clone();
-
+        let verification = self.clone().charge(credential.clone(), request.clone());
         async move {
+            // The charge runs to completion even when the caller stops
+            // waiting for it (a client disconnect or a timeout drops this
+            // future), as mppx's handler does: its reservation is then
+            // released or its outcome recorded as for any request, never left
+            // to lapse into a charge recovery would treat as this server's.
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => match runtime.spawn(verification).await {
+                    Ok(result) => result,
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(_) => Err(VerificationError::internal(
+                        "Stripe charge verification was cancelled",
+                    )),
+                },
+                Err(_) => verification.await,
+            }
+        }
+    }
+}
+
+impl ChargeMethod {
+    /// Verifies a Credential by charging its shared payment token.
+    async fn charge(
+        self,
+        credential: PaymentCredential,
+        charge_request: ChargeRequest,
+    ) -> Result<Receipt, VerificationError> {
+        let this = self;
+        {
             // Parse the SPT from the credential payload
             let payload: StripeCredentialPayload =
                 serde_json::from_value(credential.payload.clone()).map_err(|e| {
@@ -505,65 +1323,340 @@ impl ChargeMethodTrait for ChargeMethod {
                 metadata.extend(user_meta);
             }
 
+            // The same Credential always sends the same idempotency key, so
+            // sending it again after an unknown outcome gets Stripe's stored
+            // result for the first request instead of a new charge.
             let idempotency_key = Self::idempotency_key(&challenge.id, &payload.spt);
-
-            let (pi_id, status) = this
-                .create_payment_intent(
-                    &payload.spt,
-                    &charge_request.amount,
-                    &charge_request.currency,
-                    &idempotency_key,
-                    &metadata,
-                    settlement.as_ref(),
+            let key = charge_key(&challenge.id, &payload.spt);
+            let stripe_account = settlement.as_ref().and_then(|s| s.stripe_account.clone());
+            // The metadata can set another `mpp_sdk`: the reservation records
+            // the one the create is sent with, so a retry after an unknown
+            // outcome sends it too.
+            let sdk = metadata.get("mpp_sdk").cloned();
+            // This request's reservation and, once it succeeds, its claim.
+            let claimant = random_owner()?;
+            let reserved = this
+                .reserve(
+                    &key,
+                    record_expiry(challenge.expires.as_deref()),
+                    stripe_account.as_deref(),
+                    sdk.as_deref(),
+                    &claimant,
                 )
                 .await?;
-
-            match status.as_str() {
-                "succeeded" => {
-                    let receipt = Receipt::success(METHOD_NAME, &pi_id);
-                    Ok(match charge_request.external_id {
-                        Some(external_id) => receipt.with_external_id(external_id),
-                        None => receipt,
-                    })
+            // This request's reservation, or none when recovering a charge an
+            // earlier request left pending.
+            let owner = reserved.reservation.as_ref().map(|r| r.owner.as_str());
+            if owner.is_none() {
+                // A retry must send the create's parameters unchanged for
+                // Stripe to replay its result, so a recovered charge sends the
+                // SDK identifier its record holds, the one its create was
+                // first sent with.
+                if let Some(sdk) = &reserved.sdk {
+                    metadata.insert("mpp_sdk".to_owned(), sdk.clone());
                 }
-                "requires_action" => Err(VerificationError::payment_action_required(
-                    "Stripe PaymentIntent requires action",
-                )),
-                other => Err(charge_error(
-                    if is_not_charged_status(other) {
-                        StripeChargeCode::PaymentFailed
-                    } else {
-                        StripeChargeCode::OutcomeUnknown
-                    },
-                    StripeErrorFields {
-                        payment_intent: Some(pi_id),
-                        status: Some(other.to_owned()),
-                        ..Default::default()
-                    },
-                )),
             }
+            let sent_sdk = metadata.get("mpp_sdk").cloned();
+            let mut attempt = Attempt {
+                key: &key,
+                expires: reserved.expires,
+                challenge_expires: challenge.expires.as_deref(),
+                // A fresh reservation records this request's account.
+                stripe_account: reserved.stripe_account.as_deref(),
+                sent_sdk: if owner.is_some() {
+                    sdk.as_deref()
+                } else {
+                    reserved.sdk.as_deref()
+                },
+            };
+
+            // Stripe keeps idempotency keys per account: on another account,
+            // sending the charge again would make a new charge instead of
+            // returning the first one's result. A pending charge stays pending
+            // until its Credential is sent to the account it was first sent to.
+            if owner.is_none()
+                && reserved.payment_intent.is_none()
+                && reserved.stripe_account != stripe_account
+            {
+                return Err(this
+                    .unsettled(
+                        StripeChargeError::new(
+                            StripeChargeCode::OutcomeUnknown,
+                            StripeErrorFields::default(),
+                        ),
+                        &attempt,
+                    )
+                    .await);
+            }
+
+            // A pending charge whose PaymentIntent is known is read from
+            // Stripe directly, on the account recorded with it rather than the
+            // one this request would charge.
+            let pi = match &reserved.payment_intent {
+                Some(id) => CreatedIntent {
+                    id: id.clone(),
+                    status: this
+                        .read(&attempt, id, "processing", &charge_request)
+                        .await?,
+                    replayed: true,
+                },
+                None => {
+                    let created = this
+                        .create_payment_intent(
+                            &payload.spt,
+                            &charge_request.amount,
+                            &charge_request.currency,
+                            &idempotency_key,
+                            &metadata,
+                            settlement.as_ref(),
+                        )
+                        .await;
+                    // Stripe compares a create's parameters with the first
+                    // one's under its idempotency key and refuses a mismatch,
+                    // so a create Stripe answered otherwise was sent with the
+                    // SDK identifier Stripe holds: a record without one
+                    // takes it.
+                    if answered(&created) {
+                        attempt.sent_sdk = sent_sdk.as_deref();
+                    }
+                    match created {
+                        Ok(pi) => pi,
+                        Err(failure) => {
+                            return Err(this
+                                .create_failed(
+                                    failure,
+                                    &attempt,
+                                    &reserved,
+                                    stripe_account.as_deref(),
+                                )
+                                .await)
+                        }
+                    }
+                }
+            };
+
+            // Stripe's stored result for an earlier request that this server
+            // did not leave pending: the Credential is being used again.
+            if pi.replayed && owner.is_some() {
+                this.release(&key, owner).await;
+                return Err(VerificationError::credential_replayed(
+                    "Payment has already been processed",
+                ));
+            }
+            // When recovering, a replayed status that may still change is read
+            // again from Stripe, since a replay keeps returning the first
+            // response.
+            let status = if pi.replayed
+                && reserved.payment_intent.is_none()
+                && pi.status != "succeeded"
+                && !is_not_charged_status(&pi.status)
+            {
+                this.read(&attempt, &pi.id, &pi.status, &charge_request)
+                    .await?
+            } else {
+                pi.status
+            };
+            if status == "requires_action" {
+                this.release(&key, owner).await;
+                return Err(VerificationError::payment_action_required(
+                    "Stripe PaymentIntent requires action",
+                ));
+            }
+            if status != "succeeded" {
+                let error = status_error(&pi.id, &status);
+                if error.outcome() == StripeChargeOutcome::Unknown {
+                    return Err(this.unsettled(error, &attempt).await);
+                }
+                this.release(&key, owner).await;
+                return Err(refusal(error));
+            }
+            this.claim(&attempt, &pi.id, reserved.reservation.as_ref(), &claimant)
+                .await?;
+
+            let receipt = Receipt::success(METHOD_NAME, &pi.id);
+            Ok(match charge_request.external_id {
+                Some(external_id) => receipt.with_external_id(external_id),
+                None => receipt,
+            })
         }
     }
 }
 
-/// The error a verification returns for a failed Stripe request, classified
-/// from Stripe's structured fields, never its message.
-fn charge_failure(stripe: StripeErrorFields) -> VerificationError {
-    charge_error(classify(&stripe), stripe)
+/// The error for a PaymentIntent that did not succeed: unknown while it may
+/// still charge.
+fn status_error(id: &str, status: &str) -> StripeChargeError {
+    StripeChargeError::new(
+        if is_not_charged_status(status) {
+            StripeChargeCode::PaymentFailed
+        } else {
+            StripeChargeCode::OutcomeUnknown
+        },
+        StripeErrorFields {
+            payment_intent: Some(id.to_owned()),
+            status: Some(status.to_owned()),
+            ..Default::default()
+        },
+    )
 }
 
-/// The error a verification returns for a Stripe charge failure, as mppx's:
-/// a 402 `verification-failed` problem with a fixed reason when Stripe did
-/// not charge, so the client may pay another way, or an internal error when
-/// Stripe may have charged, so the client does not pay again. Either way the
-/// [`StripeChargeError`] is its source.
-fn charge_error(code: StripeChargeCode, stripe: StripeErrorFields) -> VerificationError {
-    let error = StripeChargeError::new(code, stripe);
-    let verification = match error.outcome() {
-        StripeChargeOutcome::NotCharged => VerificationError::new(code.reason()),
-        StripeChargeOutcome::Unknown => VerificationError::internal(code.reason()),
+/// The `error` object of a Stripe error body, when it has one.
+fn error_object(body: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .map(|v| v["error"].clone())
+        .filter(serde_json::Value::is_object)
+}
+
+/// Whether Stripe ran a create, or replayed the result of the first one with
+/// its idempotency key: a success, a refusal it ran (a 400 or 402) or a 5xx.
+/// Neither a rate limit, an authentication error nor no answer shows that it
+/// compared the create's parameters with the first one's.
+fn answered(created: &Result<CreatedIntent, CreateFailure>) -> bool {
+    match created {
+        Ok(_) | Err(CreateFailure::ReplayedUnknown(_)) => true,
+        Err(CreateFailure::Charge(error)) => {
+            error.stripe.replayed
+                || matches!(
+                    error.stripe.status_code,
+                    Some(200..=299 | 400 | 402 | 500..=599)
+                )
+        }
+        Err(CreateFailure::InFlight | CreateFailure::Other(_)) => false,
+    }
+}
+
+/// The pending record of a charge whose outcome is unknown, as mppx's
+/// `unsettled` writes it. A live record keeps its expiry, the Connect
+/// account the charge was first sent to, its PaymentIntent and the SDK
+/// identifier its create was sent with, which a retry must send unchanged;
+/// one without an SDK identifier takes the one the attempt's create was sent
+/// with, once known. A record lost meanwhile is rebuilt from the attempt, on
+/// the account its PaymentIntent is on.
+fn pending(
+    current: Option<&ChargeRecord>,
+    attempt: &Attempt<'_>,
+    payment_intent: Option<&str>,
+) -> ChargeRecord {
+    let (expires, stripe_account, sdk) = match current {
+        Some(record) => (
+            record.expires(),
+            record.stripe_account(),
+            record.sdk().or(attempt.sent_sdk),
+        ),
+        None => (attempt.expires, attempt.stripe_account, attempt.sent_sdk),
     };
-    verification.with_source(error)
+    let payment_intent = match current {
+        Some(ChargeRecord::Pending {
+            payment_intent: Some(id),
+            ..
+        }) => Some(id.as_str()),
+        _ => payment_intent,
+    };
+    ChargeRecord::Pending {
+        expires,
+        payment_intent: payment_intent.map(str::to_owned),
+        sdk: sdk.map(str::to_owned),
+        stripe_account: stripe_account.map(str::to_owned),
+    }
+}
+
+/// Whether a refusal answering a resent Credential also settles the earlier
+/// request's charge as not made, as mppx's `settles`: Stripe replayed the
+/// earlier request's refusal, or ran this request (a 400 or 402), which it
+/// would not do had the earlier request run with the same idempotency key.
+/// Other refusals (such as a 429, or a 401 or 403 for the server's own keys)
+/// say nothing about the earlier request.
+///
+/// See <https://docs.stripe.com/api/idempotent_requests>.
+fn settles(error: &StripeChargeError) -> bool {
+    error.outcome() == StripeChargeOutcome::NotCharged
+        && (error.stripe.replayed || matches!(error.stripe.status_code, Some(400 | 402)))
+}
+
+/// The internal error for a charge whose outcome is unknown, as mppx's
+/// `unknown`, with `Retry-After` when a retry after that many seconds can
+/// still land before the Challenge expires and, when given, before the
+/// charge's record does.
+fn unknown(
+    error: StripeChargeError,
+    retry_after: Option<f64>,
+    challenge_expires: Option<&str>,
+    record_expires: Option<u64>,
+) -> VerificationError {
+    let deadline = challenge_expires
+        .and_then(parse_expires_ms)
+        .unwrap_or(u64::MAX)
+        .min(record_expires.unwrap_or(u64::MAX));
+    let verification = internal(error);
+    match retry_after.map(|seconds| seconds.max(0.0)) {
+        Some(seconds) if now_ms().saturating_add(seconds.ceil() as u64 * 1000) < deadline => {
+            verification.with_retry_after(Duration::from_secs_f64(seconds))
+        }
+        _ => verification,
+    }
+}
+
+/// The internal error for a charge Stripe may have made, caused by `error`,
+/// so the client does not pay again.
+fn internal(error: StripeChargeError) -> VerificationError {
+    VerificationError::internal(error.code.reason()).with_source(error)
+}
+
+/// The 402 `verification-failed` error for a charge Stripe did not make,
+/// with a fixed reason, so the client may pay another way.
+fn refusal(error: StripeChargeError) -> VerificationError {
+    VerificationError::new(error.code.reason()).with_source(error)
+}
+
+/// Store key of one Credential's charge, as mppx's `chargeKey`: its
+/// Challenge and a SHA-256 digest of its shared payment token.
+fn charge_key(challenge_id: &str, spt: &str) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::digest(format!("{challenge_id}:{spt}").as_bytes());
+    let mut key = String::from("mppx:stripe:charge:0x");
+    for byte in digest {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+/// When a charge record expires, as mppx's `recordExpiry`: a minute after
+/// the Challenge does, but no later than 24 hours after the first request,
+/// as long as Stripe keeps an idempotency key's result.
+fn record_expiry(challenge_expires: Option<&str>) -> u64 {
+    let window = now_ms().saturating_add(IDEMPOTENCY_WINDOW_MS);
+    match challenge_expires.and_then(parse_expires_ms) {
+        Some(expires) => expires.saturating_add(60_000).min(window),
+        None => window,
+    }
+}
+
+/// An RFC 3339 expiry in Unix milliseconds.
+fn parse_expires_ms(expires: &str) -> Option<u64> {
+    let at = time::OffsetDateTime::parse(expires, &time::format_description::well_known::Rfc3339)
+        .ok()?;
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// A random owner for a reservation.
+fn random_owner() -> Result<String, VerificationError> {
+    use std::fmt::Write;
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|_| {
+        VerificationError::internal("Failed to generate a Stripe charge reservation")
+    })?;
+    let mut owner = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(owner, "{byte:02x}");
+    }
+    Ok(owner)
 }
 
 #[cfg(test)]
@@ -649,10 +1742,10 @@ mod tests {
 
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
             .with_api_base("http://127.0.0.1:1");
-        let err = method
-            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
-            .await
-            .unwrap_err();
+        let err =
+            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
+                .await
+                .unwrap_err();
         assert_eq!(err.to_problem_details(None).status, 500, "{err}");
     }
 
@@ -704,10 +1797,10 @@ mod tests {
 
             let method =
                 ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
-            let err = method
-                .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
-                .await
-                .unwrap_err();
+            let err =
+                ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
+                    .await
+                    .unwrap_err();
             let problem = err.to_problem_details(None);
             assert_eq!(problem.status, 402, "{status}: {err}");
             assert_eq!(
@@ -740,10 +1833,10 @@ mod tests {
 
         let method =
             ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
-        let err = method
-            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
-            .await
-            .unwrap_err();
+        let err =
+            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
+                .await
+                .unwrap_err();
         // A refusal carries a fixed detail; Stripe's fields stay in the source.
         assert!(
             !err.to_string().contains("Your card was declined."),
@@ -1101,8 +2194,11 @@ mod tests {
         assert!(!params.contains_key("transfer_data[amount]"));
         assert!(!params.contains_key("application_fee_amount"));
 
-        // A resolver returning None creates a plain PaymentIntent.
-        ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("500"))
+        // A resolver returning None creates a plain PaymentIntent. Another
+        // token makes it another Credential, since one Credential pays once.
+        let mut other = connect_credential();
+        other.payload["spt"] = "spt_other".into();
+        ChargeMethodTrait::verify(&method, &other, &connect_request("500"))
             .await
             .unwrap();
         let (_, params) = seen.lock().unwrap().take().unwrap();
@@ -1305,10 +2401,10 @@ mod tests {
     async fn test_unreachable_api_is_an_unknown_outcome() {
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
             .with_api_base("http://127.0.0.1:1");
-        let err = method
-            .create_payment_intent("spt_test", "100", "usd", "key", &HashMap::new(), None)
-            .await
-            .unwrap_err();
+        let err =
+            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
+                .await
+                .unwrap_err();
         let failure = std::error::Error::source(&err)
             .and_then(|source| source.downcast_ref::<StripeChargeError>())
             .expect("a Stripe charge failure");
@@ -1322,5 +2418,1198 @@ mod tests {
             ChargeMethod::idempotency_key("challenge-id", "spt_test"),
             "mpp_challenge-id_spt_test"
         );
+    }
+
+    /// Charges whose outcome is unknown, recovered when the same Credential
+    /// is sent again, as mppx's `stripe.charge unknown outcomes` tests.
+    mod recovery {
+        use super::*;
+        use crate::error::PaymentError;
+        use crate::store::{Store, StoreError};
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        /// One answer of the mock Stripe API.
+        #[derive(Clone)]
+        struct Answer {
+            status: u16,
+            replayed: bool,
+            body: serde_json::Value,
+            /// How long the mock waits before it answers.
+            delay: Duration,
+        }
+
+        impl Answer {
+            fn delayed(self, delay: Duration) -> Self {
+                Self { delay, ..self }
+            }
+        }
+
+        fn intent(status: &str, replayed: bool) -> Answer {
+            Answer {
+                status: 200,
+                replayed,
+                body: serde_json::json!({
+                    "amount": 1000,
+                    "currency": "usd",
+                    "id": "pi_1",
+                    "status": status,
+                }),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn failure(status: u16, replayed: bool, body: serde_json::Value) -> Answer {
+            Answer {
+                status,
+                replayed,
+                body,
+                delay: Duration::ZERO,
+            }
+        }
+
+        /// A request the mock received.
+        #[derive(Debug, Clone)]
+        struct Seen {
+            path: String,
+            idempotency_key: Option<String>,
+            account: Option<String>,
+            params: HashMap<String, String>,
+        }
+
+        /// A mock Stripe API answering PaymentIntent creates and retrieves
+        /// from queues; the last answer of a queue repeats.
+        #[derive(Clone, Default)]
+        struct Mock {
+            creates: Arc<Mutex<VecDeque<Answer>>>,
+            retrieves: Arc<Mutex<VecDeque<Answer>>>,
+            seen: Arc<Mutex<Vec<Seen>>>,
+        }
+
+        impl Mock {
+            fn creates(self, answers: impl IntoIterator<Item = Answer>) -> Self {
+                self.creates.lock().unwrap().extend(answers);
+                self
+            }
+
+            fn retrieves(self, answers: impl IntoIterator<Item = Answer>) -> Self {
+                self.retrieves.lock().unwrap().extend(answers);
+                self
+            }
+
+            fn seen(&self) -> Vec<Seen> {
+                self.seen.lock().unwrap().clone()
+            }
+
+            fn creates_seen(&self) -> Vec<Seen> {
+                self.seen()
+                    .into_iter()
+                    .filter(|seen| seen.path == "/v1/payment_intents")
+                    .collect()
+            }
+
+            fn retrieves_seen(&self) -> Vec<Seen> {
+                self.seen()
+                    .into_iter()
+                    .filter(|seen| seen.path != "/v1/payment_intents")
+                    .collect()
+            }
+
+            async fn start(&self) -> String {
+                use axum::extract::{Form, Request, State};
+                use axum::http::HeaderMap;
+                use axum::response::IntoResponse;
+
+                fn next(queue: &Mutex<VecDeque<Answer>>) -> Answer {
+                    let mut queue = queue.lock().unwrap();
+                    if queue.len() > 1 {
+                        queue.pop_front().unwrap()
+                    } else {
+                        queue.front().cloned().expect("an answer")
+                    }
+                }
+                fn respond(answer: Answer) -> axum::response::Response {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("request-id", "req_1".parse().unwrap());
+                    if answer.replayed {
+                        headers.insert("idempotent-replayed", "true".parse().unwrap());
+                    }
+                    (
+                        axum::http::StatusCode::from_u16(answer.status).unwrap(),
+                        headers,
+                        axum::Json(answer.body),
+                    )
+                        .into_response()
+                }
+                fn seen(
+                    path: String,
+                    headers: &HeaderMap,
+                    params: HashMap<String, String>,
+                ) -> Seen {
+                    let header = |name: &str| {
+                        headers
+                            .get(name)
+                            .map(|value| value.to_str().unwrap().to_owned())
+                    };
+                    Seen {
+                        path,
+                        idempotency_key: header("Idempotency-Key"),
+                        account: header("Stripe-Account"),
+                        params,
+                    }
+                }
+
+                let app = axum::Router::new()
+                    .route(
+                        "/v1/payment_intents",
+                        axum::routing::post(
+                            |State(mock): State<Mock>,
+                             headers: HeaderMap,
+                             Form(params): Form<HashMap<String, String>>| async move {
+                                mock.seen.lock().unwrap().push(seen(
+                                    "/v1/payment_intents".into(),
+                                    &headers,
+                                    params,
+                                ));
+                                let answer = next(&mock.creates);
+                                tokio::time::sleep(answer.delay).await;
+                                respond(answer)
+                            },
+                        ),
+                    )
+                    .route(
+                        "/v1/payment_intents/{id}",
+                        axum::routing::get(|State(mock): State<Mock>, request: Request| async move {
+                            let path = request.uri().path().to_owned();
+                            mock.seen.lock().unwrap().push(seen(
+                                path,
+                                request.headers(),
+                                HashMap::new(),
+                            ));
+                            respond(next(&mock.retrieves))
+                        }),
+                    )
+                    .with_state(self.clone());
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                url
+            }
+        }
+
+        /// What the store does with one update.
+        #[derive(Clone, Copy)]
+        enum Fault {
+            /// Fails it without writing.
+            Fail,
+            /// Writes it, then reports an error.
+            LoseAck,
+            /// Loses the key, then runs it.
+            Lose,
+        }
+
+        /// A memory store that can be told to fail its updates, or one of
+        /// them by its number (from 1), and records the TTL of each put.
+        #[derive(Default)]
+        struct TestStore {
+            inner: MemoryStore,
+            fail_updates: AtomicBool,
+            updates: std::sync::atomic::AtomicUsize,
+            fault: Mutex<Option<(usize, Fault)>>,
+            puts: Mutex<Vec<(String, Option<Duration>)>>,
+        }
+
+        impl TestStore {
+            fn with_fault(update: usize, fault: Fault) -> Self {
+                Self {
+                    fault: Mutex::new(Some((update, fault))),
+                    ..Self::default()
+                }
+            }
+        }
+
+        impl Store for TestStore {
+            fn get(
+                &self,
+                key: &str,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<Option<serde_json::Value>, StoreError>> + Send + '_>,
+            > {
+                self.inner.get(key)
+            }
+
+            fn put(
+                &self,
+                key: &str,
+                value: serde_json::Value,
+                options: PutOptions,
+            ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+                self.puts
+                    .lock()
+                    .unwrap()
+                    .push((key.to_owned(), options.ttl));
+                self.inner.put(key, value, options)
+            }
+
+            fn delete(
+                &self,
+                key: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+                self.inner.delete(key)
+            }
+        }
+
+        impl AtomicStore for TestStore {
+            fn update_raw<'a>(
+                &'a self,
+                key: &'a str,
+                f: &'a mut crate::store::UpdateFn<'a>,
+            ) -> crate::store::BoxFuture<'a, Result<(), StoreError>> {
+                if self.fail_updates.load(Ordering::SeqCst) {
+                    return Box::pin(async { Err(StoreError::Internal("unavailable".into())) });
+                }
+                let number = self.updates.fetch_add(1, Ordering::SeqCst) + 1;
+                let fault = match *self.fault.lock().unwrap() {
+                    Some((at, fault)) if at == number => Some(fault),
+                    _ => None,
+                };
+                Box::pin(async move {
+                    match fault {
+                        None => self.inner.update_raw(key, f).await,
+                        Some(Fault::Fail) => Err(StoreError::Internal("unavailable".into())),
+                        Some(Fault::LoseAck) => {
+                            self.inner.update_raw(key, f).await?;
+                            Err(StoreError::Internal("acknowledgment lost".into()))
+                        }
+                        Some(Fault::Lose) => {
+                            self.inner.delete(key).await?;
+                            self.inner.update_raw(key, f).await
+                        }
+                    }
+                })
+            }
+        }
+
+        fn credential(spt: &str, expires: Option<String>) -> PaymentCredential {
+            let challenge = crate::protocol::core::ChallengeEcho {
+                id: "challenge-recover".into(),
+                realm: "api.example.com".into(),
+                method: METHOD_NAME.into(),
+                intent: "charge".into(),
+                request: Default::default(),
+                expires,
+                description: None,
+                digest: None,
+                opaque: None,
+                header: None,
+            };
+            PaymentCredential::new(
+                challenge,
+                StripeCredentialPayload {
+                    spt: spt.into(),
+                    external_id: None,
+                },
+            )
+        }
+
+        fn request() -> ChargeRequest {
+            connect_request("1000")
+        }
+
+        fn method(url: &str, store: &Arc<TestStore>) -> ChargeMethod {
+            ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+                .with_api_base(url)
+                .with_store(store.clone())
+        }
+
+        /// A method whose Stripe API never answers.
+        fn unreachable(store: &Arc<TestStore>) -> ChargeMethod {
+            method("http://127.0.0.1:1", store)
+        }
+
+        async fn verify(
+            method: &ChargeMethod,
+            credential: &PaymentCredential,
+        ) -> Result<Receipt, VerificationError> {
+            ChargeMethodTrait::verify(method, credential, &request()).await
+        }
+
+        /// The status and `Retry-After` a failed verification answers with.
+        fn answer(err: &VerificationError) -> (u16, Option<u64>) {
+            let problem = err.to_problem_details(None);
+            (problem.status, problem.retry_after)
+        }
+
+        fn is_replay(err: &VerificationError) -> bool {
+            let problem = err.to_problem_details(None);
+            problem.status == 402
+                && problem.problem_type.ends_with("/invalid-challenge")
+                && problem.detail.contains("already")
+        }
+
+        async fn record(store: &TestStore, spt: &str) -> Option<serde_json::Value> {
+            store
+                .get(&charge_key("challenge-recover", spt))
+                .await
+                .unwrap()
+        }
+
+        fn card_declined() -> serde_json::Value {
+            serde_json::json!({ "error": { "type": "card_error", "code": "card_declined" } })
+        }
+
+        #[tokio::test]
+        async fn no_response_answers_500_with_retry_after_then_the_same_credential_recovers() {
+            let store = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            let err = verify(&unreachable(&store), &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["type"],
+                "mppx:stripe:pending"
+            );
+
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            let recovering = method(&mock.start().await, &store);
+            let receipt = verify(&recovering, &credential).await.unwrap();
+            assert_eq!(receipt.reference, "pi_1");
+            assert_eq!(
+                mock.creates_seen()[0].idempotency_key.as_deref(),
+                Some("mpp_challenge-recover_spt_1")
+            );
+
+            // A third copy is a replay, refused before Stripe is called.
+            let err = verify(&recovering, &credential).await.unwrap_err();
+            assert!(is_replay(&err), "{err}");
+            assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_stripe_5xx_then_a_replayed_success_recovers_once() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([
+                failure(
+                    500,
+                    false,
+                    serde_json::json!({ "error": { "type": "api_error" } }),
+                ),
+                intent("succeeded", true),
+            ]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert!(is_replay(&verify(&method, &credential).await.unwrap_err()));
+            let keys: Vec<_> = mock
+                .creates_seen()
+                .into_iter()
+                .map(|seen| seen.idempotency_key)
+                .collect();
+            assert_eq!(keys.len(), 2);
+            assert_eq!(keys[0], keys[1]);
+        }
+
+        #[tokio::test]
+        async fn keeps_a_processing_payment_intent_unknown_until_it_succeeds() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default()
+                .creates([intent("processing", false)])
+                .retrieves([intent("processing", false), intent("succeeded", false)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["paymentIntent"],
+                "pi_1"
+            );
+            // The pending PaymentIntent is read, not created again.
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert_eq!(mock.creates_seen().len(), 1);
+            let retrieves = mock.retrieves_seen();
+            assert_eq!(retrieves.len(), 2);
+            assert_eq!(retrieves[0].path, "/v1/payment_intents/pi_1");
+            assert!(is_replay(&verify(&method, &credential).await.unwrap_err()));
+        }
+
+        #[tokio::test]
+        async fn keeps_a_charge_pending_when_its_payment_intent_cannot_be_read() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default()
+                .creates([intent("processing", false)])
+                .retrieves([
+                    failure(500, false, serde_json::json!({})),
+                    intent("succeeded", false),
+                ]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            verify(&method, &credential).await.unwrap_err();
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["type"],
+                "mppx:stripe:pending"
+            );
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+        }
+
+        #[tokio::test]
+        async fn reads_a_replayed_processing_payment_intent_again() {
+            let store = Arc::new(TestStore::default());
+            verify(&unreachable(&store), &credential("spt_1", None))
+                .await
+                .unwrap_err();
+            let mock = Mock::default()
+                .creates([intent("processing", true)])
+                .retrieves([intent("succeeded", false)]);
+            let receipt = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(receipt.reference, "pi_1");
+            assert_eq!(mock.retrieves_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn answers_a_replayed_stripe_5xx_as_unknown_without_retry_after() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([failure(
+                500,
+                true,
+                serde_json::json!({ "error": { "type": "api_error" } }),
+            )]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(answer(&err), (500, None), "{err}");
+            let failure = std::error::Error::source(&err)
+                .and_then(|source| source.downcast_ref::<StripeChargeError>())
+                .expect("a Stripe charge failure");
+            assert_eq!(failure.code, StripeChargeCode::OutcomeUnknown);
+            assert_eq!(failure.stripe.request_id.as_deref(), Some("req_1"));
+            // Its own reservation is dropped: Stripe holds the answer.
+            assert_eq!(record(&store, "spt_1").await, None);
+        }
+
+        #[tokio::test]
+        async fn rejects_a_replay_this_server_never_answered_as_unknown() {
+            for answer in [
+                intent("succeeded", true),
+                failure(402, true, card_declined()),
+            ] {
+                let store = Arc::new(TestStore::default());
+                let mock = Mock::default().creates([answer]);
+                let err = verify(
+                    &method(&mock.start().await, &store),
+                    &credential("spt_1", None),
+                )
+                .await
+                .unwrap_err();
+                assert!(is_replay(&err), "{err}");
+                assert_eq!(record(&store, "spt_1").await, None);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_fresh_success_after_an_unknown_outcome_is_served_once() {
+            let store = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            verify(&unreachable(&store), &credential).await.unwrap_err();
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            let method = method(&mock.start().await, &store);
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert!(is_replay(&verify(&method, &credential).await.unwrap_err()));
+            assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn refuses_a_copy_while_its_charge_is_in_flight_without_calling_stripe() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let reserved = ChargeRecord::Reserved {
+                expires: now_ms() + 60_000,
+                lease: now_ms() + 60_000,
+                owner: "other".into(),
+                sdk: None,
+                stripe_account: None,
+            };
+            store
+                .put(&key, reserved.to_value(), PutOptions::default())
+                .await
+                .unwrap();
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("already being processed"), "{err}");
+            assert!(mock.seen().is_empty());
+        }
+
+        #[tokio::test]
+        async fn keeps_a_pending_charge_when_a_retry_is_refused_for_its_own_reasons() {
+            let store = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            verify(&unreachable(&store), &credential).await.unwrap_err();
+            let mock = Mock::default().creates([
+                failure(
+                    429,
+                    false,
+                    serde_json::json!({ "error": { "type": "invalid_request_error", "code": "rate_limit" } }),
+                ),
+                intent("succeeded", true),
+            ]);
+            let method = method(&mock.start().await, &store);
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+        }
+
+        #[tokio::test]
+        async fn drops_the_record_of_a_charge_stripe_refused() {
+            // A fresh refusal releases this request's reservation, and a
+            // replayed refusal of a pending charge settles it.
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([failure(402, false, card_declined())]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(answer(&err), (402, None));
+            assert_eq!(record(&store, "spt_1").await, None);
+
+            verify(&unreachable(&store), &credential("spt_2", None))
+                .await
+                .unwrap_err();
+            let mock = Mock::default().creates([failure(402, true, card_declined())]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_2", None),
+            )
+            .await
+            .unwrap_err();
+            let problem = err.to_problem_details(None);
+            assert_eq!(problem.status, 402);
+            assert!(
+                problem.problem_type.ends_with("/verification-failed"),
+                "{err}"
+            );
+            assert_eq!(record(&store, "spt_2").await, None);
+        }
+
+        #[tokio::test]
+        async fn reads_a_pending_payment_intent_on_the_connect_account_it_was_created_on() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default()
+                .creates([intent("processing", false)])
+                .retrieves([intent("succeeded", false)]);
+            let url = mock.start().await;
+            let on_account = |account: &str| {
+                method(&url, &store).with_connect(ConnectSettlement {
+                    stripe_account: Some(account.into()),
+                    ..Default::default()
+                })
+            };
+            let credential = credential("spt_1", None);
+            verify(&on_account("acct_a"), &credential)
+                .await
+                .unwrap_err();
+            // Routing moved to another account: the PaymentIntent is still
+            // read where it was created.
+            verify(&on_account("acct_b"), &credential).await.unwrap();
+            assert_eq!(mock.retrieves_seen()[0].account.as_deref(), Some("acct_a"));
+        }
+
+        #[tokio::test]
+        async fn does_not_send_a_pending_charge_to_another_connect_account() {
+            let store = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            let unreachable = unreachable(&store).with_connect(ConnectSettlement {
+                stripe_account: Some("acct_a".into()),
+                ..Default::default()
+            });
+            verify(&unreachable, &credential).await.unwrap_err();
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["stripeAccount"],
+                "acct_a"
+            );
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            let elsewhere = method(&mock.start().await, &store).with_connect(ConnectSettlement {
+                stripe_account: Some("acct_b".into()),
+                ..Default::default()
+            });
+            let err = verify(&elsewhere, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert!(mock.seen().is_empty());
+        }
+
+        #[tokio::test]
+        async fn omits_retry_after_when_the_challenge_expires_before_the_retry_lands() {
+            let store = Arc::new(TestStore::default());
+            let err = verify(
+                &unreachable(&store),
+                &credential("spt_1", Some(crate::expires::seconds(1))),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(answer(&err), (500, None), "{err}");
+        }
+
+        #[tokio::test]
+        async fn a_replayed_success_on_an_instance_with_its_own_store_is_a_replay() {
+            let shared = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            verify(&unreachable(&shared), &credential)
+                .await
+                .unwrap_err();
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            let own = Arc::new(TestStore::default());
+            let err = verify(&method(&mock.start().await, &own), &credential)
+                .await
+                .unwrap_err();
+            assert!(is_replay(&err), "{err}");
+        }
+
+        #[tokio::test]
+        async fn gives_a_served_record_an_expiry_the_store_can_reclaim() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap();
+            let puts = store.puts.lock().unwrap().clone();
+            assert_eq!(puts.len(), 1);
+            assert_eq!(puts[0].0, charge_key("challenge-recover", "spt_1"));
+            let ttl = puts[0].1.expect("a TTL");
+            assert!(
+                ttl <= Duration::from_millis(IDEMPOTENCY_WINDOW_MS),
+                "{ttl:?}"
+            );
+            assert!(
+                ttl > Duration::from_millis(IDEMPOTENCY_WINDOW_MS - 60_000),
+                "{ttl:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn keeps_each_credential_on_a_challenge_to_its_own_record() {
+            let store = Arc::new(TestStore::default());
+            verify(&unreachable(&store), &credential("spt_1", None))
+                .await
+                .unwrap_err();
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            let method = method(&mock.start().await, &store);
+            // Another token's replay can't take the first token's record.
+            let err = verify(&method, &credential("spt_2", None))
+                .await
+                .unwrap_err();
+            assert!(is_replay(&err), "{err}");
+            assert_eq!(
+                verify(&method, &credential("spt_1", None))
+                    .await
+                    .unwrap()
+                    .reference,
+                "pi_1"
+            );
+            assert_ne!(
+                charge_key("challenge-recover", "spt_1"),
+                charge_key("challenge-recover", "spt_2")
+            );
+        }
+
+        #[tokio::test]
+        async fn does_not_re_arm_recovery_for_a_credential_already_served() {
+            let store = Arc::new(TestStore::default());
+            let method = unreachable(&store);
+            let key = charge_key("challenge-recover", "spt_1");
+            let expires = now_ms() + 60_000;
+            store
+                .put(
+                    &key,
+                    ChargeRecord::Served {
+                        expires,
+                        owner: None,
+                    }
+                    .to_value(),
+                    PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            let attempt = Attempt {
+                key: &key,
+                expires,
+                challenge_expires: None,
+                stripe_account: None,
+                sent_sdk: None,
+            };
+            let err = method
+                .unsettled(
+                    StripeChargeError::new(StripeChargeCode::OutcomeUnknown, Default::default()),
+                    &attempt,
+                )
+                .await;
+            assert_eq!(answer(&err), (500, None), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["type"],
+                "mppx:stripe:served"
+            );
+        }
+
+        #[tokio::test]
+        async fn does_not_charge_when_the_record_cannot_be_written() {
+            let store = Arc::new(TestStore::default());
+            store.fail_updates.store(true, Ordering::SeqCst);
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(answer(&err), (500, None), "{err}");
+            assert!(mock.seen().is_empty());
+        }
+
+        #[tokio::test]
+        async fn without_a_writable_store_answers_an_unknown_outcome_without_retry_after() {
+            let store = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            verify(&unreachable(&store), &credential).await.unwrap_err();
+            // The record can't be written when the retry is unknown again,
+            // nor taken when recovering: never answered as a replay.
+            store.fail_updates.store(true, Ordering::SeqCst);
+            let err = verify(&unreachable(&store), &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, None), "{err}");
+            assert!(!is_replay(&err));
+        }
+
+        #[tokio::test]
+        async fn recovers_a_charge_left_pending_by_another_sdk_version_with_its_first_metadata() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let pending = ChargeRecord::Pending {
+                expires: now_ms() + 60_000,
+                payment_intent: None,
+                sdk: Some("mpp-rs/0.0.1".into()),
+                stripe_account: None,
+            };
+            store
+                .put(&key, pending.to_value(), PutOptions::default())
+                .await
+                .unwrap();
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mock.creates_seen()[0]
+                    .params
+                    .get("metadata[mpp_sdk]")
+                    .map(String::as_str),
+                Some("mpp-rs/0.0.1")
+            );
+        }
+
+        #[tokio::test]
+        async fn records_the_sdk_identifier_the_metadata_sets_including_an_empty_one() {
+            for sdk in ["custom/1.0", ""] {
+                let store = Arc::new(TestStore::default());
+                let request = ChargeRequest {
+                    method_details: Some(serde_json::json!({
+                        "metadata": { "mpp_sdk": sdk },
+                        "networkId": "internal",
+                        "paymentMethodTypes": ["card"],
+                    })),
+                    ..request()
+                };
+                let credential = credential("spt_1", None);
+                let err = ChargeMethodTrait::verify(&unreachable(&store), &credential, &request)
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(&err), (500, Some(2)), "{err}");
+                assert_eq!(record(&store, "spt_1").await.unwrap()["sdk"], sdk);
+
+                // Recovered without the metadata, the create still sends it.
+                let mock = Mock::default().creates([intent("succeeded", true)]);
+                verify(&method(&mock.start().await, &store), &credential)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    mock.creates_seen()[0]
+                        .params
+                        .get("metadata[mpp_sdk]")
+                        .map(String::as_str),
+                    Some(sdk)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn keeps_the_sdk_identifier_when_an_expired_reservation_becomes_pending() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let reserved = ChargeRecord::Reserved {
+                expires: now_ms() + 60_000,
+                lease: now_ms().saturating_sub(1),
+                owner: "crashed".into(),
+                sdk: Some(String::new()),
+                stripe_account: None,
+            };
+            store
+                .put(&key, reserved.to_value(), PutOptions::default())
+                .await
+                .unwrap();
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mock.creates_seen()[0]
+                    .params
+                    .get("metadata[mpp_sdk]")
+                    .map(String::as_str),
+                Some("")
+            );
+        }
+
+        #[tokio::test]
+        async fn recovers_a_pending_charge_whose_recorded_sdk_identifier_is_malformed() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let pending = serde_json::json!({
+                "expires": now_ms() + 60_000,
+                "sdk": 5,
+                "type": "mppx:stripe:pending",
+            });
+            store
+                .put(&key, pending, PutOptions::default())
+                .await
+                .unwrap();
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mock.creates_seen()[0]
+                    .params
+                    .get("metadata[mpp_sdk]")
+                    .map(String::as_str),
+                Some(SDK_IDENTIFIER)
+            );
+        }
+
+        #[tokio::test]
+        async fn recovers_a_charge_whose_success_body_could_not_be_read() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([
+                failure(
+                    200,
+                    false,
+                    serde_json::json!({ "object": "payment_intent" }),
+                ),
+                intent("succeeded", true),
+            ]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["type"],
+                "mppx:stripe:pending"
+            );
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+        }
+
+        #[tokio::test]
+        async fn refuses_an_unreadable_replayed_success_on_a_fresh_reservation_as_a_replay() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([failure(200, true, serde_json::json!({}))]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert!(is_replay(&err), "{err}");
+            assert_eq!(record(&store, "spt_1").await, None);
+        }
+
+        #[tokio::test]
+        async fn records_the_payment_intent_a_replayed_stripe_5xx_names() {
+            let store = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            verify(&unreachable(&store), &credential).await.unwrap_err();
+            let mock = Mock::default()
+                .creates([failure(
+                    500,
+                    true,
+                    serde_json::json!({ "error": {
+                        "type": "api_error",
+                        "payment_intent": { "id": "pi_1", "status": "processing" },
+                    } }),
+                )])
+                .retrieves([intent("succeeded", false)]);
+            let method = method(&mock.start().await, &store);
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            let failure = std::error::Error::source(&err)
+                .and_then(|source| source.downcast_ref::<StripeChargeError>())
+                .expect("a Stripe charge failure");
+            assert!(failure.stripe.replayed);
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["paymentIntent"],
+                "pi_1"
+            );
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn does_not_pay_for_another_amount_with_a_pending_payment_intent() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default()
+                .creates([intent("processing", false)])
+                .retrieves([intent("succeeded", false)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            verify(&method, &credential).await.unwrap_err();
+            let err = ChargeMethodTrait::verify(&method, &credential, &connect_request("5000"))
+                .await
+                .unwrap_err();
+            assert_eq!(answer(&err), (402, None), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["paymentIntent"],
+                "pi_1"
+            );
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+        }
+
+        #[tokio::test]
+        async fn finishes_a_charge_whose_request_was_dropped() {
+            // A Credential served elsewhere, sent here and dropped while
+            // Stripe replays its success: the charge still runs to the end,
+            // so its reservation is released, not left to lapse into a
+            // pending charge a later copy would recover.
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default()
+                .creates([intent("succeeded", true).delayed(Duration::from_millis(300))]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            let dropped =
+                tokio::time::timeout(Duration::from_millis(50), verify(&method, &credential)).await;
+            assert!(dropped.is_err());
+            // The record is reserved from before the create is sent until
+            // the charge's outcome is handled.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while mock.creates_seen().is_empty() || record(&store, "spt_1").await.is_some() {
+                assert!(tokio::time::Instant::now() < deadline, "reservation left");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn serves_a_claim_whose_write_landed_though_the_store_reported_an_error() {
+            // Update 1 reserves, update 2 claims.
+            let store = Arc::new(TestStore::with_fault(2, Fault::LoseAck));
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert!(is_replay(&verify(&method, &credential).await.unwrap_err()));
+        }
+
+        #[tokio::test]
+        async fn records_a_charge_whose_claim_could_not_be_written_as_pending() {
+            let store = Arc::new(TestStore::with_fault(2, Fault::Fail));
+            let mock = Mock::default()
+                .creates([intent("succeeded", false)])
+                .retrieves([intent("succeeded", false)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            let err = verify(&method, &credential).await.unwrap_err();
+            // Recoverable at once, not after the reservation's lease.
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["paymentIntent"],
+                "pi_1"
+            );
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn rebuilds_a_lost_record_on_the_account_its_payment_intent_is_on() {
+            // Updates 1 and 2 reserve and record the charge as pending; on
+            // the retry, update 3 finds it pending and update 4, after the
+            // failed read, finds the record lost.
+            let store = Arc::new(TestStore::with_fault(4, Fault::Lose));
+            let mock = Mock::default()
+                .creates([intent("processing", false)])
+                .retrieves([failure(500, false, serde_json::json!({}))]);
+            let url = mock.start().await;
+            let on_account = |account: &str| {
+                method(&url, &store).with_connect(ConnectSettlement {
+                    stripe_account: Some(account.into()),
+                    ..Default::default()
+                })
+            };
+            let credential = credential("spt_1", None);
+            let err = verify(&on_account("acct_a"), &credential)
+                .await
+                .unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            let err = verify(&on_account("acct_b"), &credential)
+                .await
+                .unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            let record = record(&store, "spt_1").await.unwrap();
+            assert_eq!(record["paymentIntent"], "pi_1");
+            assert_eq!(record["stripeAccount"], "acct_a");
+        }
+
+        #[tokio::test]
+        async fn records_the_sdk_identifier_stripe_answered_when_recovering_a_charge_without_one() {
+            let pending_without_sdk = || {
+                ChargeRecord::Pending {
+                    expires: now_ms() + 60_000,
+                    payment_intent: None,
+                    sdk: None,
+                    stripe_account: None,
+                }
+                .to_value()
+            };
+            let key = charge_key("challenge-recover", "spt_1");
+
+            // Stripe answered the create: its parameters are the ones Stripe
+            // keeps for the key.
+            let store = Arc::new(TestStore::default());
+            store
+                .put(&key, pending_without_sdk(), PutOptions::default())
+                .await
+                .unwrap();
+            let mock = Mock::default().creates([failure(
+                500,
+                false,
+                serde_json::json!({ "error": { "type": "api_error" } }),
+            )]);
+            verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["sdk"],
+                SDK_IDENTIFIER
+            );
+
+            // No answer: the first create's identifier stays unknown.
+            let store = Arc::new(TestStore::default());
+            store
+                .put(&key, pending_without_sdk(), PutOptions::default())
+                .await
+                .unwrap();
+            verify(&unreachable(&store), &credential("spt_1", None))
+                .await
+                .unwrap_err();
+            assert!(record(&store, "spt_1").await.unwrap().get("sdk").is_none());
+        }
+
+        #[test]
+        fn charge_records_use_mppx_shapes() {
+            let pending = ChargeRecord::Pending {
+                expires: 10,
+                payment_intent: Some("pi_1".into()),
+                sdk: Some(String::new()),
+                stripe_account: Some("acct_1".into()),
+            };
+            assert_eq!(
+                pending.to_value(),
+                serde_json::json!({
+                    "expires": 10,
+                    "paymentIntent": "pi_1",
+                    "sdk": "",
+                    "stripeAccount": "acct_1",
+                    "type": "mppx:stripe:pending",
+                })
+            );
+            let expired = pending.to_value();
+            assert_eq!(ChargeRecord::live(Some(&expired)), None);
+            let live = ChargeRecord::Served {
+                expires: now_ms() + 60_000,
+                owner: None,
+            };
+            assert_eq!(
+                ChargeRecord::Served {
+                    expires: 10,
+                    owner: None
+                }
+                .to_value(),
+                serde_json::json!({ "expires": 10, "type": "mppx:stripe:served" })
+            );
+            assert_eq!(ChargeRecord::live(Some(&live.to_value())), Some(live));
+            assert!(charge_key("c", "s").starts_with("mppx:stripe:charge:0x"));
+            assert_eq!(
+                charge_key("c", "s").len(),
+                "mppx:stripe:charge:0x".len() + 64
+            );
+        }
     }
 }
