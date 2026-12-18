@@ -109,7 +109,8 @@ pub enum McpClientError<E> {
     #[error("MCP tool call failed: {0}")]
     Transport(E),
     /// Payment challenge selection, credential creation, or reconciliation failed.
-    #[error(transparent)]
+    /// The `MppError` is this error's source, so [`crate::error::code`] finds it.
+    #[error("{0}")]
     Payment(#[from] MppError),
 }
 

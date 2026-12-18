@@ -96,13 +96,33 @@ pub struct PaymentErrorDetails {
     /// member, so it is not serialized.
     #[serde(skip)]
     pub retry_after: Option<u64>,
+
+    /// Stable, machine-readable error code, as mppx's `code`: lowercase
+    /// snake case, namespaced with `.` (`verification_failed`,
+    /// `session.insufficient_balance`). This is an RFC 9457 extension member.
+    ///
+    /// [`new`](Self::new) derives it from the problem type (see
+    /// [`code_from_problem_type`]); [`with_code`](Self::with_code) narrows
+    /// it. `None` for a type with no code, such as `about:blank`, and when
+    /// reading a response from a server that omits it or sends a value other
+    /// than a string. Match on it, never on `detail`, which may change in any
+    /// release.
+    #[serde(
+        default,
+        deserialize_with = "lenient_code",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub code: Option<String>,
 }
 
 impl PaymentErrorDetails {
-    /// Create a new PaymentErrorDetails with a full problem type URI.
+    /// Create a new PaymentErrorDetails with a full problem type URI. Its
+    /// [`code`](Self::code) is derived from the type.
     pub fn new(type_uri: impl Into<String>) -> Self {
+        let problem_type = type_uri.into();
         Self {
-            problem_type: type_uri.into(),
+            code: code_from_problem_type(&problem_type),
+            problem_type,
             title: String::new(),
             status: 402,
             detail: String::new(),
@@ -157,6 +177,14 @@ impl PaymentErrorDetails {
         self
     }
 
+    /// Set the stable error code, replacing the one derived from the problem
+    /// type, such as `credential_replayed` for an `invalid-challenge`
+    /// problem that answers a replayed credential.
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
     /// Set the hint message providing guidance on how to resolve this error.
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
@@ -176,6 +204,165 @@ impl PaymentErrorDetails {
         self.retry_after = Some(retry_after_seconds(after));
         self
     }
+}
+
+/// Derives a payment problem's stable code from its type URI, as mppx does:
+/// `.../problems/session/channel-not-found` becomes
+/// `session.channel_not_found`. A type outside the core problems uses its
+/// last path segment (`https://example.com/problems/quota-exceeded` becomes
+/// `quota_exceeded`). Codes are lowercase, and a query or fragment is ignored.
+///
+/// Returns `None` for a type with no path segment to name it, such as
+/// `about:blank`, a URN or a URI ending in `/`.
+///
+/// ```
+/// use mpp::error::code_from_problem_type;
+///
+/// assert_eq!(
+///     code_from_problem_type("https://paymentauth.org/problems/session/channel-not-found")
+///         .as_deref(),
+///     Some("session.channel_not_found")
+/// );
+/// assert_eq!(
+///     code_from_problem_type("https://example.com/problems/quota-exceeded").as_deref(),
+///     Some("quota_exceeded")
+/// );
+/// assert_eq!(code_from_problem_type("about:blank"), None);
+/// ```
+pub fn code_from_problem_type(problem_type: &str) -> Option<String> {
+    let uri = problem_type.split(['?', '#']).next().unwrap_or_default();
+    let core = uri
+        .strip_prefix(CORE_PROBLEM_TYPE_BASE)
+        .and_then(|rest| rest.strip_prefix('/'));
+    let slug = match core {
+        Some(slug) => slug,
+        None => {
+            // The path after an authority (`scheme://host` or `//host`), else the
+            // reference itself; a scheme without an authority, as in `about:blank` or a
+            // URN, has no path segment to name the problem.
+            let path = match uri.split_once("//") {
+                Some((before, rest)) if !before.contains('/') => rest.split_once('/')?.1,
+                _ if uri.contains(':') && !uri.contains('/') => return None,
+                _ => uri,
+            };
+            path.rsplit('/').next().unwrap_or(path)
+        }
+    };
+    if slug.is_empty() || slug.ends_with('/') {
+        return None;
+    }
+    Some(
+        slug.replace('/', ".")
+            .replace('-', "_")
+            .to_ascii_lowercase(),
+    )
+}
+
+/// Reads the Problem Details `code` member, taking a value other than a string
+/// as absent: RFC 9457 extension members belong to the server, and the rest of
+/// the problem still parses.
+fn lenient_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    struct Code;
+    impl<'de> serde::de::Visitor<'de> for Code {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E>(self, code: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Some(code.to_owned()))
+        }
+        fn visit_string<E>(self, code: String) -> std::result::Result<Self::Value, E> {
+            Ok(Some(code))
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+        // Skip a nested value without building it, as an unknown member is skipped.
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(Code)
+}
+
+/// The stable [`code`](MppError::code) of the first payment problem in
+/// `error`'s source chain, starting with `error` itself, as mppx's
+/// `Errors.code`. `None` when the chain holds none.
+///
+/// ```
+/// use mpp::error::{code, MppError};
+///
+/// let error = MppError::CredentialReplayed(None);
+/// assert_eq!(code(&error), Some("credential_replayed"));
+/// assert_eq!(code(&std::io::Error::other("reset")), None);
+/// ```
+pub fn code(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    // Bounded, as mppx bounds it, so a cyclic chain stops.
+    code_within(Some(error), 16)
+}
+
+fn code_within(
+    mut current: Option<&(dyn std::error::Error + 'static)>,
+    mut depth: usize,
+) -> Option<&'static str> {
+    while depth > 0 {
+        depth -= 1;
+        let error = current?;
+        if let Some(code) = error.downcast_ref::<MppError>().and_then(MppError::code) {
+            return Some(code);
+        }
+        if let Some(credential) = error.downcast_ref::<CredentialError>() {
+            return Some(credential.code());
+        }
+        #[cfg(feature = "server")]
+        if let Some(verification) =
+            error.downcast_ref::<crate::protocol::traits::VerificationError>()
+        {
+            // A coded cause names the failure more precisely than the verification
+            // failure wrapping it; otherwise it has the code its problem details send.
+            return code_within(error.source(), depth)
+                .or_else(|| MppError::from(verification.clone()).code());
+        }
+        current = error.source();
+    }
+    None
 }
 
 /// `after` in the whole seconds `Retry-After` carries (RFC 9110), rounded up
@@ -824,6 +1011,43 @@ impl MppError {
         }
     }
 
+    /// The stable, machine-readable code of this payment problem, as mppx's
+    /// `code`, sent as the problem details `code` member: derived from the
+    /// problem type (`verification_failed`, `session.insufficient_balance`),
+    /// except `credential_replayed` and `multiple_credentials`, which narrow
+    /// the `invalid-challenge` and `bad-request` problems they answer with.
+    /// `None` for errors that are not payment problems; servers answer those
+    /// as `internal_payment_error`.
+    ///
+    /// Match on it, never on the message, which may change in any release.
+    pub fn code(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::RetryAfter { error, .. } => return error.code(),
+            Self::MalformedCredential(_) => "malformed_credential",
+            Self::InvalidChallenge { .. } => "invalid_challenge",
+            Self::VerificationFailed(_) => "verification_failed",
+            Self::CredentialReplayed(_) => "credential_replayed",
+            Self::PaymentExpired(_) => "payment_expired",
+            Self::PaymentRequired { .. } => "payment_required",
+            Self::InvalidPayload(_) => "invalid_payload",
+            Self::BadRequest(Some(reason)) if reason == MULTIPLE_CREDENTIALS_REASON => {
+                "multiple_credentials"
+            }
+            Self::BadRequest(_) => "bad_request",
+            Self::UnsupportedPaymentMethod(_) => "method_unsupported",
+            Self::PaymentActionRequired(_) => "payment_action_required",
+            Self::PaymentInsufficient(_) => "payment_insufficient",
+            Self::InsufficientBalance(_) => "session.insufficient_balance",
+            Self::InvalidSignature(_) => "session.invalid_signature",
+            Self::SignerMismatch(_) => "session.signer_mismatch",
+            Self::AmountExceedsDeposit(_) => "session.amount_exceeds_deposit",
+            Self::DeltaTooSmall(_) => "session.delta_too_small",
+            Self::ChannelNotFound(_) => "session.channel_not_found",
+            Self::ChannelClosed(_) => "session.channel_finalized",
+            _ => return None,
+        })
+    }
+
     /// Returns true if this error is an RFC 9457 payment problem.
     pub fn is_payment_problem(&self) -> bool {
         self.problem_type_suffix().is_some()
@@ -963,6 +1187,11 @@ impl PaymentError for MppError {
         } else {
             INTERNAL_PROBLEM_DETAIL.to_string()
         });
+        // A replay or a second credential answers with its parent's problem
+        // type; its code tells it apart.
+        if let Some(code) = self.code().filter(|_| self.is_payment_problem()) {
+            problem = problem.with_code(code);
+        }
 
         // The session server writes Tempo Wallet's MACH funding link into an
         // insufficient-balance reason; surface it as a member clients can
@@ -1050,6 +1279,16 @@ impl PaymentError for CredentialError {
     }
 }
 
+impl CredentialError {
+    /// The stable code of this credential failure, as [`MppError::code`]
+    /// reports it, such as `credential_replayed`.
+    pub fn code(&self) -> &'static str {
+        MppError::from(self.clone())
+            .code()
+            .unwrap_or("internal_payment_error")
+    }
+}
+
 /// The reason of the `bad-request` error for a request carrying more than one
 /// Payment credential.
 pub(crate) const MULTIPLE_CREDENTIALS_REASON: &str =
@@ -1107,6 +1346,236 @@ impl MppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_payment_problems_have_stable_codes() {
+        let cases = [
+            (
+                MppError::malformed_credential_default(),
+                "malformed_credential",
+            ),
+            (
+                MppError::InvalidChallenge {
+                    id: None,
+                    reason: None,
+                },
+                "invalid_challenge",
+            ),
+            (MppError::VerificationFailed(None), "verification_failed"),
+            (MppError::CredentialReplayed(None), "credential_replayed"),
+            (MppError::PaymentExpired(None), "payment_expired"),
+            (MppError::payment_required_default(), "payment_required"),
+            (MppError::InvalidPayload(None), "invalid_payload"),
+            (MppError::bad_request_default(), "bad_request"),
+            (
+                MppError::from(CredentialError::MultipleCredentials),
+                "multiple_credentials",
+            ),
+            (
+                MppError::UnsupportedPaymentMethod("x".into()),
+                "method_unsupported",
+            ),
+            (
+                MppError::payment_action_required_default(),
+                "payment_action_required",
+            ),
+            (
+                MppError::payment_insufficient_default(),
+                "payment_insufficient",
+            ),
+            (
+                MppError::InsufficientBalance(None),
+                "session.insufficient_balance",
+            ),
+            (
+                MppError::InvalidSignature(None),
+                "session.invalid_signature",
+            ),
+            (MppError::SignerMismatch(None), "session.signer_mismatch"),
+            (
+                MppError::AmountExceedsDeposit(None),
+                "session.amount_exceeds_deposit",
+            ),
+            (MppError::DeltaTooSmall(None), "session.delta_too_small"),
+            (MppError::ChannelNotFound(None), "session.channel_not_found"),
+            (MppError::ChannelClosed(None), "session.channel_finalized"),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.code(), Some(expected), "{error}");
+            let problem = error.to_problem_details(None);
+            assert_eq!(problem.code.as_deref(), Some(expected), "{error}");
+            let json = serde_json::to_value(&problem).unwrap();
+            assert_eq!(json["code"], expected, "{error}");
+            // A Retry-After wrapper keeps the code.
+            let wrapped = error.with_retry_after(std::time::Duration::from_secs(1));
+            assert_eq!(wrapped.code(), Some(expected));
+        }
+
+        // Errors that are not payment problems answer as internal-payment-error.
+        let internal = MppError::InvalidConfig("x".into());
+        assert_eq!(internal.code(), None);
+        assert_eq!(
+            internal.to_problem_details(None).code.as_deref(),
+            Some("internal_payment_error")
+        );
+        assert_eq!(
+            CredentialError::Replayed(None).code(),
+            "credential_replayed"
+        );
+    }
+
+    #[test]
+    fn test_replayed_problem_differs_from_invalid_challenge_only_in_code() {
+        let replayed =
+            serde_json::to_value(MppError::CredentialReplayed(None).to_problem_details(Some("id")))
+                .unwrap();
+        let mut invalid = serde_json::to_value(
+            MppError::InvalidChallenge {
+                id: None,
+                reason: None,
+            }
+            .to_problem_details(Some("id")),
+        )
+        .unwrap();
+        assert_eq!(invalid["code"], "invalid_challenge");
+        invalid["code"] = "credential_replayed".into();
+        invalid["detail"] = replayed["detail"].clone();
+        assert_eq!(replayed, invalid);
+    }
+
+    #[test]
+    fn test_custom_problem_type_derives_code_from_last_segment() {
+        let problem = PaymentErrorDetails::new("https://example.com/problems/quota-exceeded");
+        assert_eq!(problem.code.as_deref(), Some("quota_exceeded"));
+        assert_eq!(
+            PaymentErrorDetails::core("my-error").code.as_deref(),
+            Some("my_error")
+        );
+        assert_eq!(
+            PaymentErrorDetails::core("my-error")
+                .with_code("legacy_code")
+                .code
+                .as_deref(),
+            Some("legacy_code")
+        );
+    }
+
+    #[test]
+    fn test_problem_types_without_a_path_segment_have_no_code() {
+        for problem_type in [
+            "about:blank",
+            "urn:example:quota",
+            "https://example.com",
+            "//billing.example",
+            "https://example.com/problems/",
+            "https://paymentauth.org/problems/",
+        ] {
+            assert_eq!(code_from_problem_type(problem_type), None, "{problem_type}");
+            assert_eq!(PaymentErrorDetails::new(problem_type).code, None);
+        }
+        let json = serde_json::to_value(PaymentErrorDetails::new("about:blank")).unwrap();
+        assert!(json.get("code").is_none(), "{json}");
+    }
+
+    #[test]
+    fn test_problem_type_code_ignores_query_and_fragment_and_is_lowercase() {
+        assert_eq!(
+            code_from_problem_type("https://example.com/problems/quota-exceeded?return=/retry")
+                .as_deref(),
+            Some("quota_exceeded")
+        );
+        assert_eq!(
+            code_from_problem_type("https://paymentauth.org/problems/verification-failed#x")
+                .as_deref(),
+            Some("verification_failed")
+        );
+        assert_eq!(
+            code_from_problem_type("https://example.test/problems/Quota-Exceeded").as_deref(),
+            Some("quota_exceeded")
+        );
+        assert_eq!(
+            code_from_problem_type("quota-exceeded").as_deref(),
+            Some("quota_exceeded")
+        );
+    }
+
+    #[test]
+    fn test_problem_details_with_a_non_string_code_deserialize() {
+        let nested = format!("{}1{}", "[".repeat(126), "]".repeat(126));
+        for code in ["4021", r#"{"n":1}"#, "null", nested.as_str()] {
+            let problem: PaymentErrorDetails = serde_json::from_str(&format!(
+                r#"{{"type":"https://paymentauth.org/problems/verification-failed","title":"t","status":402,"detail":"d","code":{code}}}"#
+            ))
+            .unwrap();
+            assert_eq!(problem.code, None);
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn test_code_reads_verification_errors() {
+        use crate::protocol::traits::VerificationError;
+        assert_eq!(
+            code(&VerificationError::credential_replayed("used")),
+            Some("credential_replayed")
+        );
+        assert_eq!(
+            code(&Wrapped(Box::new(VerificationError::new("bad")))),
+            Some("verification_failed")
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_code_reads_payment_errors_from_mcp_clients() {
+        let error: crate::mcp::client::McpClientError<std::io::Error> =
+            MppError::CredentialReplayed(None).into();
+        assert_eq!(code(&error), Some("credential_replayed"));
+        assert_eq!(
+            error.to_string(),
+            MppError::CredentialReplayed(None).to_string()
+        );
+    }
+
+    #[test]
+    fn test_problem_details_without_code_deserialize() {
+        let problem: PaymentErrorDetails = serde_json::from_str(
+            r#"{"type":"https://paymentauth.org/problems/verification-failed","title":"t","status":402,"detail":"d"}"#,
+        )
+        .unwrap();
+        assert_eq!(problem.code, None);
+    }
+
+    #[derive(Debug)]
+    struct Wrapped(Box<dyn std::error::Error + 'static>);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("request failed")
+        }
+    }
+
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    #[test]
+    fn test_code_finds_first_payment_problem_in_source_chain() {
+        let replayed = MppError::CredentialReplayed(None);
+        let wrapped = Wrapped(Box::new(Wrapped(Box::new(replayed))));
+        assert_eq!(code(&wrapped), Some("credential_replayed"));
+        assert_eq!(
+            code(&Wrapped(Box::new(CredentialError::MultipleCredentials))),
+            Some("multiple_credentials")
+        );
+        assert_eq!(
+            code(&Wrapped(Box::new(std::io::Error::other("reset")))),
+            None
+        );
+        assert_eq!(code(&MppError::InvalidConfig("x".into())), None);
+    }
 
     #[test]
     fn test_credential_error_round_trips_through_mpp_error() {
