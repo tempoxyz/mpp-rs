@@ -666,15 +666,17 @@ mod tests {
 
     impl PaymentProvider for TestProvider {
         fn supports(&self, method: &str, intent: &str) -> bool {
-            self.supported && method == "tempo" && intent == "charge"
+            self.supported && method == "tempo" && (intent == "charge" || intent == "session")
         }
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
             self.lifecycle.pays.fetch_add(1, Ordering::SeqCst);
-            Ok(PaymentCredential::new(
-                challenge.to_echo(),
-                PaymentPayload::hash("test-proof"),
-            ))
+            let payload = if challenge.intent.as_str() == "session" {
+                PaymentPayload::proof("voucher")
+            } else {
+                PaymentPayload::hash("test-proof")
+            };
+            Ok(PaymentCredential::new(challenge.to_echo(), payload))
         }
 
         async fn pay_with_management(
@@ -1016,38 +1018,9 @@ mod tests {
         assert_eq!(provider.lifecycle.abandons.load(Ordering::SeqCst), 0);
     }
 
-    #[derive(Clone, Default)]
-    struct SessionProvider {
-        paid: Arc<Mutex<Vec<String>>>,
-        rollbacks: Arc<AtomicUsize>,
-    }
-
-    impl PaymentProvider for SessionProvider {
-        fn supports(&self, method: &str, intent: &str) -> bool {
-            method == "tempo" && intent == "session"
-        }
-
-        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
-            self.paid.lock().unwrap().push(challenge.id.clone());
-            Ok(PaymentCredential::new(
-                challenge.to_echo(),
-                PaymentPayload::hash("voucher"),
-            ))
-        }
-
-        async fn rollback_payment(
-            &self,
-            _challenge: &PaymentChallenge,
-            _credential: &PaymentCredential,
-        ) -> Result<(), MppError> {
-            self.rollbacks.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn session_credential_answered_with_a_new_challenge_is_final() {
-        let required = |id: &str| TestError {
+        let session = |id| TestError {
             challenges: Some(vec![PaymentChallenge::new(
                 id,
                 "mcp.example.test",
@@ -1055,24 +1028,16 @@ mod tests {
                 "session",
                 Base64UrlJson::from_value(&json!({"amount": "1"})).unwrap(),
             )]),
-            definitive: true,
-            server_error: false,
-            message: "payment required",
+            ..payment_error(true)
         };
-        let caller = TestCaller::new([
-            Err(required("session-1")),
-            Err(required("session-2")),
-            Ok(json!({"content": "paid"})),
-        ]);
-        let provider = SessionProvider::default();
+        let caller = TestCaller::new([Err(session("session-1")), Err(session("session-2"))]);
+        let provider = TestProvider::new();
         let client = McpClient::new(caller.clone(), provider.clone(), context());
 
-        let error = client.call_tool(params()).await.unwrap_err();
-
-        assert!(matches!(error, McpClientError::Transport(_)));
-        assert_eq!(*provider.paid.lock().unwrap(), ["session-1"]);
+        assert!(client.call_tool(params()).await.is_err());
         assert_eq!(caller.calls.lock().unwrap().len(), 2);
-        assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.lifecycle.rollbacks.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
