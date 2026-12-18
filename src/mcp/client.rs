@@ -455,7 +455,8 @@ where
     /// its real charge, starts another round, up to
     /// [`DEFAULT_MAX_PAYMENT_RETRIES`](crate::client::DEFAULT_MAX_PAYMENT_RETRIES)
     /// Credentials sent. Each round selects and checks its challenge like the
-    /// first.
+    /// first. A session Credential answered with a new challenge ends the call
+    /// with that answer instead.
     /// A Challenge offered again gets the same Credential resent, never a new
     /// payment. Only a payment requirement starts a round
     /// ([`ToolCaller::payment_answer_from_output`]): any other answer, one
@@ -499,6 +500,13 @@ where
                 // The same Challenge again: resend its Credential rather than
                 // paying it twice.
                 Some(previous) if previous.challenge().id == challenge.id => previous,
+                // A session Credential answered with a new Challenge is final,
+                // as in the HTTP client: paying it would authorize another
+                // voucher increment for the same call.
+                Some(previous) if previous.challenge().intent.as_str() == "session" => {
+                    previous.rollback().await?;
+                    return response.map_err(McpClientError::Transport);
+                }
                 Some(previous) => {
                     // A refused hash or Zone credential's payment is already
                     // on chain: paying a new challenge would pay twice, so, as
@@ -1006,6 +1014,73 @@ mod tests {
         assert_eq!(provider.lifecycle.commits.load(Ordering::SeqCst), 1);
         assert_eq!(provider.lifecycle.rollbacks.load(Ordering::SeqCst), 0);
         assert_eq!(provider.lifecycle.abandons.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Clone, Default)]
+    struct SessionProvider {
+        paid: Arc<Mutex<Vec<String>>>,
+        rollbacks: Arc<AtomicUsize>,
+    }
+
+    impl PaymentProvider for SessionProvider {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            method == "tempo" && intent == "session"
+        }
+
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            use crate::protocol::methods::tempo::session::SessionCredentialPayload;
+
+            self.paid.lock().unwrap().push(challenge.id.clone());
+            Ok(PaymentCredential::new(
+                challenge.to_echo(),
+                SessionCredentialPayload::Voucher {
+                    channel_id: format!("{:#x}", alloy::primitives::B256::repeat_byte(0x33)),
+                    descriptor: None,
+                    settlement_route: None,
+                    cumulative_amount: "1".into(),
+                    signature: "0x00".into(),
+                },
+            ))
+        }
+
+        async fn rollback_payment(
+            &self,
+            _challenge: &PaymentChallenge,
+            _credential: &PaymentCredential,
+        ) -> Result<(), MppError> {
+            self.rollbacks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn session_credential_answered_with_a_new_challenge_is_final() {
+        let required = |id: &str| TestError {
+            challenges: Some(vec![PaymentChallenge::new(
+                id,
+                "mcp.example.test",
+                "tempo",
+                "session",
+                Base64UrlJson::from_value(&json!({"amount": "1"})).unwrap(),
+            )]),
+            definitive: true,
+            server_error: false,
+            message: "payment required",
+        };
+        let caller = TestCaller::new([
+            Err(required("session-1")),
+            Err(required("session-2")),
+            Ok(json!({"content": "paid"})),
+        ]);
+        let provider = SessionProvider::default();
+        let client = McpClient::new(caller.clone(), provider.clone(), context());
+
+        let error = client.call_tool(params()).await.unwrap_err();
+
+        assert!(matches!(error, McpClientError::Transport(_)));
+        assert_eq!(*provider.paid.lock().unwrap(), ["session-1"]);
+        assert_eq!(caller.calls.lock().unwrap().len(), 2);
+        assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

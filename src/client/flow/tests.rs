@@ -763,6 +763,41 @@ async fn stale_session_is_reopened_once() {
 }
 
 #[tokio::test]
+async fn session_credential_answered_with_a_new_challenge_is_final() {
+    for next_intent in ["session", "charge"] {
+        for via in BOTH {
+            let requests = Arc::new(AtomicU32::new(0));
+            let app = Router::new().route(
+                "/paid",
+                get({
+                    let requests = requests.clone();
+                    move || async move {
+                        match requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => payment_required("session-0", "session"),
+                            n => payment_required(&format!("next-{n}"), next_intent),
+                        }
+                    }
+                }),
+            );
+            let url = spawn_server(app).await;
+            let provider = TestProvider::default();
+
+            let request = reqwest::Client::new().get(format!("{url}/paid"));
+            let response = via
+                .send(request, &provider, ClientEvents::default())
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert_eq!(provider.paid(), ["session-0"], "{via:?} {next_intent}");
+            assert_eq!(requests.load(Ordering::SeqCst), 2, "{via:?} {next_intent}");
+            assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 1, "{via:?}");
+            assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn session_responses_redirected_to_another_origin_are_rejected() {
     let foreign = spawn_server(
         Router::new().route("/landing", get(|| async { StatusCode::OK.into_response() })),

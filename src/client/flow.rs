@@ -552,6 +552,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 return Ok(resp);
             }
 
+            // A 402 answering a session Credential is final unless it offers
+            // that Credential's Challenge again, which is resent below: each
+            // new Challenge would authorize another voucher increment for the
+            // same request.
+            if previous.as_ref().is_some_and(|(id, pending)| {
+                pending.challenge().intent.as_str() == "session"
+                    && !constant_time_eq(id, &challenge.id)
+            }) {
+                reject(previous.take()).await?;
+                return Ok(resp);
+            }
+
             // As mppx does, the Challenge just answered, offered again, gets the
             // same Credential resent rather than a second payment. Any other
             // Challenge is a new attempt, so the previous one was refused.

@@ -2,4 +2,4 @@
 mpp: patch
 ---
 
-Fixed Tempo session payments building the next voucher on a voucher the server rejected: rolling back a voucher now restores the channel's cumulative amount.
+Changed automatic session payments over HTTP and MCP to return a `402` that answers a session Credential with a new Challenge instead of paying it.
