@@ -1028,18 +1028,10 @@ mod tests {
         }
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
-            use crate::protocol::methods::tempo::session::SessionCredentialPayload;
-
             self.paid.lock().unwrap().push(challenge.id.clone());
             Ok(PaymentCredential::new(
                 challenge.to_echo(),
-                SessionCredentialPayload::Voucher {
-                    channel_id: format!("{:#x}", alloy::primitives::B256::repeat_byte(0x33)),
-                    descriptor: None,
-                    settlement_route: None,
-                    cumulative_amount: "1".into(),
-                    signature: "0x00".into(),
-                },
+                PaymentPayload::hash("voucher"),
             ))
         }
 
