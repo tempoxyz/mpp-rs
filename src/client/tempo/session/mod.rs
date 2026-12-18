@@ -184,8 +184,7 @@ pub struct TempoSessionProvider {
     voucher_advances: Arc<Mutex<HashMap<String, (B256, u128, u128)>>>,
     /// Channels whose latest voucher was rejected: `(cumulative before,
     /// cumulative signed)`. The next voucher builds on the cumulative before
-    /// it, so a payee answering vouchers with fresh challenges holds at most
-    /// one unsettled increment rather than one per round.
+    /// the rejected one.
     rewound_vouchers: Arc<Mutex<HashMap<B256, (u128, u128)>>>,
     /// Requests' worth of balance, at the latest price, kept prepaid per URL. Zero disables it.
     prepaid_requests: u32,
