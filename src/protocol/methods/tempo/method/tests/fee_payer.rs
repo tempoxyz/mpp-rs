@@ -787,7 +787,7 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
     push_balance(&asserter, 5_000);
     let method = fee_token_method(asserter.clone());
     let fee_token = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
         .await
         .unwrap();
     assert_eq!(fee_token, token(USDC));
@@ -800,7 +800,7 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
     push_balance(&asserter, 5_000);
     let method = fee_token_method(asserter.clone());
     let fee_token = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
         .await
         .unwrap();
     assert_eq!(fee_token, token(PATH_USD));
@@ -811,7 +811,7 @@ async fn test_resolve_fee_token_first_funded_allowlisted_token_wins() {
     push_balance(&asserter, 7_000);
     let method = fee_token_method(asserter.clone());
     let fee_token = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
         .await
         .unwrap();
     assert_eq!(fee_token, token(OUSD));
@@ -831,7 +831,7 @@ async fn test_resolve_fee_token_falls_back_to_path_usd_when_none_funded() {
     let method = fee_token_method(asserter);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         token(PATH_USD)
@@ -850,7 +850,7 @@ async fn test_resolve_fee_token_falls_back_to_path_usd_when_none_funded() {
                 fee_payer,
                 GAS_LIMIT,
                 MAX_FEE_PER_GAS,
-                false
+                None
             )
             .await
             .unwrap(),
@@ -866,7 +866,7 @@ async fn test_resolve_fee_token_falls_back_to_path_usd_when_none_funded() {
         fee_token_method(asserter).with_fee_payer_allowed_fee_tokens(vec![custom, token(PATH_USD)]);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         custom
@@ -888,7 +888,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
     let method = fee_token_method(asserter.clone());
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         token(PATH_USD)
@@ -903,7 +903,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
     let method = fee_token_method(asserter);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         token(PATH_USD)
@@ -921,7 +921,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
                 fee_payer,
                 GAS_LIMIT,
                 MAX_FEE_PER_GAS,
-                false
+                None
             )
             .await
             .unwrap(),
@@ -936,7 +936,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
     let method = fee_token_method(asserter);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         token(USDC)
@@ -951,7 +951,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
     let method = fee_token_method(asserter);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         token(PATH_USD)
@@ -966,7 +966,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
     let method = fee_token_method(asserter.clone());
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         token(USDC)
@@ -981,7 +981,7 @@ async fn test_resolve_fee_token_skips_balance_below_max_fee() {
         .with_fee_payer_allowed_fee_tokens(vec![token(OUSD), token(PATH_USD)]);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         token(PATH_USD)
@@ -1002,7 +1002,7 @@ async fn test_resolve_fee_token_prefers_configured_token_without_rpc() {
                 Address::repeat_byte(0xfe),
                 GAS_LIMIT,
                 MAX_FEE_PER_GAS,
-                false
+                None
             )
             .await
             .unwrap(),
@@ -1025,7 +1025,7 @@ async fn test_resolve_fee_token_respects_explicit_allowlist() {
         .with_fee_payer_allowed_fee_tokens(vec![token(USDC), custom]);
     assert_eq!(
         method
-            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+            .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
             .await
             .unwrap(),
         custom
@@ -1034,7 +1034,7 @@ async fn test_resolve_fee_token_respects_explicit_allowlist() {
 
     let method = fee_token_method(Asserter::new()).with_fee_payer_allowed_fee_tokens(vec![]);
     let err = method
-        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, false)
+        .resolve_fee_payer_fee_token(CHAIN_ID, fee_payer, GAS_LIMIT, MAX_FEE_PER_GAS, None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("does not allow any fee tokens"));
