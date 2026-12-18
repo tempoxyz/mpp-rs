@@ -86,7 +86,7 @@ pub(crate) fn decode(signature: &[u8]) -> Option<PreAuthorizedSignature> {
 /// Whether a key authorization for `account` passes the checks of
 /// `authorizeKey` and the transaction pool that need no chain state.
 pub(crate) fn is_registrable(key_authorization: &SignedKeyAuthorization, account: Address) -> bool {
-    let authorization = &key_authorization.authorization;
+    let authorization = key_authorization.authorization();
     if authorization.key_id == Address::ZERO
         || authorization.account.is_some_and(|bound| bound != account)
         || authorization.is_admin
@@ -193,7 +193,7 @@ mod tests {
 
     fn signed(authorization: KeyAuthorization) -> SignedKeyAuthorization {
         let decoded = decode(&hex::decode(OX_SIGNATURE).unwrap()).unwrap();
-        SignedKeyAuthorization::new(authorization, decoded.key_authorization.signature.clone())
+        SignedKeyAuthorization::new(authorization, decoded.key_authorization.signature().clone())
     }
 
     #[test]
@@ -228,7 +228,7 @@ mod tests {
         assert!(decode(&MAGIC).is_none());
         // A primitive signature in place of the Keychain signature.
         let decoded = decode(&bytes).unwrap();
-        let primitive = TempoSignature::Primitive(decoded.keychain.signature.clone()).to_bytes();
+        let primitive = TempoSignature::from(decoded.keychain.signature.clone()).to_bytes();
         let mut out = Vec::new();
         Header {
             list: true,

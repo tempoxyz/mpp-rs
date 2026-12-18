@@ -334,7 +334,13 @@ pub(super) fn close_authorizer(
         }
     }
     let primitive = PrimitiveSignature::from_bytes(signature).ok()?;
-    if primitive.to_bytes().as_ref() != signature {
+    // As for vouchers, post-quantum signatures settle only from T15, which
+    // mainnet and Moderato do not schedule.
+    if primitive.to_bytes().as_ref() != signature
+        || !crate::protocol::methods::tempo::proof::is_primitive_signature_type(
+            primitive.signature_type(),
+        )
+    {
         return None;
     }
     let signer = TempoSignature::Primitive(primitive)

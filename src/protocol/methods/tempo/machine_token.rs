@@ -13,11 +13,13 @@ use alloy::primitives::{address, Address, Bytes, TxKind, U256};
 use alloy::providers::Provider;
 use alloy::sol_types::SolCall;
 use alloy::sol_types::SolValue;
+use alloy::transports::RpcError;
 use tempo_alloy::contracts::precompiles::ITIP20;
 use tempo_alloy::primitives::transaction::Call;
 use tempo_alloy::rpc::TempoTransactionRequest;
 
 use super::{transfers::Transfer, CHAIN_ID, MODERATO_CHAIN_ID};
+use crate::error::{MppError, ResultExt};
 
 alloy::sol! {
     interface IMachineTokenSwapper {
@@ -365,32 +367,51 @@ pub fn match_route(
     }
 }
 
-/// Prefer machine-token funding when the payer has sufficient balance and the
-/// complete route simulates successfully. Any failure falls back to the
-/// client's existing funding behavior.
+/// Returns the canonical route for a compatible charge when `account` holds
+/// the amount in the machine token and the complete route simulates, and
+/// `None` when the charge has no route, the balance is too low or the node
+/// rejects the simulation.
+///
+/// A read that fails for any other reason, such as a transport error or a
+/// rate limit the node answers with a JSON-RPC error, is an error rather than
+/// `None`: a caller that predicts how the client funds a charge, such as one
+/// choosing an access key scoped for the swapper, must not read a failed read
+/// as a transfer. The Tempo client falls back to its other funding on that
+/// error, as mppx's `findRoute` does.
 pub async fn find_route<P: Provider<tempo_alloy::TempoNetwork>>(
     provider: &P,
     account: Address,
     chain_id: u64,
     currency: Address,
     transfers: &[Transfer],
-) -> Option<MachineTokenRoute> {
-    let route = route(chain_id, currency, transfers)?;
-    let token = match route.calls[0].to {
-        TxKind::Call(token) => token,
-        TxKind::Create => return None,
+) -> Result<Option<MachineTokenRoute>, MppError> {
+    let Some(route) = route(chain_id, currency, transfers) else {
+        return Ok(None);
     };
+    let TxKind::Call(token) = route.calls[0].to else {
+        return Ok(None);
+    };
+    let balance = ITIP20::new(token, provider)
+        .balanceOf(account)
+        .call()
+        .await
+        .mpp_http("failed to read the machine-token balance")?;
+    if balance < route.transfer.amount {
+        return Ok(None);
+    }
     let mut request = TempoTransactionRequest {
         calls: route.calls.to_vec(),
         ..Default::default()
     };
     request.inner.from = Some(account);
     request.inner.chain_id = Some(chain_id);
-    // Both reads gate the same decision, so issue them together.
-    let token = ITIP20::new(token, provider);
-    let balance = token.balanceOf(account);
-    let (balance, simulation) = tokio::join!(balance.call(), provider.call(request));
-    (balance.ok()? >= route.transfer.amount && simulation.is_ok()).then_some(route)
+    match provider.call(request).await {
+        Ok(_) => Ok(Some(route)),
+        // The node rejected the route, such as by reverting: the payer funds
+        // the charge another way.
+        Err(RpcError::ErrorResp(error)) if !error.is_retry_err() => Ok(None),
+        Err(error) => Err(error).mpp_http("failed to simulate the machine-token route"),
+    }
 }
 
 #[cfg(test)]
@@ -561,50 +582,96 @@ mod tests {
         assert!(settle_session_call(1, &descriptor, &route).is_err());
     }
 
-    #[tokio::test]
-    async fn finds_a_funded_route_after_successful_simulation() {
-        use alloy::providers::{mock::Asserter, ProviderBuilder};
-
-        let asserter = Asserter::new();
-        asserter.push_success(&Bytes::from(ITIP20::balanceOfCall::abi_encode_returns(
-            &U256::from(1_000_000),
-        )));
-        asserter.push_success(&Bytes::new());
-        let provider = ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_mocked_client(asserter);
-
-        let found = find_route(
+    /// Runs `find_route` for [`transfer`] against `asserter`, which answers the
+    /// balance read first and the simulation second; an empty queue fails the
+    /// read in transport.
+    async fn find_route_with(
+        asserter: alloy::providers::mock::Asserter,
+    ) -> Result<Option<MachineTokenRoute>, MppError> {
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter);
+        find_route(
             &provider,
             Address::repeat_byte(0x11),
             MODERATO_CHAIN_ID,
             Address::repeat_byte(0x33),
             &[transfer()],
         )
-        .await;
+        .await
+    }
 
-        assert!(found.is_some());
+    fn balance(amount: u64) -> Bytes {
+        Bytes::from(ITIP20::balanceOfCall::abi_encode_returns(&U256::from(
+            amount,
+        )))
+    }
+
+    fn rpc_error(code: i64, message: &'static str) -> alloy_json_rpc::ErrorPayload {
+        alloy_json_rpc::ErrorPayload {
+            code,
+            message: message.into(),
+            data: None,
+        }
     }
 
     #[tokio::test]
-    async fn falls_back_when_machine_token_balance_is_insufficient() {
-        use alloy::providers::{mock::Asserter, ProviderBuilder};
+    async fn finds_a_funded_route_after_successful_simulation() {
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(1_000_000));
+        asserter.push_success(&Bytes::new());
 
-        let asserter = Asserter::new();
-        asserter.push_success(&Bytes::from(ITIP20::balanceOfCall::abi_encode_returns(
-            &U256::from(999_999),
-        )));
-        let provider = ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_mocked_client(asserter);
+        assert!(find_route_with(asserter.clone()).await.unwrap().is_some());
+        assert!(asserter.read_q().is_empty());
+    }
 
-        let found = find_route(
-            &provider,
-            Address::repeat_byte(0x11),
-            MODERATO_CHAIN_ID,
-            Address::repeat_byte(0x33),
-            &[transfer()],
-        )
-        .await;
+    #[tokio::test]
+    async fn falls_back_without_simulating_when_machine_token_balance_is_insufficient() {
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(999_999));
+        // Left unread: a low balance rules the route out before the simulation.
+        asserter.push_success(&Bytes::new());
 
-        assert!(found.is_none());
+        assert!(find_route_with(asserter.clone()).await.unwrap().is_none());
+        assert_eq!(asserter.read_q().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn falls_back_when_the_simulation_reverts() {
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(1_000_000));
+        asserter.push_failure(rpc_error(3, "execution reverted"));
+
+        assert!(find_route_with(asserter).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_simulation_is_rate_limited() {
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(1_000_000));
+        asserter.push_failure(rpc_error(429, "too many requests"));
+
+        assert!(find_route_with(asserter).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_balance_cannot_be_read() {
+        // A JSON-RPC error response and a transport failure both fail.
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_failure(rpc_error(3, "execution reverted"));
+        asserter.push_success(&Bytes::new());
+        assert!(find_route_with(asserter).await.is_err());
+
+        assert!(find_route_with(alloy::providers::mock::Asserter::new())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_simulation_cannot_run() {
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&balance(1_000_000));
+
+        assert!(find_route_with(asserter).await.is_err());
     }
 }
