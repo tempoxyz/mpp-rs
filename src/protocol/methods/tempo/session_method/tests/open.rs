@@ -865,6 +865,21 @@ mod open_source {
         chain_id: u64,
         expiry: Option<u64>,
     ) -> Vec<u8> {
+        inline_signed_for(
+            authorizer, account, authorized, signer, chain_id, expiry, None,
+        )
+    }
+
+    /// [`inline_signed_by`] with the authorization's target `account` set.
+    fn inline_signed_for(
+        authorizer: &PrivateKeySigner,
+        account: Address,
+        authorized: &PrivateKeySigner,
+        signer: &PrivateKeySigner,
+        chain_id: u64,
+        expiry: Option<u64>,
+        target: Option<Address>,
+    ) -> Vec<u8> {
         let mut authorization = KeyAuthorization::unrestricted(
             chain_id,
             SignatureType::Secp256k1,
@@ -873,6 +888,7 @@ mod open_source {
         if let Some(expiry) = expiry {
             authorization = authorization.with_expiry(expiry);
         }
+        authorization.account = target;
         let signature = authorizer
             .sign_hash_sync(&authorization.signature_hash())
             .unwrap();
@@ -926,6 +942,22 @@ mod open_source {
             Some(&src),
             payer.address(),
             &inline(&payer, &key, CHAIN_ID, None),
+        )
+        .await
+        .unwrap();
+        check(
+            none(),
+            Some(&src),
+            payer.address(),
+            &inline_signed_for(
+                &payer,
+                payer.address(),
+                &key,
+                &key,
+                CHAIN_ID,
+                None,
+                Some(payer.address()),
+            ),
         )
         .await
         .unwrap();
@@ -990,6 +1022,19 @@ mod open_source {
                 "authorization for another key",
                 missing(),
                 inline_signed_by(&payer, payer.address(), &other, &key, CHAIN_ID, None),
+            ),
+            (
+                "authorization targeting another account",
+                missing(),
+                inline_signed_for(
+                    &payer,
+                    payer.address(),
+                    &key,
+                    &key,
+                    CHAIN_ID,
+                    None,
+                    Some(other.address()),
+                ),
             ),
             ("not a transaction", none(), vec![0x76, 0x01]),
         ];
