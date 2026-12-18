@@ -442,3 +442,36 @@ fn test_stripe_charge_with_options_and_body_preserves_options() {
     let request: serde_json::Value = challenge.request.decode_value().expect("decode request");
     assert_eq!(request["externalId"], "order-42");
 }
+
+#[cfg(feature = "stripe")]
+#[test]
+fn test_stripe_charge_says_livemode_when_configured() {
+    use crate::protocol::methods::stripe::StripeMethodDetails;
+    use crate::server::{stripe, StripeConfig};
+
+    let details = |mpp: &Mpp<crate::protocol::methods::stripe::method::ChargeMethod>| {
+        let challenge = mpp.stripe_charge("0.10").unwrap();
+        let request: ChargeRequest = challenge.request.decode().unwrap();
+        request.method_details.unwrap()
+    };
+
+    let mpp = Mpp::create_stripe(
+        stripe(StripeConfig {
+            secret_key: "sk_test_mock",
+            network_id: "test-net",
+            payment_method_types: &["card"],
+            currency: "usd",
+            decimals: 2,
+        })
+        .livemode(false)
+        .secret_key(TEST_SECRET),
+    )
+    .unwrap();
+    let with = details(&mpp);
+    assert_eq!(with["livemode"], serde_json::json!(false));
+    let parsed: StripeMethodDetails = serde_json::from_value(with).unwrap();
+    assert_eq!(parsed.livemode, Some(false));
+
+    let without = details(&test_stripe_mpp());
+    assert!(without.get("livemode").is_none(), "{without}");
+}
