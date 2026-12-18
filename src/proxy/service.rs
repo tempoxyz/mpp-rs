@@ -394,7 +394,9 @@ fn is_dot_segment(segment: &[u8]) -> bool {
 ///
 /// Returns `None` for a malformed escape or a segment that decodes to a `/`:
 /// an upstream may split it into two segments, so the proxy can't tell which
-/// route it reaches.
+/// route it reaches. Also `None` for a segment that still holds an escape
+/// once decoded, such as `%2573`: an upstream that decodes it again reads
+/// another path, as mppx refuses it.
 fn decode_segment(segment: &str) -> Option<Vec<u8>> {
     if !segment.contains('%') {
         return Some(segment.as_bytes().to_vec());
@@ -416,7 +418,10 @@ fn decode_segment(segment: &str) -> Option<Vec<u8>> {
             i += 1;
         }
     }
-    (!decoded.contains(&b'/')).then_some(decoded)
+    let escaped = decoded
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit());
+    (!decoded.contains(&b'/') && !escaped).then_some(decoded)
 }
 
 /// `path` with each escape of an unreserved character (`A-Z`, `a-z`, `0-9`,
@@ -1316,6 +1321,7 @@ mod tests {
     fn test_routes_match_decoded_path_segments() {
         let paid = || Endpoint::Paid(PaidEndpoint::new("tempo", "charge", "100"));
         let svc = Service::new("news", "https://news.example.com")
+            .route("GET /articles/scoped/", paid())
             .route("GET /articles/search", paid())
             .route("GET /articles/:id/full", paid())
             .route("GET /articles/:id", Endpoint::Free)
@@ -1336,6 +1342,15 @@ mod tests {
             pattern("/news/articles/%73earch").as_deref(),
             Some("/articles/search")
         );
+        // A slash-terminated route matches with or without the slash, before
+        // the free fallback.
+        for path in ["/news/articles/scoped", "/news/articles/scoped/"] {
+            assert_eq!(
+                pattern(path).as_deref(),
+                Some("/articles/scoped/"),
+                "{path}"
+            );
+        }
         assert_eq!(
             pattern("/news/articles/%61%62%63").as_deref(),
             Some("/articles/:id")
@@ -1362,6 +1377,10 @@ mod tests {
             "/news/articles/%2",
             "/news/articles/%+1",
             "/news/%ff/search",
+            // Escaped twice: an upstream that decodes again reads `search`.
+            "/news/articles/%2573earch",
+            "/news/articles/%2573earch/full",
+            "/news/articles/%252e%252e",
         ] {
             assert_eq!(pattern(path), None, "{path} must not match a route");
         }
