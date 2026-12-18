@@ -15,7 +15,9 @@ use alloy::primitives::{keccak256, Address, Bytes, TxKind, Uint, B256, U256};
 use alloy::providers::Provider;
 use alloy::sol_types::SolCall;
 use tempo_alloy::contracts::precompiles::{ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS};
-use tempo_alloy::primitives::transaction::{Call, PrimitiveSignature, TempoSignature};
+use tempo_alloy::primitives::transaction::{
+    AccountSignature, Call, PrimitiveSignature, TempoSignature,
+};
 use tempo_alloy::TempoNetwork;
 
 use super::chain::OnChainChannel;
@@ -644,7 +646,10 @@ pub(super) fn verify_open(
 /// signature: a direct signature by the payer, an access key the transaction
 /// itself authorizes (signed by the payer, for this chain and unexpired), or
 /// an access key the payer authorized earlier that is neither revoked nor
-/// expired on chain. Mirrors mppx's `assertCredentialSourceIsPayer`.
+/// expired on chain. A configurable account payer signs the transaction, or
+/// authorizes such a key, with an owner quorum whose config must match its
+/// on-chain commitment. Signatures and owner approvals must be secp256k1,
+/// P256 or WebAuthn. Mirrors mppx's `assertCredentialSourceIsPayer`.
 ///
 /// When the transaction carries a key authorization that does not prove the
 /// signing key this way (it authorizes another key, or someone other than the
@@ -702,26 +707,36 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
         return Ok(false);
     };
     let sig_hash = signed.signature_hash();
+    let is_primitive_signature_type =
+        crate::protocol::methods::tempo::proof::is_primitive_signature_type;
     if let TempoSignature::Primitive(signature) = signed.signature() {
-        return Ok(signature
-            .recover_signer(&sig_hash)
-            .is_ok_and(|signer| signer == payer));
+        return Ok(is_primitive_signature_type(signature.signature_type())
+            && signature
+                .recover_signer(&sig_hash)
+                .is_ok_and(|signer| signer == payer));
     }
-    // Any other signature fails closed, including T14's TIP-1107 configurable
-    // account signature: it names its account without proving it, and only
-    // the account's on-chain configuration commitment does, which this check
-    // does not read. mppx verifies it against `getConfigCommitment` instead, so
-    // a configurable payer (which can open from T14 with a separate
-    // `authorizedSigner`) cannot bind a credential source here yet.
+    // From T14 a TIP-1107 configurable account may sign the transaction
+    // directly. Naming the payer proves nothing, since anyone can approve for
+    // a config of their own owners: only the payer's on-chain config
+    // commitment binds the config, as mppx's `verifyConfigurableTransactionPayer`
+    // checks. The commitment is read only once the offline checks pass; a
+    // failed read is retryable, never an acceptance.
+    if let TempoSignature::ConfigurableAccount(signature) = signed.signature() {
+        return Ok(signed.tx().chain_id == chain_id
+            && configurable_approvals_verify(signature, payer, sig_hash)
+            && signature
+                .validate_account_commitment(get_config_commitment(provider, payer).await?)
+                .is_ok());
+    }
+    // Any other signature fails closed.
     let TempoSignature::Keychain(keychain) = signed.signature() else {
         return Ok(false);
     };
     // The same holds for a configurable account approval nested in a Keychain
     // envelope (from T14): `key_id` checks its quorum only against the config
     // the signature carries.
-    if !crate::protocol::methods::tempo::proof::is_primitive_signature_type(
-        keychain.signature.signature_type(),
-    ) || keychain.user_address != payer
+    if !is_primitive_signature_type(keychain.signature.signature_type())
+        || keychain.user_address != payer
     {
         return Ok(false);
     }
@@ -731,14 +746,41 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
     if let Some(authorization) = &signed.tx().key_authorization {
         // The transaction authorizes its own access key: the payer must sign
         // that authorization, for this chain, and it must not have expired.
-        if authorization.key_id == access_key
-            && authorization
-                .recover_signer()
-                .is_ok_and(|signer| signer == payer)
-            && (authorization.chain_id == 0 || authorization.chain_id == chain_id)
-            && authorization.expiry.is_none_or(|expiry| expiry.get() > now)
-        {
-            return Ok(true);
+        let authorizes_signing_key = authorization.key_id == access_key
+            && authorization.expiry.is_none_or(|expiry| expiry.get() > now);
+        if let AccountSignature::Primitive(signature) = authorization.signature() {
+            if authorizes_signing_key
+                && is_primitive_signature_type(signature.signature_type())
+                && authorization
+                    .recover_signer()
+                    .is_ok_and(|signer| signer == payer)
+                && (authorization.chain_id == 0 || authorization.chain_id == chain_id)
+            {
+                return Ok(true);
+            }
+        }
+        // From T14 the payer may be a TIP-1107 configurable account whose
+        // owner quorum signs the authorization. Naming the payer proves
+        // nothing, since anyone can sign for a config of their own owners:
+        // only the payer's on-chain config commitment binds the config, as
+        // mppx's `verifiedPayer` checks. A failed read is retryable, never
+        // an acceptance. Chains with configurable accounts reject a
+        // wildcard chain ID (from T1C), so this requires this chain's.
+        // `if let` rather than `match`: a later caret-compatible
+        // tempo-primitives may add signature variants, which fail closed.
+        if let AccountSignature::ConfigurableAccount(signature) = authorization.signature() {
+            if authorizes_signing_key
+                && authorization.chain_id == chain_id
+                // A grant the payer's owners signed for another account
+                // installs the key there, not on the payer.
+                && authorization.account.is_none_or(|account| account == payer)
+                && configurable_approvals_verify(signature, payer, authorization.signature_hash())
+                && signature
+                    .validate_account_commitment(get_config_commitment(provider, payer).await?)
+                    .is_ok()
+            {
+                return Ok(true);
+            }
         }
         // Otherwise the authorization proves nothing about the signing key:
         // require that key to be active on chain already.
@@ -750,6 +792,23 @@ async fn signature_authenticates_payer<P: Provider<TempoNetwork>>(
             VerificationError::network_error(format!("failed to look up payer access key: {e}"))
         })?;
     Ok(!key.isRevoked && key.expiry > now)
+}
+
+/// Whether `signature` names `payer` and its owner quorum approves `digest`,
+/// with only secp256k1, P256 or WebAuthn approvals, as mppx accepts. Does not
+/// check the account's on-chain commitment, which the caller must.
+fn configurable_approvals_verify(
+    signature: &tempo_alloy::primitives::transaction::ConfigurableAccountSignature,
+    payer: Address,
+    digest: B256,
+) -> bool {
+    signature.account() == payer
+        && signature.signatures().iter().all(|approval| {
+            crate::protocol::methods::tempo::proof::is_primitive_signature_type(
+                approval.signature_type(),
+            )
+        })
+        && signature.verify_approvals(digest).is_ok()
 }
 
 /// Check a client-signed precompile topUp for `descriptor` and `additional_deposit`.
