@@ -29,7 +29,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.dependencies]
-tempo-alloy = { version = "1.11.0", default-features = false }
+tempo-alloy = { version = "1.17.0", default-features = false }
 
 [features]
 default = ["reqwest-default-tls"]
@@ -54,7 +54,7 @@ stripe = ["dep:reqwest", "reqwest?/form", "dep:getrandom"]
 sqlite = ["client", "tempo", "dep:fs2", "dep:rusqlite", "dep:libc"]
 
 # Server-side SQL store (SqlStore), with drivers for Postgres and SQLite
-sql-store = []
+sql-store = ["tokio"]
 postgres-store = ["sql-store", "dep:tokio-postgres"]
 sqlite-store = ["sql-store", "dep:rusqlite", "tokio"]
 
@@ -224,3 +224,5 @@ futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Deterministic post-quantum signatures for tests.
+tempo-alloy = { workspace = true, features = ["test-utils"] }

@@ -199,9 +199,18 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
     use crate::store::{Store, StoreError};
     use std::pin::Pin;
 
-    // Has no atomic claim, so recording the proof fails.
-    struct NonAtomicStore;
-    impl Store for NonAtomicStore {
+    // Its atomic update fails, so recording the proof fails.
+    struct FailingAtomicStore;
+    impl crate::store::AtomicStore for FailingAtomicStore {
+        fn update_raw<'a>(
+            &'a self,
+            _key: &'a str,
+            _f: &'a mut crate::store::UpdateFn<'a>,
+        ) -> crate::store::BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(async { Err(StoreError::Internal("unavailable".into())) })
+        }
+    }
+    impl Store for FailingAtomicStore {
         fn get(
             &self,
             _key: &str,
@@ -213,6 +222,7 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
             &self,
             _key: &str,
             _value: serde_json::Value,
+            _options: crate::store::PutOptions,
         ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
             Box::pin(async { Ok(()) })
         }
@@ -255,7 +265,7 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
     let mocked_provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(mocked_provider).with_store(Arc::new(NonAtomicStore));
+    let method = ChargeMethod::new(mocked_provider).with_store(Arc::new(FailingAtomicStore));
     method.cached_chain_id.set(42431).unwrap();
     let err = method.verify(&credential, &request).await.unwrap_err();
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");

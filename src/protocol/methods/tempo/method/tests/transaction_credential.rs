@@ -254,6 +254,7 @@ async fn test_unsponsored_simulation_answers_a_used_transaction_as_replayed() {
                 .put(
                     &format!("mpp:charge:{hash:#x}"),
                     serde_json::Value::Bool(true),
+                    crate::store::PutOptions::default(),
                 )
                 .await
                 .unwrap();
@@ -884,7 +885,7 @@ impl SponsoredServerMemoCharge {
     /// Broadcast the charge for `challenge_id` with a sync send that fails
     /// with `send_error`, then a receipt lookup that finds the co-signed
     /// transaction mined when `landed`. Returns the co-signed hash too.
-    async fn broadcast_after_failed_send<S: crate::store::Store + 'static>(
+    async fn broadcast_after_failed_send<S: crate::store::AtomicStore + 'static>(
         &self,
         store: &Arc<S>,
         challenge_id: &str,
@@ -1089,10 +1090,11 @@ impl crate::store::Store for FailFirstClaimStore {
         &self,
         key: &str,
         value: serde_json::Value,
+        options: crate::store::PutOptions,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
     > {
-        self.inner.put(key, value)
+        self.inner.put(key, value, options)
     }
 
     fn delete(
@@ -1103,14 +1105,23 @@ impl crate::store::Store for FailFirstClaimStore {
     > {
         self.inner.delete(key)
     }
+}
 
-    fn put_if_absent(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, crate::store::StoreError>> + Send + '_>,
-    > {
+impl crate::store::AtomicStore for FailFirstClaimStore {
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut crate::store::UpdateFn<'a>,
+    ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+        self.inner.update_raw(key, f)
+    }
+
+    fn try_claim<'a>(
+        &'a self,
+        key: &'a str,
+        expires: u64,
+        owner: Option<&'a str>,
+    ) -> crate::store::BoxFuture<'a, Result<bool, crate::store::StoreError>> {
         if key.starts_with("mpp:charge:0x")
             && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
@@ -1118,7 +1129,15 @@ impl crate::store::Store for FailFirstClaimStore {
                 Err(crate::store::StoreError::Internal("unavailable".into()))
             });
         }
-        self.inner.put_if_absent(key, value)
+        crate::store::AtomicStore::try_claim(&self.inner, key, expires, owner)
+    }
+
+    fn release_claim<'a>(
+        &'a self,
+        key: &'a str,
+        owner: &'a str,
+    ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+        crate::store::AtomicStore::release_claim(&self.inner, key, owner)
     }
 }
 
@@ -1259,14 +1278,14 @@ async fn test_sponsored_unbound_broadcast_record_skips_capped_reservations() {
     let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
     let record = store.get(&own_broadcast).await.unwrap().unwrap();
     assert_eq!(record["challengeId"], "challenge-123");
-    assert!(store
-        .put_if_absent_with_ttl(
+    store
+        .put(
             "other-reservation",
             serde_json::json!(true),
-            std::time::Duration::from_secs(60),
+            crate::store::PutOptions::with_ttl(std::time::Duration::from_secs(60)),
         )
         .await
-        .unwrap());
+        .unwrap();
 }
 
 /// A node may refuse a duplicate send under a generic message and name the
@@ -1308,6 +1327,7 @@ async fn test_sponsored_unbound_expired_broadcast_record_is_not_own() {
         .put(
             &own_broadcast,
             serde_json::json!({ "challengeId": "challenge-123", "expires": 1 }),
+            crate::store::PutOptions::default(),
         )
         .await
         .unwrap();
@@ -1387,10 +1407,11 @@ impl crate::store::Store for FailBroadcastReadStore {
         &self,
         key: &str,
         value: serde_json::Value,
+        options: crate::store::PutOptions,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
     > {
-        self.inner.put(key, value)
+        self.inner.put(key, value, options)
     }
 
     fn delete(
@@ -1401,15 +1422,15 @@ impl crate::store::Store for FailBroadcastReadStore {
     > {
         self.inner.delete(key)
     }
+}
 
-    fn put_if_absent(
-        &self,
-        key: &str,
-        value: serde_json::Value,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, crate::store::StoreError>> + Send + '_>,
-    > {
-        self.inner.put_if_absent(key, value)
+impl crate::store::AtomicStore for FailBroadcastReadStore {
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut crate::store::UpdateFn<'a>,
+    ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+        self.inner.update_raw(key, f)
     }
 }
 

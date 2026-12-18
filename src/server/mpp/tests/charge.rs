@@ -243,7 +243,7 @@ fn test_default_store_refused_in_production() {
     assert!(refusal.contains("VERCEL is set"), "{refusal}");
 
     // An explicit store, an explicit MemoryStore included, opts out.
-    let memory: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemoryStore::new());
+    let memory: Arc<dyn crate::store::AtomicStore> = Arc::new(crate::store::MemoryStore::new());
     assert_eq!(
         default_store_refusal(&builder().store(memory), vercel),
         None
@@ -321,7 +321,7 @@ async fn test_mpp_create_refuses_charges_with_the_default_store_in_production() 
     );
 
     // An explicit store opts out.
-    let memory: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemoryStore::new());
+    let memory: Arc<dyn crate::store::AtomicStore> = Arc::new(crate::store::MemoryStore::new());
     let stored = Mpp::create_with_env(store_test_builder().store(memory), vercel).unwrap();
     assert!(stored.charge("1.00").is_ok());
 }
@@ -342,7 +342,7 @@ fn test_mpp_create_logs_the_default_store_refusal() {
         "{logs:?}"
     );
 
-    let memory: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemoryStore::new());
+    let memory: Arc<dyn crate::store::AtomicStore> = Arc::new(crate::store::MemoryStore::new());
     let logs = crate::server::capture_logs(|| {
         Mpp::create_with_env(store_test_builder(), |_| None).unwrap();
         Mpp::create_with_env(store_test_builder().store(memory), vercel).unwrap();
