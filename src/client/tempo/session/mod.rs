@@ -179,6 +179,14 @@ pub struct TempoSessionProvider {
     funding_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Keeps the process and durable-store leases until the server response is reconciled.
     pending_payment_leases: Arc<Mutex<HashMap<String, SessionPaymentLease>>>,
+    /// Voucher advances on an established channel not yet settled, by
+    /// challenge id: `(channel, cumulative before, cumulative signed)`.
+    voucher_advances: Arc<Mutex<HashMap<String, (B256, u128, u128)>>>,
+    /// Channels whose latest voucher was rejected: `(cumulative before,
+    /// cumulative signed)`. The next voucher builds on the cumulative before
+    /// it, so a payee answering vouchers with fresh challenges holds at most
+    /// one unsettled increment rather than one per round.
+    rewound_vouchers: Arc<Mutex<HashMap<B256, (u128, u128)>>>,
     /// Requests' worth of balance, at the latest price, kept prepaid per URL. Zero disables it.
     prepaid_requests: u32,
     /// Reusable challenge and charged amounts from the latest receipt, by request URL.
@@ -429,6 +437,8 @@ impl TempoSessionProvider {
             payment_lock: Arc::new(tokio::sync::Mutex::new(())),
             funding_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_payment_leases: Arc::new(Mutex::new(HashMap::new())),
+            voucher_advances: Arc::default(),
+            rewound_vouchers: Arc::default(),
             prepaid_requests: 0,
             prepaid: Arc::new(Mutex::new(HashMap::new())),
             topping_up: Arc::new(Mutex::new(HashSet::new())),
@@ -1645,6 +1655,53 @@ impl TempoSessionProvider {
         }
         self.commit_credential(credential);
         Ok(())
+    }
+
+    /// Removes the advance `credential` made, if it is the voucher signed for `challenge`.
+    fn take_voucher_advance(
+        &self,
+        challenge: &PaymentChallenge,
+        credential: &PaymentCredential,
+    ) -> Option<(B256, u128, u128)> {
+        let Ok(SessionCredentialPayload::Voucher {
+            channel_id,
+            cumulative_amount,
+            ..
+        }) = credential.payload_as::<SessionCredentialPayload>()
+        else {
+            return None;
+        };
+        let mut advances = self.voucher_advances.lock().unwrap();
+        let matches = advances.get(&challenge.id).is_some_and(|(id, _, signed)| {
+            id.to_string().eq_ignore_ascii_case(&channel_id)
+                && cumulative_amount.parse::<u128>().ok() == Some(*signed)
+        });
+        matches.then(|| advances.remove(&challenge.id)).flatten()
+    }
+
+    /// Undoes a rejected voucher's advance unless a later voucher built on it.
+    fn rewind_voucher(&self, challenge: &PaymentChallenge, credential: &PaymentCredential) {
+        let Some((channel_id, before, signed)) = self.take_voucher_advance(challenge, credential)
+        else {
+            return;
+        };
+        let rewound = {
+            let mut channels = self.channels.lock().unwrap();
+            channels
+                .values_mut()
+                .find(|entry| entry.channel_id == channel_id && entry.cumulative_amount == signed)
+                .map(|entry| {
+                    entry.cumulative_amount = before;
+                    entry.clone()
+                })
+        };
+        if let Some(entry) = rewound {
+            self.rewound_vouchers
+                .lock()
+                .unwrap()
+                .insert(channel_id, (before, signed));
+            self.notify_update(&entry);
+        }
     }
 
     fn commit_credential(&self, credential: &PaymentCredential) {
@@ -4648,6 +4705,15 @@ impl TempoSessionProvider {
         }
         if let Some((entry, _)) = existing.as_mut() {
             self.merge_stored_channel(&key, entry).await?;
+            // The durable store keeps the highest voucher ever signed; a
+            // voucher the server rejected is not built upon.
+            if let Some(&(before, signed)) =
+                self.rewound_vouchers.lock().unwrap().get(&entry.channel_id)
+            {
+                if entry.cumulative_amount == signed {
+                    entry.cumulative_amount = before;
+                }
+            }
         }
         if let Some((entry, _)) = &existing {
             let payload = self
@@ -4834,10 +4900,15 @@ impl TempoSessionProvider {
                 }
                 // Retry the authorized opening amount until a receipt reconciles it.
                 if !includes_request && !pending {
+                    let before = entry.cumulative_amount;
                     entry.cumulative_amount =
                         entry.cumulative_amount.checked_add(amount).ok_or_else(|| {
                             MppError::InvalidConfig("session cumulative amount overflowed".into())
                         })?;
+                    self.voucher_advances.lock().unwrap().insert(
+                        challenge.id.clone(),
+                        (entry.channel_id, before, entry.cumulative_amount),
+                    );
                 }
                 self.assert_within_max_deposit(entry.cumulative_amount)?;
                 if entry.cumulative_amount > entry.deposit {
@@ -5252,6 +5323,9 @@ impl PaymentProvider for TempoSessionProvider {
     ) -> Result<(), MppError> {
         let lease = self.take_lease(challenge, credential);
         let issuer = lease.as_ref().map_or(self, |lease| lease.issuer.as_ref());
+        if let Some((channel_id, _, _)) = issuer.take_voucher_advance(challenge, credential) {
+            issuer.rewound_vouchers.lock().unwrap().remove(&channel_id);
+        }
         let result = issuer.commit_settled(credential).await;
         drop(lease);
         result
@@ -5264,6 +5338,7 @@ impl PaymentProvider for TempoSessionProvider {
     ) -> Result<(), MppError> {
         let lease = self.take_lease(challenge, credential);
         let issuer = lease.as_ref().map_or(self, |lease| lease.issuer.as_ref());
+        issuer.rewind_voucher(challenge, credential);
         let result = issuer.rollback_credential(challenge, credential).await;
         drop(lease);
         result
@@ -7595,6 +7670,182 @@ mod tests {
             .clone()
             .with_prepaid_requests(1)
             .prime_prepaid("https://evil.example/data", &challenge));
+    }
+
+    fn seed_legacy_channel(provider: &TempoSessionProvider, escrow: Address) -> String {
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let key = TempoSessionProvider::channel_key(&payee, &currency, &escrow, 42431);
+        let mut entry = make_channel_entry(0x33, 1_000, true);
+        entry.escrow_contract = escrow;
+        entry.deposit = 1_000_000;
+        provider
+            .channel_id_to_key
+            .lock()
+            .unwrap()
+            .insert(entry.channel_id.to_string(), key.clone());
+        provider.channels.lock().unwrap().insert(key.clone(), entry);
+        key
+    }
+
+    fn voucher_cumulative(credential: &PaymentCredential) -> String {
+        use crate::protocol::methods::tempo::session::SessionCredentialPayload;
+        match credential.payload_as::<SessionCredentialPayload>().unwrap() {
+            SessionCredentialPayload::Voucher {
+                cumulative_amount, ..
+            } => cumulative_amount,
+            _ => panic!("expected a voucher"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rolled_back_voucher_does_not_raise_the_next_one() {
+        let escrow = Address::repeat_byte(0x99);
+        let provider = make_test_provider().with_allow_custom_escrow(true);
+        let key = seed_legacy_channel(&provider, escrow);
+        for id in ["first", "second", "third"] {
+            let mut challenge = make_scoped_challenge(
+                Address::repeat_byte(0x11),
+                Address::repeat_byte(0x22),
+                escrow,
+            );
+            challenge.id = id.into();
+            let credential = provider.pay(&challenge).await.unwrap();
+            assert_eq!(voucher_cumulative(&credential), "2000");
+            provider
+                .rollback_payment(&challenge, &credential)
+                .await
+                .unwrap();
+        }
+        let cumulative = provider.channels.lock().unwrap()[&key].cumulative_amount;
+        assert_eq!(cumulative, 1_000);
+    }
+
+    #[tokio::test]
+    async fn rolled_back_precompile_voucher_does_not_raise_the_next_one() {
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let provider = make_test_provider();
+        seed_precompile_channel(&provider, payee, currency, 1_000, 1_000_000);
+        for id in ["first", "second", "third"] {
+            let mut challenge =
+                make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+            challenge.id = id.into();
+            let credential = provider.pay(&challenge).await.unwrap();
+            assert_eq!(voucher_cumulative(&credential), "2000");
+            provider
+                .rollback_payment(&challenge, &credential)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn voucher_after_rollback_builds_on_the_committed_cumulative() {
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let escrow = Address::repeat_byte(0x99);
+        let provider = make_test_provider().with_allow_custom_escrow(true);
+        seed_legacy_channel(&provider, escrow);
+        let challenge = |id: &str, amount: &str| {
+            let mut challenge = make_scoped_challenge(payee, currency, escrow);
+            challenge.id = id.into();
+            let mut request: serde_json::Value = challenge.request.decode().unwrap();
+            request["amount"] = serde_json::json!(amount);
+            challenge.request = crate::protocol::core::Base64UrlJson::from_value(&request).unwrap();
+            challenge
+        };
+
+        let rejected = challenge("rejected", "1000");
+        let credential = provider.pay(&rejected).await.unwrap();
+        assert_eq!(voucher_cumulative(&credential), "2000");
+        provider
+            .rollback_payment(&rejected, &credential)
+            .await
+            .unwrap();
+
+        // A larger amount builds on the cumulative before the rolled-back voucher.
+        let accepted = challenge("accepted", "2500");
+        let credential = provider.pay(&accepted).await.unwrap();
+        assert_eq!(voucher_cumulative(&credential), "3500");
+        provider
+            .commit_payment(&accepted, &credential)
+            .await
+            .unwrap();
+
+        // A committed voucher is built on.
+        let next = challenge("next", "1000");
+        let credential = provider.pay(&next).await.unwrap();
+        assert_eq!(voucher_cumulative(&credential), "4500");
+        provider.commit_payment(&next, &credential).await.unwrap();
+        assert!(provider.rewound_vouchers.lock().unwrap().is_empty());
+        assert!(provider.voucher_advances.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_retries_with_new_challenges_reuse_the_cumulative() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::client::fetch::PaymentExt;
+
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let escrow = Address::repeat_byte(0x99);
+        let provider = make_test_provider().with_allow_custom_escrow(true);
+        let key = seed_legacy_channel(&provider, escrow);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let realm = addr.ip().to_string();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let vouchers: Arc<Mutex<Vec<String>>> = Arc::default();
+        let app = {
+            let (requests, vouchers) = (requests.clone(), vouchers.clone());
+            axum::Router::new().route(
+                "/paid",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let (requests, vouchers, realm) =
+                        (requests.clone(), vouchers.clone(), realm.clone());
+                    async move {
+                        if let Some(value) = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                        {
+                            let credential =
+                                crate::protocol::core::parse_authorization(value).unwrap();
+                            vouchers
+                                .lock()
+                                .unwrap()
+                                .push(voucher_cumulative(&credential));
+                        }
+                        // Every request gets a new Challenge and no Receipt.
+                        let mut challenge = make_scoped_challenge(payee, currency, escrow);
+                        challenge.id =
+                            format!("challenge-{}", requests.fetch_add(1, Ordering::SeqCst));
+                        challenge.realm = realm;
+                        let header =
+                            crate::protocol::core::format_www_authenticate(&challenge).unwrap();
+                        (
+                            axum::http::StatusCode::PAYMENT_REQUIRED,
+                            [(axum::http::header::WWW_AUTHENTICATE, header)],
+                        )
+                    }
+                }),
+            )
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/paid"))
+            .send_with_payment_policy(&provider, &crate::client::AcceptPaymentPolicy::Always)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(*vouchers.lock().unwrap(), ["2000", "2000", "2000"]);
+        let cumulative = provider.channels.lock().unwrap()[&key].cumulative_amount;
+        assert_eq!(cumulative, 1_000);
     }
 
     fn make_test_challenge() -> PaymentChallenge {
