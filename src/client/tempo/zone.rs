@@ -1225,6 +1225,15 @@ impl TempoZone {
                     // With nothing outstanding, an expired challenge can't be
                     // paid: its server refuses any Credential for it.
                     ensure_unexpired(challenge)?;
+                    // Nor one whose Credential would be too large to send.
+                    super::charge::ensure_credential_fits(&PaymentCredential::new(
+                        challenge.to_echo(),
+                        PaymentPayload::zone(
+                            super::charge::PLACEHOLDER_HASH,
+                            super::charge::PLACEHOLDER_HASH,
+                            zone_id,
+                        ),
+                    ))?;
                     let mut inserted = false;
                     let entry = pending
                         .entry(own_key.clone())

@@ -1502,6 +1502,92 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
     }
 }
 
+/// A Payment credential the caller attached that can't be read (too large,
+/// or not decodable) may carry a payment already made: as in mppx, the 402
+/// answering it is returned unpaid.
+#[tokio::test]
+async fn caller_attached_unreadable_credential_is_not_paid_again() {
+    let too_large = format!("Payment {}", "A".repeat(70 * 1024));
+    for value in [too_large.as_str(), "Payment !!!not-a-credential!!!"] {
+        for (name, prepaid) in [
+            ("Authorization", false),
+            ("Payment-Authorization", false),
+            ("Authorization", true),
+        ] {
+            for via in BOTH {
+                let seen = Arc::new(Mutex::new(0usize));
+                let recorded = seen.clone();
+                let app = Router::new().route(
+                    "/paid",
+                    get(move || {
+                        *recorded.lock().unwrap() += 1;
+                        async { payment_required("charge-0", "charge") }
+                    }),
+                );
+                let url = spawn_server(app).await;
+                let provider = TestProvider {
+                    prepaid,
+                    ..Default::default()
+                };
+                let request = reqwest::Client::new()
+                    .get(format!("{url}/paid"))
+                    .header(name, value);
+                let response = via
+                    .send(request, &provider, ClientEvents::default())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 402, "{name} {via:?}");
+                assert!(provider.paid().is_empty(), "{name} {via:?}");
+                assert_eq!(*seen.lock().unwrap(), 1, "{name} {via:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn credential_in_a_field_the_server_skips_counts_as_unreadable() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let credential = PaymentCredential {
+        challenge: challenge.to_echo(),
+        payload: serde_json::json!({"type": "hash", "hash": "0xattached"}),
+        source: None,
+    };
+    let header = crate::protocol::core::format_authorization(&credential).unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("authorization", header.parse().unwrap());
+    assert!(!super::attached_unreadable_credential(&headers));
+    // With another scheme's token, the field is over the limit, though the
+    // Credential alone is not.
+    let joined = format!("Bearer {}, {header}", "a".repeat(70 * 1024));
+    headers.insert("authorization", joined.parse().unwrap());
+    assert!(super::attached_unreadable_credential(&headers));
+    // A byte other than visible ASCII elsewhere in the field.
+    let bytes = format!("Bearer caf\u{e9}, {header}").into_bytes();
+    headers.insert(
+        "authorization",
+        reqwest::header::HeaderValue::from_bytes(&bytes).unwrap(),
+    );
+    assert!(super::attached_unreadable_credential(&headers));
+}
+
+#[test]
+fn payment_schemes_skips_quoted_commas_and_auth_params() {
+    assert_eq!(
+        super::payment_schemes(r#"Bearer a, Basic realm="x, Payment y", Payment = z, Payment t"#),
+        ["Payment t"]
+    );
+    assert_eq!(
+        super::payment_schemes(&format!("Payment {}", "A".repeat(70 * 1024))).len(),
+        1
+    );
+}
+
 #[test]
 fn session_receipt_spending_is_bounded_by_the_sent_voucher() {
     let challenge = PaymentChallenge::new(

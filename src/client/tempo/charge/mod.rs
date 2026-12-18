@@ -1434,6 +1434,26 @@ async fn authorization_unused(
         .is_ok_and(|key| key.keyId == Address::ZERO)
 }
 
+/// A 32-byte value standing in for a transaction hash or sender tag not known
+/// yet.
+pub(crate) const PLACEHOLDER_HASH: &str =
+    "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Refuses a payment the client sends itself when the Credential naming it
+/// would be too large for a server to read, as mppx does. Its server could
+/// not redeem it, and a 402 for it could not be told apart from one for an
+/// unpaid request, so paying would only move funds no server accepts.
+pub(crate) fn ensure_credential_fits(credential: &PaymentCredential) -> Result<(), MppError> {
+    let header = crate::protocol::core::format_authorization(credential)?;
+    if header.len() > crate::protocol::core::headers::MAX_AUTHORIZATION_LEN {
+        return Err(MppError::InvalidConfig(format!(
+            "Credential for challenge {} would be too large to send, so it was not paid.",
+            credential.challenge.id
+        )));
+    }
+    Ok(())
+}
+
 /// A failed push broadcast. `rejected` is true only when the node answered
 /// with an error, so the transaction cannot have been included.
 struct PushError {
@@ -1481,6 +1501,15 @@ impl SignedTempoCharge {
                 });
             }
         }
+        ensure_credential_fits(&PaymentCredential::with_source(
+            challenge.to_echo(),
+            PaymentCredential::evm_did(self.chain_id, &self.from.to_string()),
+            PaymentPayload::hash(PLACEHOLDER_HASH),
+        ))
+        .map_err(|error| PushError {
+            rejected: true,
+            error,
+        })?;
         let receipt: serde_json::Value = provider
             .raw_request(
                 "eth_sendRawTransactionSync".into(),

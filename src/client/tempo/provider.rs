@@ -2324,6 +2324,27 @@ mod tests {
         assert_eq!(credential.payload["type"], "transaction");
     }
 
+    /// As mppx's client, a push payment whose Credential would be too large
+    /// for a server to read is refused before it is broadcast.
+    #[tokio::test]
+    async fn test_push_payment_whose_credential_would_be_too_large_is_refused() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let (rpc_url, sent) = push_rpc("0x1").await;
+        let provider = TempoProvider::new(signer, &rpc_url)
+            .unwrap()
+            .with_expected_chain_id(42431);
+        let mut challenge = modes_challenge(serde_json::json!(["push"]));
+        challenge.description = Some("x".repeat(70 * 1024));
+        let error = provider.pay(&challenge).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("would be too large to send, so it was not paid"),
+            "{error}"
+        );
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
     /// A challenge that sets `methodDetails.memo` is never paid with a hash,
     /// which servers refuse for it: it is paid by pull when offered, and one
     /// offering only push fails before anything is broadcast and is skipped
