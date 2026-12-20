@@ -54,6 +54,19 @@ const RETRY_AFTER_SECONDS: f64 = 2.0;
 /// 80-second request timeout. Past it, the reservation counts as pending.
 const LEASE_MS: u64 = 90_000;
 
+/// Total time limit on each Stripe request, the Stripe SDKs' default
+/// request timeout. A charge runs on its own task, so this bounds it when
+/// Stripe stalls; a create that times out has an unknown outcome.
+const STRIPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(80);
+
+/// The HTTP client for Stripe requests, with a total time limit per request.
+fn stripe_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// How long Stripe keeps an idempotency key's result, in milliseconds.
 const IDEMPOTENCY_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -369,7 +382,7 @@ impl ChargeMethod {
             network_id: network_id.into(),
             payment_method_types,
             api_base: DEFAULT_STRIPE_API_BASE.to_string(),
-            client: reqwest::Client::new(),
+            client: stripe_client(STRIPE_REQUEST_TIMEOUT),
             connect: None,
             store: Arc::new(MemoryStore::new()),
             own_store: true,
@@ -445,6 +458,13 @@ impl ChargeMethod {
     /// Override the Stripe API base URL (for testing with a mock server).
     pub fn with_api_base(mut self, url: impl Into<String>) -> Self {
         self.api_base = url.into();
+        self
+    }
+
+    /// Replace the Stripe request time limit (for testing a stalled API).
+    #[cfg(test)]
+    fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.client = stripe_client(timeout);
         self
     }
 
@@ -3362,6 +3382,35 @@ mod tests {
                 verify(&method, &credential).await.unwrap().reference,
                 "pi_1"
             );
+        }
+
+        #[tokio::test]
+        async fn recovers_a_charge_whose_create_timed_out() {
+            // Stripe stalls past the request time limit: the create may have
+            // charged, so the charge is pending and the same Credential
+            // recovers it.
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([
+                intent("succeeded", false).delayed(Duration::from_secs(5)),
+                intent("succeeded", true),
+            ]);
+            let method = method(&mock.start().await, &store)
+                .with_request_timeout(Duration::from_millis(200));
+            let credential = credential("spt_1", None);
+            let err = tokio::time::timeout(Duration::from_secs(3), verify(&method, &credential))
+                .await
+                .expect("the create is bounded by the request time limit")
+                .unwrap_err();
+            assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["type"],
+                "mppx:stripe:pending"
+            );
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert_eq!(mock.creates_seen().len(), 2);
         }
 
         #[tokio::test]
