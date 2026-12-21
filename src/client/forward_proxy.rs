@@ -64,9 +64,9 @@ type Providers<P> = Box<dyn Fn(&Url) -> Result<P, String> + Send + Sync>;
 /// origin also answers only one at a time, shared by all of its streams.
 const MAX_EVENT_WORK: usize = 16;
 
-/// Longest a payment event holds its stream and its permits. Work still
-/// running then finishes without them, so a stalled origin delays other
-/// streams by at most this long.
+/// Longest a payment event's work holds its stream and its permits once it
+/// starts. Work still running then finishes without them, so stalled work
+/// delays the streams queued behind it by at most this long.
 const EVENT_WORK_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Headers that describe one connection rather than the request (RFC 9110
@@ -721,11 +721,13 @@ fn empty() -> Body {
 }
 
 /// Answers one payment event in its own task, so closing the stream can't
-/// cancel a payment partway, and waits for it until `deadline`. The task
-/// takes the origin's permit, then a global one, so one origin can't hold
-/// every global permit. It keeps them until the work ends or the deadline
-/// passes; work still running then finishes without them. The task reports
-/// its own failure, so it is reported even after the stream closes.
+/// cancel a payment partway. The task takes the origin's permit, then a
+/// global one, so one origin can't hold every global permit. The stream
+/// waits until the task holds both, then for the work until `deadline`
+/// after that. The task keeps the permits until the work ends or the
+/// deadline passes; work still running then finishes without them. Every
+/// event's work runs, however long it queues. The task reports its own
+/// failure, so it is reported even after the stream closes.
 async fn answer_event(
     mut work: PaymentEventFuture,
     origin: Arc<Semaphore>,
@@ -733,17 +735,13 @@ async fn answer_event(
     deadline: Duration,
     events: ClientEvents,
 ) {
-    let end = tokio::time::Instant::now() + deadline;
     let reporter = events.clone();
+    let (started, start) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let result = async {
-            let permits = tokio::time::timeout_at(end, async {
-                let origin = origin.acquire_owned().await;
-                let global = global.acquire_owned().await;
-                (origin, global)
-            })
-            .await
-            .map_err(|_| MppError::Internal("payment event waited too long to start".into()))?;
+            let permits = (origin.acquire_owned().await, global.acquire_owned().await);
+            let end = tokio::time::Instant::now() + deadline;
+            let _ = started.send(end);
             match tokio::time::timeout_at(end, &mut work).await {
                 Ok(result) => result,
                 Err(_) => {
@@ -757,6 +755,10 @@ async fn answer_event(
             payment_failed(&reporter, error.to_string()).await;
         }
     });
+    let Ok(end) = start.await else {
+        // The task ended before taking its permits; it reported any failure.
+        return;
+    };
     if let Ok(Err(error)) = tokio::time::timeout_at(end, task).await {
         payment_failed(&events, format!("payment event failed: {error}")).await;
     }
@@ -1098,6 +1100,43 @@ mod tests {
         settle().await;
         assert_eq!(provider.active.load(Ordering::SeqCst), 0);
         assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn event_work_queued_past_the_deadline_still_runs() {
+        let provider = EventProvider::new();
+        let mut proxy = proxy(provider.clone());
+        proxy.event_deadline = Duration::from_millis(50);
+        proxy.event_work = Arc::new(Semaphore::new(1));
+        let (paid, other) = (
+            "https://paid.example/stream",
+            "https://other.example/stream",
+        );
+        let mut bodies: Vec<_> = (0..2)
+            .map(|_| answer(&proxy, paid, voucher(2).into()))
+            .collect();
+        for body in &mut bodies {
+            forwards_frame(body).await;
+            assert!(poll!(body.frame()).is_pending());
+        }
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+
+        // Another origin's event takes the global permit before the second
+        // event gets it, so the second waits for its turn past the deadline.
+        // Its work still starts once the other origin's gives up the permit.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let mut late = answer(&proxy, other, voucher(2).into());
+        forwards_frame(&mut late).await;
+        assert!(poll!(late.frame()).is_pending());
+        bodies.push(late);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 3);
+        provider.release.add_permits(3);
+        settle().await;
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 3);
+        drop(bodies);
     }
 
     #[tokio::test]
