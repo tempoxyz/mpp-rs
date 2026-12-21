@@ -480,31 +480,35 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
         let (origin_work, event_work) = (self.origin_work(&url), self.event_work.clone());
         let deadline = self.event_deadline;
         let mut stream = ServerSentEvents::default();
+        let paid = match &channel {
+            super::flow::PaidStream::TempoSession(_) => ("tempo".to_owned(), "session".to_owned()),
+            super::flow::PaidStream::Other(method, intent) => (method.clone(), intent.clone()),
+        };
         let frames = async_stream::try_stream! {
             while let Some(frame) = body.frame().await {
                 let frame = frame?;
-                for (name, data) in frame
+                let accepted: Vec<_> = frame
                     .data_ref()
                     .map(|data| stream.push(data))
                     .unwrap_or_default()
-                {
-                    if !accepts_event(&channel, &name, &data) {
+                    .into_iter()
+                    .filter(|(name, data)| accepts_event(&channel, name, data))
+                    .collect();
+                // Forward the frame first, so its records never wait on payment
+                // work. Then answer its events one at a time before reading the
+                // next frame, so each stream has at most one event in progress.
+                yield frame;
+                for (name, data) in accepted {
+                    let Some(work) = provider.stream_event_for(
+                        (paid.0.as_str(), paid.1.as_str()),
+                        &client,
+                        url.as_str(),
+                        &name,
+                        &data,
+                    ) else {
                         continue;
-                    }
-                    let paid = match &channel {
-                        super::flow::PaidStream::TempoSession(_) => ("tempo", "session"),
-                        super::flow::PaidStream::Other(method, intent) => {
-                            (method.as_str(), intent.as_str())
-                        }
                     };
-                    let Some(work) =
-                        provider.stream_event_for(paid, &client, url.as_str(), &name, &data)
-                    else {
-                        continue;
-                    };
-                    // Wait for each event before the next, so each stream has at
-                    // most one event in progress.
-                    let result = answer_event(
+                    answer_event(
                         work,
                         origin_work.clone(),
                         event_work.clone(),
@@ -512,16 +516,7 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
                         events.clone(),
                     )
                     .await;
-                    if let Err(error) = result {
-                        events
-                            .emit(ClientEvent::PaymentFailed(PaymentFailedContext::new(
-                                None,
-                                error.to_string(),
-                            )))
-                            .await;
-                    }
                 }
-                yield frame;
             }
         };
         StreamBody::new(frames)
@@ -726,47 +721,53 @@ fn empty() -> Body {
 }
 
 /// Answers one payment event in its own task, so closing the stream can't
-/// cancel a payment partway. The task takes the origin's permit, then a global
-/// one, so one origin can't hold every global permit. It keeps them until the
-/// work ends or `deadline` passes, whichever comes first. Work that runs past
-/// the deadline finishes without them and reports a failure itself.
+/// cancel a payment partway, and waits for it until `deadline`. The task
+/// takes the origin's permit, then a global one, so one origin can't hold
+/// every global permit. It keeps them until the work ends or the deadline
+/// passes; work still running then finishes without them. The task reports
+/// its own failure, so it is reported even after the stream closes.
 async fn answer_event(
-    work: PaymentEventFuture,
+    mut work: PaymentEventFuture,
     origin: Arc<Semaphore>,
     global: Arc<Semaphore>,
     deadline: Duration,
     events: ClientEvents,
-) -> Result<(), MppError> {
+) {
     let end = tokio::time::Instant::now() + deadline;
+    let reporter = events.clone();
     let task = tokio::spawn(async move {
-        let mut work = work;
-        let permits = tokio::time::timeout_at(end, async {
-            let origin = origin.acquire_owned().await;
-            let global = global.acquire_owned().await;
-            (origin, global)
-        })
-        .await
-        .map_err(|_| MppError::Internal("payment event waited too long to start".into()))?;
-        match tokio::time::timeout_at(end, &mut work).await {
-            Ok(result) => result,
-            Err(_) => {
-                drop(permits);
-                tokio::spawn(async move {
-                    if let Err(error) = work.await {
-                        events
-                            .emit(ClientEvent::PaymentFailed(PaymentFailedContext::new(
-                                None,
-                                error.to_string(),
-                            )))
-                            .await;
-                    }
-                });
-                Ok(())
+        let result = async {
+            let permits = tokio::time::timeout_at(end, async {
+                let origin = origin.acquire_owned().await;
+                let global = global.acquire_owned().await;
+                (origin, global)
+            })
+            .await
+            .map_err(|_| MppError::Internal("payment event waited too long to start".into()))?;
+            match tokio::time::timeout_at(end, &mut work).await {
+                Ok(result) => result,
+                Err(_) => {
+                    drop(permits);
+                    work.await
+                }
             }
         }
+        .await;
+        if let Err(error) = result {
+            payment_failed(&reporter, error.to_string()).await;
+        }
     });
-    task.await
-        .unwrap_or_else(|error| Err(MppError::Internal(format!("payment event failed: {error}"))))
+    if let Ok(Err(error)) = tokio::time::timeout_at(end, task).await {
+        payment_failed(&events, format!("payment event failed: {error}")).await;
+    }
+}
+
+async fn payment_failed(events: &ClientEvents, error: String) {
+    events
+        .emit(ClientEvent::PaymentFailed(PaymentFailedContext::new(
+            None, error,
+        )))
+        .await;
 }
 
 #[cfg(test)]
@@ -896,6 +897,15 @@ mod tests {
         }
     }
 
+    /// Polls a body once and expects a frame: a frame goes through before
+    /// its payment events are answered.
+    async fn forwards_frame(body: &mut Body) {
+        assert!(matches!(
+            poll!(body.frame()),
+            std::task::Poll::Ready(Some(Ok(_)))
+        ));
+    }
+
     fn answer(proxy: &Proxy<EventProvider>, url: &str, body: reqwest::Body) -> Body {
         let url = Url::parse(url).unwrap();
         let paid = super::super::flow::PaidStream::TempoSession(channel());
@@ -910,7 +920,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_burst_holds_back_the_stream_and_lets_started_work_finish() {
+    async fn event_burst_holds_back_the_next_frame_and_lets_started_work_finish() {
         let provider = EventProvider::new();
         let proxy = proxy(provider.clone());
         // Repeated equal and lower amounts, many of them in one frame.
@@ -932,6 +942,7 @@ mod tests {
             )),
         );
 
+        forwards_frame(&mut body).await;
         for _ in 0..3 {
             assert!(poll!(body.frame()).is_pending());
             settle().await;
@@ -970,10 +981,13 @@ mod tests {
         let mut second = answer(&proxy, "https://paid.example/two", voucher(2).into());
         let mut other = answer(&proxy, "https://other.example/one", voucher(2).into());
 
+        forwards_frame(&mut first).await;
         assert!(poll!(first.frame()).is_pending());
+        forwards_frame(&mut second).await;
         assert!(poll!(second.frame()).is_pending());
         settle().await;
         assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+        forwards_frame(&mut other).await;
         assert!(poll!(other.frame()).is_pending());
         settle().await;
         assert_eq!(provider.active.load(Ordering::SeqCst), 2);
@@ -1023,6 +1037,7 @@ mod tests {
             })
             .collect();
         for body in &mut bodies {
+            forwards_frame(body).await;
             assert!(poll!(body.frame()).is_pending());
         }
         settle().await;
@@ -1073,6 +1088,7 @@ mod tests {
 
         // The work goes on without the stream or its permits, and reports its
         // own failure when it ends.
+        settle().await;
         assert_eq!(provider.active.load(Ordering::SeqCst), 1);
         assert_eq!(failures.load(Ordering::SeqCst), 0);
         assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
@@ -1082,6 +1098,38 @@ mod tests {
         settle().await;
         assert_eq!(provider.active.load(Ordering::SeqCst), 0);
         assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn records_go_through_first_and_failures_are_reported_after_the_stream_closes() {
+        let mut provider = EventProvider::new();
+        provider.fail = true;
+        let proxy = proxy(provider.clone());
+        let failures = Arc::new(AtomicUsize::new(0));
+        let count = failures.clone();
+        let _subscription = proxy.events.on_payment_failed(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {}
+        });
+        let data = format!("event: message\ndata: paid record\n\n{}", voucher(2));
+        let mut body = answer(&proxy, "https://paid.example/stream", data.clone().into());
+
+        // The record arrives while the voucher work still waits.
+        let frame = poll!(body.frame());
+        let std::task::Poll::Ready(Some(Ok(frame))) = frame else {
+            panic!("expected the frame before its payment work");
+        };
+        assert_eq!(frame.into_data().unwrap().as_ref(), data.as_bytes());
+        assert!(poll!(body.frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+
+        drop(body);
+        provider.release.add_permits(1);
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
     }
 
     #[tokio::test]
