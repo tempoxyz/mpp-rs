@@ -511,19 +511,18 @@ impl TempoSessionProvider {
                 Some(Box::pin(async move {
                     let event = parsed?;
                     bound?;
+                    let accepted = amount(&event.accepted_cumulative)?;
+                    let required = amount(&event.required_cumulative)?;
                     session
-                        .acknowledge_accepted(
-                            &event.channel_id,
-                            amount(&event.accepted_cumulative)?,
-                        )
+                        .acknowledge_accepted(&event.channel_id, accepted)
                         .await?;
+                    // The server already holds a voucher for this amount, so a
+                    // repeated event signs and sends nothing.
+                    if required <= accepted {
+                        return Ok(());
+                    }
                     session
-                        .send_voucher(
-                            &client,
-                            &url,
-                            &event.channel_id,
-                            amount(&event.required_cumulative)?,
-                        )
+                        .send_voucher(&client, &url, &event.channel_id, required)
                         .await
                 }))
             }
@@ -6154,6 +6153,28 @@ mod tests {
             })
             .await
             .is_some());
+
+        // An event asking for no more than the server has accepted sends nothing.
+        for required in ["2000", "3000"] {
+            let covered = serde_json::json!({
+                "channelId": channel_id.to_string(),
+                "requiredCumulative": required,
+                "acceptedCumulative": "3000",
+                "deposit": "10000",
+            })
+            .to_string();
+            provider
+                .stream_event(
+                    &reqwest::Client::new(),
+                    &url,
+                    "payment-need-voucher",
+                    &covered,
+                )
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        assert!(posted.lock().unwrap().is_empty());
 
         let data = serde_json::json!({
             "channelId": channel_id.to_string(),
