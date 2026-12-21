@@ -64,9 +64,10 @@ type Providers<P> = Box<dyn Fn(&Url) -> Result<P, String> + Send + Sync>;
 /// origin also answers only one at a time, shared by all of its streams.
 const MAX_EVENT_WORK: usize = 16;
 
-/// Longest a payment event's work holds its stream and its permits once it
-/// starts. Work still running then finishes without them, so stalled work
-/// delays the streams queued behind it by at most this long.
+/// Longest a payment event holds its stream, queue time included, and longest
+/// its work holds its permits once it starts. Work still waiting or running
+/// then goes on without the stream, so a slow origin never freezes a stream
+/// for longer than this.
 const EVENT_WORK_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Headers that describe one connection rather than the request (RFC 9110
@@ -723,11 +724,11 @@ fn empty() -> Body {
 /// Answers one payment event in its own task, so closing the stream can't
 /// cancel a payment partway. The task takes the origin's permit, then a
 /// global one, so one origin can't hold every global permit. The stream
-/// waits until the task holds both, then for the work until `deadline`
-/// after that. The task keeps the permits until the work ends or the
-/// deadline passes; work still running then finishes without them. Every
-/// event's work runs, however long it queues. The task reports its own
-/// failure, so it is reported even after the stream closes.
+/// waits for the task until `deadline`, queue time included, then reads
+/// on; the task keeps waiting for its permits, so every event's work runs.
+/// Once it starts, the work keeps the permits until it ends or `deadline`
+/// passes, then finishes without them. The task reports its own failure, so
+/// it is reported even after the stream closes.
 async fn answer_event(
     mut work: PaymentEventFuture,
     origin: Arc<Semaphore>,
@@ -735,13 +736,12 @@ async fn answer_event(
     deadline: Duration,
     events: ClientEvents,
 ) {
+    let held_until = tokio::time::Instant::now() + deadline;
     let reporter = events.clone();
-    let (started, start) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let result = async {
             let permits = (origin.acquire_owned().await, global.acquire_owned().await);
             let end = tokio::time::Instant::now() + deadline;
-            let _ = started.send(end);
             match tokio::time::timeout_at(end, &mut work).await {
                 Ok(result) => result,
                 Err(_) => {
@@ -755,11 +755,7 @@ async fn answer_event(
             payment_failed(&reporter, error.to_string()).await;
         }
     });
-    let Ok(end) = start.await else {
-        // The task ended before taking its permits; it reported any failure.
-        return;
-    };
-    if let Ok(Err(error)) = tokio::time::timeout_at(end, task).await {
+    if let Ok(Err(error)) = tokio::time::timeout_at(held_until, task).await {
         payment_failed(&events, format!("payment event failed: {error}")).await;
     }
 }
@@ -1131,6 +1127,38 @@ mod tests {
         assert!(poll!(late.frame()).is_pending());
         bodies.push(late);
         tokio::time::sleep(Duration::from_millis(250)).await;
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 3);
+        provider.release.add_permits(3);
+        settle().await;
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 3);
+        drop(bodies);
+    }
+
+    #[tokio::test]
+    async fn a_stream_waits_for_queued_event_work_at_most_until_the_deadline() {
+        let provider = EventProvider::new();
+        let mut proxy = proxy(provider.clone());
+        proxy.event_deadline = Duration::from_millis(50);
+        let url = "https://paid.example/stream";
+        let mut bodies: Vec<_> = (0..3)
+            .map(|_| answer(&proxy, url, voucher(2).into()))
+            .collect();
+        for body in &mut bodies {
+            forwards_frame(body).await;
+            assert!(poll!(body.frame()).is_pending());
+        }
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+
+        // The third event is still queued behind the second at the deadline.
+        // Its stream reads on and ends, and the work still runs later.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 2);
+        let ended = tokio::time::timeout(Duration::from_millis(10), bodies[2].frame()).await;
+        assert!(matches!(ended, Ok(None)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
         settle().await;
         assert_eq!(provider.active.load(Ordering::SeqCst), 3);
         provider.release.add_permits(3);
