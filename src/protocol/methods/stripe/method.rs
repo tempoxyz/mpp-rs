@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1294,8 +1295,14 @@ impl ChargeMethodTrait for ChargeMethod {
         credential: &PaymentCredential,
         request: &ChargeRequest,
     ) -> impl Future<Output = Result<Receipt, VerificationError>> + Send {
-        let verification = self.clone().charge(credential.clone(), request.clone());
+        // Whether the caller still waits for the Receipt: cleared when this
+        // future is dropped, so a success nobody receives isn't served.
+        let waiting = Arc::new(AtomicBool::new(true));
+        let verification =
+            self.clone()
+                .charge(credential.clone(), request.clone(), waiting.clone());
         async move {
+            let _waiting = Waiting(waiting);
             // The charge runs to completion even when the caller stops
             // waiting for it (a client disconnect or a timeout drops this
             // future), as mppx's handler does: its reservation is then
@@ -1315,12 +1322,23 @@ impl ChargeMethodTrait for ChargeMethod {
     }
 }
 
+/// Clears its flag when dropped: the caller of `verify` stopped waiting.
+struct Waiting(Arc<AtomicBool>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl ChargeMethod {
-    /// Verifies a Credential by charging its shared payment token.
+    /// Verifies a Credential by charging its shared payment token. A success
+    /// is served only while `waiting` holds.
     async fn charge(
         self,
         credential: PaymentCredential,
         charge_request: ChargeRequest,
+        waiting: Arc<AtomicBool>,
     ) -> Result<Receipt, VerificationError> {
         let this = self;
         {
@@ -1516,6 +1534,15 @@ impl ChargeMethod {
                 }
                 this.release(&key, owner, attempt.stripe_account).await;
                 return Err(refusal(error));
+            }
+            // Nobody receives this request's Receipt (its caller was dropped,
+            // such as on a client disconnect): the charge is recorded as
+            // pending with its PaymentIntent, so the same Credential sent
+            // again is served, instead of refused as a replay.
+            if !waiting.load(Ordering::SeqCst) {
+                return Err(this
+                    .unsettled(status_error(&pi.id, &status), &attempt)
+                    .await);
             }
             this.claim(&attempt, &pi.id, reserved.reservation.as_ref(), &claimant)
                 .await?;
@@ -3550,6 +3577,41 @@ mod tests {
                 assert!(tokio::time::Instant::now() < deadline, "reservation left");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn keeps_a_success_whose_request_was_dropped_for_the_same_credential() {
+            // Dropped while Stripe charges: nobody receives that Receipt, so
+            // the charge is recorded as pending with its PaymentIntent and
+            // the same Credential sent again is served once.
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default()
+                .creates([intent("succeeded", false).delayed(Duration::from_millis(300))])
+                .retrieves([intent("succeeded", false)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            let dropped =
+                tokio::time::timeout(Duration::from_millis(50), verify(&method, &credential)).await;
+            assert!(dropped.is_err());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let record = record(&store, "spt_1").await;
+                if record
+                    .as_ref()
+                    .is_some_and(|r| r["type"] == "mppx:stripe:pending")
+                {
+                    assert_eq!(record.unwrap()["paymentIntent"], "pi_1");
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "not recorded");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+            assert!(is_replay(&verify(&method, &credential).await.unwrap_err()));
             assert_eq!(mock.creates_seen().len(), 1);
         }
 
