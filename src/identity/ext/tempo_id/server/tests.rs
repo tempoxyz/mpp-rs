@@ -18,6 +18,13 @@ const CLIENT_ID: &str = "app_test";
 const PAYER: &str = "0x1111111111111111111111111111111111111111";
 const OTHER: &str = "0x2222222222222222222222222222222222222222";
 const URL: &str = "https://api.example/haiku";
+/// The API-specific audience the test tokens name.
+const AUDIENCE: &str = "https://api.example";
+
+/// [`super::try_create`] for this API's [`AUDIENCE`].
+fn create(config: Config) -> TempoId {
+    super::try_create(config.audience(AUDIENCE)).expect("an API-specific audience")
+}
 
 /// A deterministic RNG for the test RSA key: SHA-256 over a counter.
 struct TestRng(u64);
@@ -108,7 +115,7 @@ fn access_claims(issuer: &Issuer) -> Value {
     compliance.insert(OTHER.to_owned(), json!("blocked"));
     json!({
         "iss": issuer.url,
-        "aud": issuer.url,
+        "aud": AUDIENCE,
         "sub": "user_1",
         "client_id": CLIENT_ID,
         "exp": now() + 600,
@@ -227,6 +234,46 @@ async fn valid_bearer_token_names_the_caller() {
     assert!(tempo_id.verifier.reads_authorization());
 }
 
+#[test]
+fn create_requires_an_api_specific_audience() {
+    let config = || Config::new(CLIENT_ID).issuer("https://id.example/");
+    assert!(matches!(
+        super::try_create(config()),
+        Err(MppError::InvalidConfig(message)) if message == "An API-specific audience is required."
+    ));
+    for audience in [
+        "",
+        "  ",
+        "https://id.example",
+        "https://id.example/",
+        "https://id.example//",
+        "https://id.example/oauth2/userinfo",
+        "https://id.example:443",
+        "HTTPS://ID.EXAMPLE",
+        "https://id.example:443/oauth2/userinfo",
+        "https://id.example/oauth2/userinfo/",
+    ] {
+        assert!(
+            super::try_create(config().audience(audience)).is_err(),
+            "{audience:?}"
+        );
+    }
+    assert!(super::try_create(config().audience(AUDIENCE)).is_ok());
+    assert!(super::try_create(config().audience("https://id.example/api")).is_ok());
+}
+
+#[test]
+#[allow(deprecated)]
+fn create_panics_without_an_api_specific_audience() {
+    let config = || Config::new(CLIENT_ID).issuer("https://id.example/");
+    let _ = super::create(config().audience(AUDIENCE));
+    let panic = std::panic::catch_unwind(|| super::create(config())).unwrap_err();
+    assert_eq!(
+        panic.downcast_ref::<String>().map(String::as_str),
+        Some("Invalid configuration: An API-specific audience is required.")
+    );
+}
+
 #[tokio::test]
 async fn rejects_tokens_tempo_id_did_not_issue_for_this_api() {
     let issuer = issuer().await;
@@ -239,12 +286,17 @@ async fn rejects_tokens_tempo_id_did_not_issue_for_this_api() {
     };
     let cases = [
         (
+            with("aud", json!(issuer.url)),
+            RejectionStatus::Invalid,
+            "The access token is for another API.",
+        ),
+        (
             with("aud", json!("https://other.example")),
             RejectionStatus::Invalid,
             "The access token is for another API.",
         ),
         (
-            with("aud", json!([issuer.url, "https://other.example"])),
+            with("aud", json!([AUDIENCE, "https://other.example"])),
             RejectionStatus::Invalid,
             "The access token is for another API.",
         ),
