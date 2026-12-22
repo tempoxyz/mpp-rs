@@ -258,6 +258,8 @@ impl TempoSessionProvider {
     ///
     /// TIP-1034 treats `Address::ZERO` as authorizing the payer directly,
     /// matching [`recovery::can_sign_descriptor`].
+    ///
+    /// [`recovery::can_sign_descriptor`]: super::recovery::can_sign_descriptor
     pub(super) fn effective_authorized_signer(&self, payer: Address) -> Address {
         match self.authorized_signer {
             Some(Address::ZERO) => payer,
