@@ -456,7 +456,8 @@ where
     /// its real charge, starts another round, up to
     /// [`DEFAULT_MAX_PAYMENT_RETRIES`](crate::client::DEFAULT_MAX_PAYMENT_RETRIES)
     /// Credentials sent. Each round selects and checks its challenge like the
-    /// first.
+    /// first. A session Credential answered with a new challenge ends the call
+    /// with that answer instead.
     /// A Challenge offered again gets the same Credential resent, never a new
     /// payment. Only a payment requirement starts a round
     /// ([`ToolCaller::payment_answer_from_output`]): any other answer, one
@@ -500,6 +501,13 @@ where
                 // The same Challenge again: resend its Credential rather than
                 // paying it twice.
                 Some(previous) if previous.challenge().id == challenge.id => previous,
+                // A session Credential answered with a new Challenge is final,
+                // as in the HTTP client: paying it would authorize another
+                // voucher increment for the same call.
+                Some(previous) if previous.challenge().intent.as_str() == "session" => {
+                    previous.rollback().await?;
+                    return response.map_err(McpClientError::Transport);
+                }
                 Some(previous) => {
                     // A refused hash or Zone credential's payment is already
                     // on chain: paying a new challenge would pay twice, so, as
@@ -659,15 +667,17 @@ mod tests {
 
     impl PaymentProvider for TestProvider {
         fn supports(&self, method: &str, intent: &str) -> bool {
-            self.supported && method == "tempo" && intent == "charge"
+            self.supported && method == "tempo" && (intent == "charge" || intent == "session")
         }
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
             self.lifecycle.pays.fetch_add(1, Ordering::SeqCst);
-            Ok(PaymentCredential::new(
-                challenge.to_echo(),
-                PaymentPayload::hash("test-proof"),
-            ))
+            let payload = if challenge.intent.as_str() == "session" {
+                PaymentPayload::proof("voucher")
+            } else {
+                PaymentPayload::hash("test-proof")
+            };
+            Ok(PaymentCredential::new(challenge.to_echo(), payload))
         }
 
         async fn pay_with_management(
@@ -1007,6 +1017,28 @@ mod tests {
         assert_eq!(provider.lifecycle.commits.load(Ordering::SeqCst), 1);
         assert_eq!(provider.lifecycle.rollbacks.load(Ordering::SeqCst), 0);
         assert_eq!(provider.lifecycle.abandons.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn session_credential_answered_with_a_new_challenge_is_final() {
+        let session = |id| TestError {
+            challenges: Some(vec![PaymentChallenge::new(
+                id,
+                "mcp.example.test",
+                "tempo",
+                "session",
+                Base64UrlJson::from_value(&json!({"amount": "1"})).unwrap(),
+            )]),
+            ..payment_error(true)
+        };
+        let caller = TestCaller::new([Err(session("session-1")), Err(session("session-2"))]);
+        let provider = TestProvider::new();
+        let client = McpClient::new(caller.clone(), provider.clone(), context());
+
+        assert!(client.call_tool(params()).await.is_err());
+        assert_eq!(caller.calls.lock().unwrap().len(), 2);
+        assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.lifecycle.rollbacks.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
