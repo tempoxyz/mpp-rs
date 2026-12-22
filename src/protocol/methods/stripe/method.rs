@@ -923,12 +923,18 @@ impl ChargeMethod {
     /// request gets an internal error with `Retry-After` for when its record
     /// can be recovered: after the reservation's lease, or at once when the
     /// charge was already pending.
+    ///
+    /// When nobody waits for this request's Receipt any more (`waiting` is
+    /// cleared, such as on a client disconnect), the charge is recorded as
+    /// pending with its PaymentIntent instead, in the same write, so the same
+    /// Credential sent again is served rather than refused as a replay.
     async fn claim(
         &self,
         attempt: &Attempt<'_>,
         payment_intent: &str,
         reservation: Option<&Reservation>,
         claimant: &str,
+        waiting: &AtomicBool,
     ) -> Result<(), VerificationError> {
         enum Found {
             Claimed,
@@ -944,14 +950,21 @@ impl ChargeMethod {
             .store
             .update(attempt.key, |current| {
                 match ChargeRecord::live(current.as_ref()) {
-                    Some(ChargeRecord::Served { .. }) => Change::noop(false),
-                    _ => Change::set(served.to_value(), true),
+                    Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
+                    current if !waiting.load(Ordering::SeqCst) => {
+                        let record = pending(current.as_ref(), attempt, Some(payment_intent));
+                        let found = Found::Pending {
+                            expires: record.expires(),
+                            was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
+                        };
+                        Change::set(record.to_value(), found)
+                    }
+                    _ => Change::set(served.to_value(), Found::Claimed),
                 }
             })
             .await;
         let found = match claimed {
-            Ok(true) => Ok(Found::Claimed),
-            Ok(false) => Ok(Found::Served),
+            Ok(found) => Ok(found),
             Err(_) => {
                 self.store
                     .update(attempt.key, |current| {
@@ -1535,17 +1548,14 @@ impl ChargeMethod {
                 this.release(&key, owner, attempt.stripe_account).await;
                 return Err(refusal(error));
             }
-            // Nobody receives this request's Receipt (its caller was dropped,
-            // such as on a client disconnect): the charge is recorded as
-            // pending with its PaymentIntent, so the same Credential sent
-            // again is served, instead of refused as a replay.
-            if !waiting.load(Ordering::SeqCst) {
-                return Err(this
-                    .unsettled(status_error(&pi.id, &status), &attempt)
-                    .await);
-            }
-            this.claim(&attempt, &pi.id, reserved.reservation.as_ref(), &claimant)
-                .await?;
+            this.claim(
+                &attempt,
+                &pi.id,
+                reserved.reservation.as_ref(),
+                &claimant,
+                &waiting,
+            )
+            .await?;
 
             let receipt = Receipt::success(METHOD_NAME, &pi.id);
             Ok(match charge_request.external_id {
