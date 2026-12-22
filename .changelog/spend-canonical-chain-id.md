@@ -2,4 +2,4 @@
 mpp: patch
 ---
 
-Fixed `SpendingLimits` reading a respelled `methodDetails.chainId` (such as `4217.0`) as no chain: the requirement is now read from the request's JCS form, as the Tempo provider decodes it, so the chain's limit applies.
+Fixed `SpendingLimits` applying the method's limit instead of the chain's limit to a charge that spells `methodDetails.chainId` as a decimal (such as `4217.0`): it now gets the chain's limit, as mppx does.
