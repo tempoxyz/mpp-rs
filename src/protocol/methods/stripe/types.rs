@@ -19,6 +19,11 @@ pub struct StripeMethodDetails {
     /// Optional metadata key-value pairs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<std::collections::HashMap<String, String>>,
+
+    /// Whether the seller's Stripe account is in live (`true`) or test
+    /// (`false`) mode. Absent when the server does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub livemode: Option<bool>,
 }
 
 /// Client credential payload for Stripe charge.
@@ -139,6 +144,7 @@ mod tests {
             network_id: "internal".to_string(),
             payment_method_types: vec!["card".to_string()],
             metadata: None,
+            livemode: None,
         };
         let json = serde_json::to_string(&details).unwrap();
         assert!(json.contains("\"networkId\":\"internal\""));
@@ -155,6 +161,7 @@ mod tests {
             network_id: "internal".to_string(),
             payment_method_types: vec!["card".to_string()],
             metadata: Some(metadata),
+            livemode: None,
         };
         let json = serde_json::to_string(&details).unwrap();
         assert!(json.contains("\"order_id\":\"12345\""));
