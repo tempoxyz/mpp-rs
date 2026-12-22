@@ -169,7 +169,14 @@ impl Requirement {
         let asset = field("currency")
             .ok_or_else(|| refuse("request has no currency"))?
             .to_string();
-        let details = request.get("methodDetails");
+        let details = request
+            .get("methodDetails")
+            .filter(|details| !details.is_null());
+        // A method reads other shapes too (an array by position), so details
+        // this does not read as an object could pay payees it never saw.
+        if details.is_some_and(|details| !details.is_object()) {
+            return Err(refuse("request has malformed method details"));
+        }
         let detail = |name: &str| details.and_then(|details| details.get(name));
         let method = challenge.method.as_str().to_string();
         let stripe = method.eq_ignore_ascii_case(STRIPE);
@@ -1408,5 +1415,39 @@ mod tests {
         let mut expired = charge("1", "Points", "merchant");
         expired.expires = Some("2000-01-01T00:00:00Z".into());
         assert!(limits.check(&expired).is_err());
+    }
+
+    #[test]
+    fn requirement_refuses_method_details_that_are_not_an_object() {
+        let token = "0x20c000000000000000000000b9537d11c60e8b50";
+        let with_details = |details: serde_json::Value| {
+            challenge(
+                "charge",
+                serde_json::json!({
+                    "amount": "1000",
+                    "currency": token,
+                    "recipient": "0xPayee",
+                    "methodDetails": details
+                }),
+            )
+        };
+        // The Tempo provider reads an array positionally, so its fourth item
+        // would be paid as splits the requirement never saw.
+        let positional = with_details(serde_json::json!([
+            null,
+            null,
+            null,
+            [{ "amount": "300", "recipient": "0x1111111111111111111111111111111111111111" }],
+            null
+        ]));
+        assert!(Requirement::from_challenge(&positional).is_err());
+        assert!(Requirement::from_challenge(&with_details(serde_json::json!("x"))).is_err());
+        let limits = SpendingLimits::new().max_payment([AssetLimit::new("tempo", token, 1000)]);
+        assert!(limits.check(&positional).is_err());
+
+        // `null` reads as no details, as the provider reads it.
+        let none = Requirement::from_challenge(&with_details(serde_json::Value::Null)).unwrap();
+        assert_eq!(none.network, "tempo");
+        assert!(none.splits.is_empty());
     }
 }
