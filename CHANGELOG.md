@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.28.0 (2026-12-22)
+
+### Minor Changes
+
+- Added a stable `code` to payment problems, as mppx does: `MppError::code` and `CredentialError::code` return it (`verification_failed`, `session.insufficient_balance`, `credential_replayed`), servers send it as the Problem Details `code` member, and `error::code` reads it from an error's source chain instead of matching messages. Added `PaymentErrorDetails::code`, `with_code` and `error::code_from_problem_type`; code that builds `PaymentErrorDetails` with a struct literal must now set `code`. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+
+### Patch Changes
+
+- Changed `WWW-Authenticate` parsing to accept only SP and HTAB as whitespace in a `Payment` Challenge, as mppx does: CR, LF or form feed between auth-params, around `=`, or between the list comma and the `Payment` scheme now rejects the Challenge instead of being skipped as a separator. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Added stable codes to errors that are not payment problems, as mppx does: `MppError::code` returns `broadcast_outcome_unknown` for `PaymentOutcomeUnknown`, `tempo.zone_settlement_pending` for `ZoneSettlementPending`, `legacy_unicode_escaped_challenge` for a legacy-escaped challenge and `tempo.spending_limit_exceeded` for a Tempo spending limit; `PaymentSimulationError::code` and `TempoClientError::code` return theirs, and `error::code` finds them in a source chain. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed `ForwardProxy` answering a paid event stream's payment events without a limit; it now answers them in order, one at a time per stream, before reading the next frame. A `payment-need-voucher` event the server has already covered no longer sends a voucher. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed the client paying again after a 402 that answers a Payment Credential the caller attached but that can't be read (over the 64 KiB limit or not decodable): the 402 is now returned unpaid, as mppx does. The Tempo charge client also refuses a push payment or Zone withdrawal whose Credential would be too large to send, before moving any funds. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed session clients answering a refreshed voucher or close Challenge in another currency, and recovering a WebSocket session from another channel's snapshot, as mppx does. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed `SpendingLimits` applying the method's limit instead of the chain's limit to a charge that spells `methodDetails.chainId` as a decimal (such as `4217.0`): it now gets the chain's limit, as mppx does. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Changed `SpendingLimits` to refuse a charge whose `methodDetails` is neither an object nor `null`, which the payment method could otherwise read differently from the checked requirement. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Split the Tempo session provider module into submodules by responsibility. There is no API or behavior change. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+
 ## 0.27.0 (2026-12-21)
 
 ### Minor Changes
