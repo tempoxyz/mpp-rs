@@ -187,7 +187,8 @@ async fn fund_routed(
             charge.memo(),
             charge.splits(),
         )?;
-        if let Some(route) = crate::protocol::methods::tempo::machine_token::find_route(
+        // A failed read falls back to the other funding below, as mppx's `findRoute` does.
+        if let Ok(Some(route)) = crate::protocol::methods::tempo::machine_token::find_route(
             provider,
             from,
             charge.chain_id(),
@@ -1109,6 +1110,34 @@ mod tests {
             request,
         );
         TempoCharge::from_challenge(&challenge).unwrap()
+    }
+
+    /// A machine-token route that cannot be read is an error from `find_route`,
+    /// and the client pays in the charge currency instead, as mppx does.
+    #[tokio::test]
+    async fn funds_in_currency_when_the_machine_token_route_cannot_be_read() {
+        use alloy::providers::{mock::Asserter, ProviderBuilder};
+
+        // The swapper route needs the memo the client attributes the charge with.
+        let charge = mainnet_mach_enabled_charge(None).with_memo([0xab; 32]);
+        let currency = charge.currency();
+        // An empty queue fails the MACH balance read in transport.
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+
+        let (_, funding, fee_token) = fund(
+            charge,
+            None,
+            &provider,
+            alloy::primitives::Address::repeat_byte(0x11),
+        )
+        .await
+        .unwrap();
+        // The route was tried: its balance read is the one request sent.
+        assert_eq!(asserter.requests().len(), 1);
+        assert_eq!(funding, currency);
+        assert_eq!(fee_token, None);
     }
 
     #[test]
@@ -2293,6 +2322,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(credential.payload["type"], "transaction");
+    }
+
+    /// As mppx's client, a push payment whose Credential would be too large
+    /// for a server to read is refused before it is broadcast.
+    #[tokio::test]
+    async fn test_push_payment_whose_credential_would_be_too_large_is_refused() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let (rpc_url, sent) = push_rpc("0x1").await;
+        let provider = TempoProvider::new(signer, &rpc_url)
+            .unwrap()
+            .with_expected_chain_id(42431);
+        let mut challenge = modes_challenge(serde_json::json!(["push"]));
+        challenge.description = Some("x".repeat(70 * 1024));
+        let error = provider.pay(&challenge).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("would be too large to send, so it was not paid"),
+            "{error}"
+        );
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     /// A challenge that sets `methodDetails.memo` is never paid with a hash,

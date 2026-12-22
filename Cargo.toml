@@ -1,6 +1,6 @@
 [package]
 name = "mpp"
-version = "0.26.1"
+version = "0.27.0"
 edition = "2021"
 description = "Rust SDK for the Machine Payments Protocol (MPP)"
 license = "MIT OR Apache-2.0"
@@ -29,7 +29,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.dependencies]
-tempo-alloy = { version = "1.11.0", default-features = false }
+tempo-alloy = { version = "1.17.0", default-features = false }
 
 [features]
 default = ["reqwest-default-tls"]
@@ -54,7 +54,7 @@ stripe = ["dep:reqwest", "reqwest?/form", "dep:getrandom"]
 sqlite = ["client", "tempo", "dep:fs2", "dep:rusqlite", "dep:libc"]
 
 # Server-side SQL store (SqlStore), with drivers for Postgres and SQLite
-sql-store = []
+sql-store = ["tokio"]
 postgres-store = ["sql-store", "dep:tokio-postgres"]
 sqlite-store = ["sql-store", "dep:rusqlite", "tokio"]
 
@@ -89,6 +89,7 @@ middleware = [
 # Local forward proxy that pays for 402 responses (requires client)
 forward-proxy = [
   "client",
+  "async-stream",
   "tokio/net",
   "tokio/io-util",
   "dep:hyper",
@@ -224,3 +225,5 @@ futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Deterministic post-quantum signatures for tests.
+tempo-alloy = { workspace = true, features = ["test-utils"] }

@@ -403,9 +403,11 @@ impl<'de> serde::de::Visitor<'de> for Code {
     }
 }
 
-/// The stable [`code`](MppError::code) of the first payment problem in
+/// The stable [`code`](MppError::code) of the first error with one in
 /// `error`'s source chain, starting with `error` itself, as mppx's
-/// `Errors.code`. `None` when the chain holds none.
+/// `Errors.code`: an [`MppError`], a [`CredentialError`], a Tempo
+/// `PaymentSimulationError` or a `TempoClientError`. `None` when the chain
+/// holds none.
 ///
 /// ```
 /// use mpp::error::{code, MppError};
@@ -431,6 +433,19 @@ fn code_within(
         }
         if let Some(credential) = error.downcast_ref::<CredentialError>() {
             return Some(credential.code());
+        }
+        #[cfg(all(feature = "server", feature = "tempo"))]
+        if let Some(simulation) =
+            error.downcast_ref::<crate::protocol::methods::tempo::method::PaymentSimulationError>()
+        {
+            return Some(simulation.code());
+        }
+        #[cfg(all(feature = "client", feature = "tempo"))]
+        if let Some(code) = error
+            .downcast_ref::<crate::client::tempo::TempoClientError>()
+            .and_then(crate::client::tempo::TempoClientError::code)
+        {
+            return Some(code);
         }
         #[cfg(feature = "server")]
         if let Some(verification) =
@@ -767,7 +782,11 @@ impl<T, E: std::fmt::Display> ResultExt<T> for std::result::Result<T, E> {
 
 fn format_malformed_credential(reason: &Option<String>) -> String {
     match reason {
-        Some(r) => format!("Credential is malformed: {}.", r),
+        // A reason that ends a sentence keeps one period, as mppx does.
+        Some(r) => format!(
+            "Credential is malformed: {}.",
+            r.strip_suffix('.').unwrap_or(r)
+        ),
         None => "Credential is malformed.".to_string(),
     }
 }
@@ -1093,14 +1112,20 @@ impl MppError {
     /// problem type (`verification_failed`, `session.insufficient_balance`),
     /// except `credential_replayed` and `multiple_credentials`, which narrow
     /// the `invalid-challenge` and `bad-request` problems they answer with.
-    /// `None` for errors that are not payment problems; servers answer those
-    /// as `internal_payment_error`.
+    /// Errors that are not payment problems have a code when mppx gives
+    /// their counterpart one (`broadcast_outcome_unknown`,
+    /// `tempo.zone_settlement_pending`, `tempo.spending_limit_exceeded`,
+    /// `legacy_unicode_escaped_challenge`), and `None` otherwise; servers
+    /// answer them as `internal_payment_error` whatever their code.
     ///
     /// Match on it, never on the message, which may change in any release.
     pub fn code(&self) -> Option<&'static str> {
         Some(match self {
             Self::RetryAfter { error, .. } => return error.code(),
             Self::MalformedCredential(_) => "malformed_credential",
+            Self::InvalidChallenge { .. } if self.is_legacy_unicode_escape() => {
+                "legacy_unicode_escaped_challenge"
+            }
             Self::InvalidChallenge { .. } => "invalid_challenge",
             Self::VerificationFailed(_) => "verification_failed",
             Self::CredentialReplayed(_) => "credential_replayed",
@@ -1121,6 +1146,11 @@ impl MppError {
             Self::DeltaTooSmall(_) => "session.delta_too_small",
             Self::ChannelNotFound(_) => "session.channel_not_found",
             Self::ChannelClosed(_) => "session.channel_finalized",
+            // Operator errors, which are not payment problems.
+            Self::PaymentOutcomeUnknown { .. } => "broadcast_outcome_unknown",
+            Self::ZoneSettlementPending { .. } => "tempo.zone_settlement_pending",
+            #[cfg(all(feature = "client", feature = "tempo"))]
+            Self::Tempo(error) => return error.code(),
             _ => return None,
         })
     }
@@ -1265,8 +1295,12 @@ impl PaymentError for MppError {
             INTERNAL_PROBLEM_DETAIL.to_string()
         });
         // A replay or a second credential answers with its parent's problem
-        // type; its code tells it apart.
-        if let Some(code) = self.code().filter(|_| self.is_payment_problem()) {
+        // type; its code tells it apart. A legacy-escaped challenge's code is
+        // for the client's operator, so its problem keeps the type's code.
+        if let Some(code) = self
+            .code()
+            .filter(|_| self.is_payment_problem() && !self.is_legacy_unicode_escape())
+        {
             problem = problem.with_code(code);
         }
 
@@ -1498,6 +1532,53 @@ mod tests {
         assert_eq!(
             CredentialError::Replayed(None).code(),
             "credential_replayed"
+        );
+    }
+
+    #[test]
+    fn test_operator_errors_have_codes_but_answer_as_internal() {
+        let broadcast = MppError::PaymentOutcomeUnknown {
+            transaction_hash: "0xabc".into(),
+        };
+        assert_eq!(broadcast.code(), Some("broadcast_outcome_unknown"));
+        assert_eq!(code(&broadcast), Some("broadcast_outcome_unknown"));
+        // Servers answer an operator error as internal-payment-error.
+        let problem = broadcast.to_problem_details(None);
+        assert_eq!(problem.status, 500);
+        assert_eq!(problem.code.as_deref(), Some("internal_payment_error"));
+
+        let legacy = MppError::invalid_challenge_reason(
+            crate::protocol::core::headers::LEGACY_UNICODE_ESCAPE_REASON,
+        );
+        assert_eq!(legacy.code(), Some("legacy_unicode_escaped_challenge"));
+        // Its problem keeps the invalid-challenge code: the legacy code is for the client.
+        assert_eq!(
+            legacy.to_problem_details(None).code.as_deref(),
+            Some("invalid_challenge")
+        );
+        assert_eq!(
+            MppError::invalid_challenge_reason("other").code(),
+            Some("invalid_challenge")
+        );
+
+        assert_eq!(MppError::Http("x".into()).code(), None);
+    }
+
+    #[cfg(all(feature = "client", feature = "tempo"))]
+    #[test]
+    fn test_tempo_client_error_codes() {
+        let limit = crate::client::tempo::TempoClientError::SpendingLimitExceeded {
+            token: "pathUSD".into(),
+            limit: "1".into(),
+            required: "2".into(),
+        };
+        assert_eq!(limit.code(), Some("tempo.spending_limit_exceeded"));
+        assert_eq!(code(&limit), Some("tempo.spending_limit_exceeded"));
+        let error = MppError::from(limit);
+        assert_eq!(error.code(), Some("tempo.spending_limit_exceeded"));
+        assert_eq!(
+            MppError::from(crate::client::tempo::TempoClientError::AccessKeyNotProvisioned).code(),
+            None
         );
     }
 

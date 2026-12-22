@@ -993,6 +993,8 @@ async fn test_sender_simulation_failure_is_tagged() {
 
     let simulation = simulation_error(&err);
     assert_eq!(simulation.phase, PaymentSimulationPhase::Sender);
+    assert_eq!(simulation.code(), "tempo.simulation_failed");
+    assert_eq!(crate::error::code(&err), Some("tempo.simulation_failed"));
     assert_eq!(simulation.sender, client_signer.address());
     assert_eq!(simulation.fee_payer, None);
     assert_eq!(

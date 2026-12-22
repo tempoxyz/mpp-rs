@@ -90,6 +90,21 @@ impl StripeProvider {
             create_token: Arc::new(create_token),
         }
     }
+
+    /// Create a provider that pays with a Shared Payment Token the wallet
+    /// already holds, such as one issued after the user approved the payment.
+    ///
+    /// The same token goes into every credential, as mppx's string `spt`
+    /// option does. To choose a token per challenge, use [`Self::new`], whose
+    /// callback receives each challenge's terms. An empty token fails at
+    /// payment time with "An SPT is required to pay".
+    pub fn with_spt(spt: impl Into<String>) -> Self {
+        let spt = spt.into();
+        Self::new(move |_| {
+            let spt = spt.clone();
+            Box::pin(async move { Ok(CreateTokenResult::from(spt)) })
+        })
+    }
 }
 
 impl PaymentProvider for StripeProvider {
@@ -143,6 +158,9 @@ impl PaymentProvider for StripeProvider {
         };
 
         let result = (self.create_token)(params).await?;
+        if result.spt.is_empty() {
+            return Err(MppError::InvalidConfig("An SPT is required to pay".into()));
+        }
 
         // A request-bound externalId must be echoed; servers reject a mismatch.
         let payload = StripeCredentialPayload {
@@ -265,6 +283,47 @@ mod tests {
 
             let payload: StripeCredentialPayload = credential.payload_as().unwrap();
             assert_eq!(payload.external_id.as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pay_with_held_spt() {
+        let provider = StripeProvider::with_spt("spt_held_123");
+        let challenge = charge_challenge(
+            Some("order_456"),
+            Some(serde_json::json!({
+                "networkId": "internal",
+                "paymentMethodTypes": ["card"]
+            })),
+        );
+
+        let credential = provider.pay(&challenge).await.unwrap();
+
+        let payload: StripeCredentialPayload = credential.payload_as().unwrap();
+        assert_eq!(payload.spt, "spt_held_123");
+        assert_eq!(payload.external_id.as_deref(), Some("order_456"));
+    }
+
+    #[tokio::test]
+    async fn test_pay_rejects_empty_spt() {
+        let challenge = charge_challenge(
+            None,
+            Some(serde_json::json!({
+                "networkId": "internal",
+                "paymentMethodTypes": ["card"]
+            })),
+        );
+        let providers = [
+            StripeProvider::with_spt(""),
+            StripeProvider::new(|_| Box::pin(async { Ok(CreateTokenResult::from(String::new())) })),
+        ];
+
+        for provider in providers {
+            let err = provider.pay(&challenge).await.unwrap_err();
+            assert!(
+                matches!(&err, MppError::InvalidConfig(msg) if msg == "An SPT is required to pay"),
+                "{err}"
+            );
         }
     }
 

@@ -15,11 +15,12 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
-use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full};
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full, StreamBody};
 use hyper::{
     body::Incoming,
     header::{
@@ -39,6 +40,7 @@ use rcgen::{
 };
 use reqwest::Url;
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use tokio_rustls::{
     rustls::{
         crypto::CryptoProvider,
@@ -50,13 +52,23 @@ use tokio_rustls::{
 
 use super::{
     send_with_exchange, AcceptPaymentPolicy, ClientEvent, ClientEvents, FlowError,
-    PaymentFailedContext, PaymentProvider, DEFAULT_MAX_PAYMENT_RETRIES,
+    PaymentEventFuture, PaymentFailedContext, PaymentProvider, DEFAULT_MAX_PAYMENT_RETRIES,
 };
 use crate::error::{MppError, ResultExt};
 
 type Body = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 type Providers<P> = Box<dyn Fn(&Url) -> Result<P, String> + Send + Sync>;
+
+/// Most payment events the proxy answers at once across all origins. Each
+/// origin also answers only one at a time, shared by all of its streams.
+const MAX_EVENT_WORK: usize = 16;
+
+/// Longest a payment event holds its stream, queue time included, and longest
+/// its work holds its permits once it starts. Work still waiting or running
+/// then goes on without the stream, so a slow origin never freezes a stream
+/// for longer than this.
+const EVENT_WORK_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Headers that describe one connection rather than the request (RFC 9110
 /// section 7.6.1), plus the legacy `Proxy-Connection`.
@@ -249,6 +261,9 @@ impl<P: PaymentProvider + 'static> ForwardProxy<P> {
                         authority,
                         providers,
                         paying: Mutex::default(),
+                        origin_work: Mutex::default(),
+                        event_work: Arc::new(Semaphore::new(MAX_EVENT_WORK)),
+                        event_deadline: EVENT_WORK_DEADLINE,
                     });
                     loop {
                         let Ok((stream, _)) = listener.accept().await else {
@@ -280,6 +295,10 @@ struct Proxy<P> {
     authority: CertificateAuthority,
     providers: Providers<P>,
     paying: Mutex<HashMap<String, P>>,
+    /// One permit per paying origin: its streams answer payment events in turn.
+    origin_work: Mutex<HashMap<String, Arc<Semaphore>>>,
+    event_work: Arc<Semaphore>,
+    event_deadline: Duration,
 }
 
 impl<P: PaymentProvider + 'static> Proxy<P> {
@@ -447,53 +466,73 @@ impl<P: PaymentProvider + 'static> Proxy<P> {
         })
     }
 
-    /// Passes a paid event stream through unchanged while the provider answers
-    /// its payment events, such as an mppx session's `payment-need-voucher`.
+    /// Passes a paid event stream through unchanged, answering its payment
+    /// events, such as an mppx session's `payment-need-voucher`, in order before
+    /// forwarding the frame that carries them. The work belongs to the body: a
+    /// slow payment holds back the stream, and dropping the body cancels it.
     fn answer_events(
         &self,
-        body: reqwest::Body,
+        mut body: reqwest::Body,
         provider: P,
         url: Url,
         channel: super::flow::PaidStream,
     ) -> Body {
         let (client, events) = (self.client.clone(), self.events.clone());
+        let (origin_work, event_work) = (self.origin_work(&url), self.event_work.clone());
+        let deadline = self.event_deadline;
         let mut stream = ServerSentEvents::default();
-        body.map_frame(move |frame| {
-            for (name, data) in frame
-                .data_ref()
-                .map(|data| stream.push(data))
-                .unwrap_or_default()
-            {
-                if !accepts_event(&channel, &name, &data) {
-                    continue;
+        let paid = match &channel {
+            super::flow::PaidStream::TempoSession(_) => ("tempo".to_owned(), "session".to_owned()),
+            super::flow::PaidStream::Other(method, intent) => (method.clone(), intent.clone()),
+        };
+        let frames = async_stream::try_stream! {
+            while let Some(frame) = body.frame().await {
+                let frame = frame?;
+                let accepted: Vec<_> = frame
+                    .data_ref()
+                    .map(|data| stream.push(data))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(name, data)| accepts_event(&channel, name, data))
+                    .collect();
+                // Forward the frame first, so its records never wait on payment
+                // work. Then answer its events one at a time before reading the
+                // next frame, so each stream has at most one event in progress.
+                yield frame;
+                for (name, data) in accepted {
+                    let Some(work) = provider.stream_event_for(
+                        (paid.0.as_str(), paid.1.as_str()),
+                        &client,
+                        url.as_str(),
+                        &name,
+                        &data,
+                    ) else {
+                        continue;
+                    };
+                    answer_event(
+                        work,
+                        origin_work.clone(),
+                        event_work.clone(),
+                        deadline,
+                        events.clone(),
+                    )
+                    .await;
                 }
-                let paid = match &channel {
-                    super::flow::PaidStream::TempoSession(_) => ("tempo", "session"),
-                    super::flow::PaidStream::Other(method, intent) => {
-                        (method.as_str(), intent.as_str())
-                    }
-                };
-                let Some(work) =
-                    provider.stream_event_for(paid, &client, url.as_str(), &name, &data)
-                else {
-                    continue;
-                };
-                let events = events.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = work.await {
-                        events
-                            .emit(ClientEvent::PaymentFailed(PaymentFailedContext::new(
-                                None,
-                                error.to_string(),
-                            )))
-                            .await;
-                    }
-                });
             }
-            frame
-        })
-        .map_err(Into::into)
-        .boxed_unsync()
+        };
+        StreamBody::new(frames)
+            .map_err(|error: reqwest::Error| error.into())
+            .boxed_unsync()
+    }
+
+    fn origin_work(&self, url: &Url) -> Arc<Semaphore> {
+        let origin = url.origin().ascii_serialization();
+        self.origin_work
+            .lock()
+            .unwrap()
+            .entry(origin)
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone()
     }
 
     fn provider(&self, url: &Url) -> Result<P, String> {
@@ -682,9 +721,56 @@ fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
 }
 
+/// Answers one payment event in its own task, so closing the stream can't
+/// cancel a payment partway. The task takes the origin's permit, then a
+/// global one, so one origin can't hold every global permit. The stream
+/// waits for the task until `deadline`, queue time included, then reads
+/// on; the task keeps waiting for its permits, so every event's work runs.
+/// Once it starts, the work keeps the permits until it ends or `deadline`
+/// passes, then finishes without them. The task reports its own failure, so
+/// it is reported even after the stream closes.
+async fn answer_event(
+    mut work: PaymentEventFuture,
+    origin: Arc<Semaphore>,
+    global: Arc<Semaphore>,
+    deadline: Duration,
+    events: ClientEvents,
+) {
+    let held_until = tokio::time::Instant::now() + deadline;
+    let reporter = events.clone();
+    let task = tokio::spawn(async move {
+        let result = async {
+            let permits = (origin.acquire_owned().await, global.acquire_owned().await);
+            let end = tokio::time::Instant::now() + deadline;
+            match tokio::time::timeout_at(end, &mut work).await {
+                Ok(result) => result,
+                Err(_) => {
+                    drop(permits);
+                    work.await
+                }
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            payment_failed(&reporter, error.to_string()).await;
+        }
+    });
+    if let Ok(Err(error)) = tokio::time::timeout_at(held_until, task).await {
+        payment_failed(&events, format!("payment event failed: {error}")).await;
+    }
+}
+
+async fn payment_failed(events: &ClientEvents, error: String) {
+    events
+        .emit(ClientEvent::PaymentFailed(PaymentFailedContext::new(
+            None, error,
+        )))
+        .await;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{accepts_event, matches_channel};
+    use super::*;
     #[test]
     fn stream_events_must_match_the_paid_channel() {
         let paid = super::super::flow::PaidStream::TempoSession("0xab".into());
@@ -708,5 +794,433 @@ mod tests {
         assert!(!matches_channel(&event, &format!("0x{}", "cd".repeat(32))));
         assert!(!matches_channel("{}", "0xab"));
         assert!(!matches_channel("not json", "0xab"));
+    }
+
+    use crate::client::PaymentEventFuture;
+    use crate::protocol::core::{PaymentChallenge, PaymentCredential};
+    use futures_util::{poll, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// A provider whose voucher work waits for a permit, as a voucher POST
+    /// waits on an origin that holds its response.
+    #[derive(Clone)]
+    struct EventProvider {
+        created: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+        finished: Arc<AtomicUsize>,
+        release: Arc<Semaphore>,
+        fail: bool,
+    }
+
+    impl EventProvider {
+        fn new() -> Self {
+            Self {
+                created: Arc::new(AtomicUsize::new(0)),
+                active: Arc::new(AtomicUsize::new(0)),
+                finished: Arc::new(AtomicUsize::new(0)),
+                release: Arc::new(Semaphore::new(0)),
+                fail: false,
+            }
+        }
+    }
+
+    struct ActiveWork(Arc<AtomicUsize>);
+
+    impl Drop for ActiveWork {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl PaymentProvider for EventProvider {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            (method, intent) == ("tempo", "session")
+        }
+
+        async fn pay(&self, _challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            unreachable!("these tests only answer stream events")
+        }
+
+        fn stream_event(
+            &self,
+            _client: &reqwest::Client,
+            _url: &str,
+            name: &str,
+            _data: &str,
+        ) -> Option<PaymentEventFuture> {
+            if name != "payment-need-voucher" {
+                return None;
+            }
+            self.created.fetch_add(1, Ordering::SeqCst);
+            let provider = self.clone();
+            Some(Box::pin(async move {
+                provider.active.fetch_add(1, Ordering::SeqCst);
+                let _active = ActiveWork(provider.active.clone());
+                provider.release.acquire().await.unwrap().forget();
+                provider.finished.fetch_add(1, Ordering::SeqCst);
+                if provider.fail {
+                    Err(MppError::InvalidConfig("payment failed".into()))
+                } else {
+                    Ok(())
+                }
+            }))
+        }
+    }
+
+    fn channel() -> String {
+        format!("0x{}", "01".repeat(32))
+    }
+
+    fn proxy(provider: EventProvider) -> Proxy<EventProvider> {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        Proxy {
+            client: reqwest::Client::new(),
+            policy: AcceptPaymentPolicy::Always,
+            events: ClientEvents::default(),
+            authorization: HeaderValue::from_static("unused"),
+            authority: CertificateAuthority::generate().unwrap().0,
+            providers: Box::new(move |_| Ok(provider.clone())),
+            paying: Mutex::default(),
+            origin_work: Mutex::default(),
+            event_work: Arc::new(Semaphore::new(MAX_EVENT_WORK)),
+            event_deadline: EVENT_WORK_DEADLINE,
+        }
+    }
+
+    /// Lets spawned event work run up to its next wait.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Polls a body once and expects a frame: a frame goes through before
+    /// its payment events are answered.
+    async fn forwards_frame(body: &mut Body) {
+        assert!(matches!(
+            poll!(body.frame()),
+            std::task::Poll::Ready(Some(Ok(_)))
+        ));
+    }
+
+    fn answer(proxy: &Proxy<EventProvider>, url: &str, body: reqwest::Body) -> Body {
+        let url = Url::parse(url).unwrap();
+        let paid = super::super::flow::PaidStream::TempoSession(channel());
+        proxy.answer_events(body, proxy.provider(&url).unwrap(), url, paid)
+    }
+
+    fn voucher(amount: u128) -> String {
+        format!(
+            "event: payment-need-voucher\ndata: {{\"channelId\":\"{}\",\"acceptedCumulative\":\"2\",\"requiredCumulative\":\"{amount}\"}}\n\n",
+            channel()
+        )
+    }
+
+    #[tokio::test]
+    async fn event_burst_holds_back_the_next_frame_and_lets_started_work_finish() {
+        let provider = EventProvider::new();
+        let proxy = proxy(provider.clone());
+        // Repeated equal and lower amounts, many of them in one frame.
+        let burst = format!("{}{}", voucher(2), voucher(1)).repeat(64);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let chunks = futures_util::stream::iter([
+            Ok::<_, Infallible>(Bytes::from(burst)),
+            Ok(Bytes::from(voucher(2))),
+        ])
+        .inspect(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut body = answer(
+            &proxy,
+            "https://paid.example/stream",
+            reqwest::Body::wrap(StreamBody::new(
+                chunks.map(|chunk| chunk.map(hyper::body::Frame::data)),
+            )),
+        );
+
+        forwards_frame(&mut body).await;
+        for _ in 0..3 {
+            assert!(poll!(body.frame()).is_pending());
+            settle().await;
+            assert_eq!(provider.created.load(Ordering::SeqCst), 1);
+            assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+        }
+        provider.release.add_permits(1);
+        settle().await;
+        assert!(poll!(body.frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.created.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // Closing the stream stops answering its events but lets the one in
+        // progress finish, keeping its permits until then.
+        drop(body);
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK - 1);
+        provider.release.add_permits(128);
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.created.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
+    }
+
+    #[tokio::test]
+    async fn event_work_takes_turns_per_origin_without_blocking_other_origins() {
+        let provider = EventProvider::new();
+        let proxy = proxy(provider.clone());
+        let mut first = answer(&proxy, "https://paid.example/one", voucher(2).into());
+        let mut second = answer(&proxy, "https://paid.example/two", voucher(2).into());
+        let mut other = answer(&proxy, "https://other.example/one", voucher(2).into());
+
+        forwards_frame(&mut first).await;
+        assert!(poll!(first.frame()).is_pending());
+        forwards_frame(&mut second).await;
+        assert!(poll!(second.frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+        forwards_frame(&mut other).await;
+        assert!(poll!(other.frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK - 2);
+
+        let plain = "event: message\ndata: still responsive\n\n";
+        let body = answer(&proxy, "https://paid.example/plain", plain.into());
+        let bytes = tokio::time::timeout(Duration::from_secs(1), body.collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert_eq!(bytes.as_ref(), plain.as_bytes());
+
+        // The closed stream's work keeps its origin's turn until it finishes.
+        drop(first);
+        settle().await;
+        assert!(poll!(second.frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 0);
+        provider.release.add_permits(1);
+        settle().await;
+        assert!(poll!(second.frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.active.load(Ordering::SeqCst), 2);
+
+        drop((second, other));
+        provider.release.add_permits(2);
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
+    }
+
+    #[tokio::test]
+    async fn event_work_is_bounded_across_origins() {
+        let provider = EventProvider::new();
+        let proxy = proxy(provider.clone());
+        let mut bodies: Vec<_> = (0..=MAX_EVENT_WORK)
+            .map(|index| {
+                answer(
+                    &proxy,
+                    &format!("https://origin-{index}.example/stream"),
+                    voucher(2).into(),
+                )
+            })
+            .collect();
+        for body in &mut bodies {
+            forwards_frame(body).await;
+            assert!(poll!(body.frame()).is_pending());
+        }
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), MAX_EVENT_WORK);
+        assert_eq!(proxy.event_work.available_permits(), 0);
+
+        // A closed stream's work still holds its permit until it finishes.
+        drop(bodies.remove(0));
+        settle().await;
+        assert!(poll!(bodies.last_mut().unwrap().frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), MAX_EVENT_WORK);
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 0);
+        provider.release.add_permits(1);
+        settle().await;
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.active.load(Ordering::SeqCst), MAX_EVENT_WORK);
+        assert_eq!(proxy.event_work.available_permits(), 0);
+
+        drop(bodies);
+        provider.release.add_permits(2 * MAX_EVENT_WORK);
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
+    }
+
+    #[tokio::test]
+    async fn stalled_event_work_gives_up_the_stream_and_permits_at_the_deadline() {
+        let mut provider = EventProvider::new();
+        provider.fail = true;
+        let mut proxy = proxy(provider.clone());
+        proxy.event_deadline = Duration::from_millis(50);
+        let failures = Arc::new(AtomicUsize::new(0));
+        let count = failures.clone();
+        let _subscription = proxy.events.on_payment_failed(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {}
+        });
+        let url = "https://paid.example/stream";
+        let data = voucher(2);
+        let body = answer(&proxy, url, data.clone().into());
+        let bytes = tokio::time::timeout(Duration::from_secs(1), body.collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert_eq!(bytes.as_ref(), data.as_bytes());
+
+        // The work goes on without the stream or its permits, and reports its
+        // own failure when it ends.
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+        assert_eq!(failures.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
+        let origin = proxy.origin_work(&Url::parse(url).unwrap());
+        assert_eq!(origin.available_permits(), 1);
+        provider.release.add_permits(1);
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn event_work_queued_past_the_deadline_still_runs() {
+        let provider = EventProvider::new();
+        let mut proxy = proxy(provider.clone());
+        proxy.event_deadline = Duration::from_millis(50);
+        proxy.event_work = Arc::new(Semaphore::new(1));
+        let (paid, other) = (
+            "https://paid.example/stream",
+            "https://other.example/stream",
+        );
+        let mut bodies: Vec<_> = (0..2)
+            .map(|_| answer(&proxy, paid, voucher(2).into()))
+            .collect();
+        for body in &mut bodies {
+            forwards_frame(body).await;
+            assert!(poll!(body.frame()).is_pending());
+        }
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+
+        // Another origin's event takes the global permit before the second
+        // event gets it, so the second waits for its turn past the deadline.
+        // Its work still starts once the other origin's gives up the permit.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let mut late = answer(&proxy, other, voucher(2).into());
+        forwards_frame(&mut late).await;
+        assert!(poll!(late.frame()).is_pending());
+        bodies.push(late);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 3);
+        provider.release.add_permits(3);
+        settle().await;
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 3);
+        drop(bodies);
+    }
+
+    #[tokio::test]
+    async fn a_stream_waits_for_queued_event_work_at_most_until_the_deadline() {
+        let provider = EventProvider::new();
+        let mut proxy = proxy(provider.clone());
+        proxy.event_deadline = Duration::from_millis(50);
+        let url = "https://paid.example/stream";
+        let mut bodies: Vec<_> = (0..3)
+            .map(|_| answer(&proxy, url, voucher(2).into()))
+            .collect();
+        for body in &mut bodies {
+            forwards_frame(body).await;
+            assert!(poll!(body.frame()).is_pending());
+        }
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+
+        // The third event is still queued behind the second at the deadline.
+        // Its stream reads on and ends, and the work still runs later.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 2);
+        let ended = tokio::time::timeout(Duration::from_millis(10), bodies[2].frame()).await;
+        assert!(matches!(ended, Ok(None)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 3);
+        provider.release.add_permits(3);
+        settle().await;
+        assert_eq!(provider.finished.load(Ordering::SeqCst), 3);
+        drop(bodies);
+    }
+
+    #[tokio::test]
+    async fn records_go_through_first_and_failures_are_reported_after_the_stream_closes() {
+        let mut provider = EventProvider::new();
+        provider.fail = true;
+        let proxy = proxy(provider.clone());
+        let failures = Arc::new(AtomicUsize::new(0));
+        let count = failures.clone();
+        let _subscription = proxy.events.on_payment_failed(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {}
+        });
+        let data = format!("event: message\ndata: paid record\n\n{}", voucher(2));
+        let mut body = answer(&proxy, "https://paid.example/stream", data.clone().into());
+
+        // The record arrives while the voucher work still waits.
+        let frame = poll!(body.frame());
+        let std::task::Poll::Ready(Some(Ok(frame))) = frame else {
+            panic!("expected the frame before its payment work");
+        };
+        assert_eq!(frame.into_data().unwrap().as_ref(), data.as_bytes());
+        assert!(poll!(body.frame()).is_pending());
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 1);
+
+        drop(body);
+        provider.release.add_permits(1);
+        settle().await;
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
+    }
+
+    #[tokio::test]
+    async fn failed_event_work_is_reported_and_the_stream_is_unchanged() {
+        let mut provider = EventProvider::new();
+        provider.fail = true;
+        provider.release.add_permits(2);
+        let proxy = proxy(provider.clone());
+        let failures = Arc::new(AtomicUsize::new(0));
+        let count = failures.clone();
+        let _subscription = proxy.events.on_payment_failed(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {}
+        });
+        let data = format!("{}{}", voucher(2), voucher(1));
+        let body = answer(&proxy, "https://paid.example/stream", data.clone().into());
+        let bytes = tokio::time::timeout(Duration::from_secs(1), body.collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert_eq!(bytes.as_ref(), data.as_bytes());
+        assert_eq!(failures.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy.event_work.available_permits(), MAX_EVENT_WORK);
     }
 }

@@ -86,7 +86,9 @@ pub use protocol::core::{
 pub use protocol::core::accept_payment;
 
 // Store types
-pub use store::{FileStore, MemoryStore, Store, StoreError};
+pub use store::{
+    AtomicStore, AtomicStoreExt, FileStore, MemoryStore, PutOptions, Store, StoreError,
+};
 
 #[cfg(feature = "sql-store")]
 pub use store::{SqlDialect, SqlDriver, SqlParam, SqlStore};
@@ -117,3 +119,9 @@ pub use alloy::primitives::{Address, U256};
 
 #[cfg(feature = "tempo")]
 pub use alloy::providers::{ProviderBuilder, RootProvider};
+
+/// The `tempo-alloy` crate mpp builds on, so you can build its wallets, such as
+/// a `TempoAccountsWallet` for `client::TempoAccountsProvider`, networks and
+/// calls from the same version mpp takes them in.
+#[cfg(feature = "tempo")]
+pub use tempo_alloy;

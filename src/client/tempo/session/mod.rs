@@ -511,19 +511,18 @@ impl TempoSessionProvider {
                 Some(Box::pin(async move {
                     let event = parsed?;
                     bound?;
+                    let accepted = amount(&event.accepted_cumulative)?;
+                    let required = amount(&event.required_cumulative)?;
                     session
-                        .acknowledge_accepted(
-                            &event.channel_id,
-                            amount(&event.accepted_cumulative)?,
-                        )
+                        .acknowledge_accepted(&event.channel_id, accepted)
                         .await?;
+                    // The server already holds a voucher for this amount, so a
+                    // repeated event signs and sends nothing.
+                    if required <= accepted {
+                        return Ok(());
+                    }
                     session
-                        .send_voucher(
-                            &client,
-                            &url,
-                            &event.channel_id,
-                            amount(&event.required_cumulative)?,
-                        )
+                        .send_voucher(&client, &url, &event.channel_id, required)
                         .await
                 }))
             }
@@ -2210,16 +2209,24 @@ impl TempoSessionProvider {
                     )
                     .into_iter()
                     .filter_map(Result::ok)
+                    // The challenge whose snapshot is this channel's, not just
+                    // the first offer: a server that offers several currencies
+                    // snapshots the channel only in its own currency's
+                    // challenge, as mppx reads it.
                     .find(|candidate| {
                         candidate.method.as_str() == crate::protocol::methods::tempo::METHOD_NAME
                             && candidate.intent.as_str()
                                 == crate::protocol::methods::tempo::INTENT_SESSION
+                            && candidate
+                                .request
+                                .decode::<SessionRequest>()
+                                .ok()
+                                .and_then(|request| request.session_snapshot())
+                                .and_then(|snapshot| snapshot.channel_id.parse::<B256>().ok())
+                                == Some(channel_id)
                     });
                     if let Some(refreshed) = refreshed {
-                        let request: SessionRequest = refreshed.request.decode()?;
-                        if request.session_snapshot().is_some() {
-                            return Ok(refreshed);
-                        }
+                        return Ok(refreshed);
                     }
                 }
             }
@@ -3977,7 +3984,16 @@ impl TempoSessionProvider {
     /// The session challenge of a `402` response, which asks for the
     /// management credential to be signed again, e.g. because the challenge
     /// it answered has expired.
-    fn refreshed_challenge(response: &reqwest::Response) -> Option<PaymentChallenge> {
+    ///
+    /// A server can offer one session challenge per currency, so this takes
+    /// the first one in the currency of `answered`, the challenge the
+    /// credential was signed for, whose channel it manages, as mppx does,
+    /// rather than the server's first offer.
+    fn refreshed_challenge(
+        response: &reqwest::Response,
+        answered: &PaymentChallenge,
+    ) -> Option<PaymentChallenge> {
+        let currency = answered.request.decode::<SessionRequest>().ok()?.currency;
         if response.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
             return None;
         }
@@ -3993,6 +4009,10 @@ impl TempoSessionProvider {
         .find(|challenge| {
             challenge.method.as_str() == crate::protocol::methods::tempo::METHOD_NAME
                 && challenge.intent.as_str() == crate::protocol::methods::tempo::INTENT_SESSION
+                && challenge
+                    .request
+                    .decode::<SessionRequest>()
+                    .is_ok_and(|request| request.currency.eq_ignore_ascii_case(&currency))
         })
     }
 
@@ -4046,7 +4066,7 @@ impl TempoSessionProvider {
             .post_credential(client, url, &challenge, &credential, "voucher POST failed")
             .await?;
         // A stream can outlive the challenge it was opened with.
-        let refreshed = Self::refreshed_challenge(&resp);
+        let refreshed = Self::refreshed_challenge(&resp, &challenge);
         if let Some(refreshed) = &refreshed {
             ensure_redirect_safe_credential_header(refreshed)?;
             let credential = self
@@ -4264,7 +4284,7 @@ impl TempoSessionProvider {
         let mut resp = self
             .post_credential(client, url, &challenge, &credential, "close request failed")
             .await?;
-        if let Some(refreshed) = Self::refreshed_challenge(&resp) {
+        if let Some(refreshed) = Self::refreshed_challenge(&resp, &challenge) {
             ensure_redirect_safe_credential_header(&refreshed)?;
             let credential = self
                 .close_credential_for_challenge_inner(&refreshed, &channel_id, None)
@@ -6154,6 +6174,28 @@ mod tests {
             })
             .await
             .is_some());
+
+        // An event asking for no more than the server has accepted sends nothing.
+        for required in ["2000", "3000"] {
+            let covered = serde_json::json!({
+                "channelId": channel_id.to_string(),
+                "requiredCumulative": required,
+                "acceptedCumulative": "3000",
+                "deposit": "10000",
+            })
+            .to_string();
+            provider
+                .stream_event(
+                    &reqwest::Client::new(),
+                    &url,
+                    "payment-need-voucher",
+                    &covered,
+                )
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        assert!(posted.lock().unwrap().is_empty());
 
         let data = serde_json::json!({
             "channelId": channel_id.to_string(),
@@ -9585,6 +9627,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn management_requests_answer_the_refreshed_challenge_in_the_channel_currency() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+        };
+        use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+        let payee = Address::repeat_byte(0x11);
+        let currency = Address::repeat_byte(0x22);
+        let mut provider = make_test_provider();
+        mock_rpc(&mut provider, &[&channel_state_response(0)]);
+        let channel_id = seed_precompile_channel(&provider, payee, currency, 1_000, 10_000);
+        let expired = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        *provider.last_challenge.lock().unwrap() = Some(expired.clone());
+        // The server offers a session per currency, another currency first.
+        let mut other_currency = make_scoped_challenge(
+            payee,
+            Address::repeat_byte(0x33),
+            TIP20_CHANNEL_RESERVE_ADDRESS,
+        );
+        other_currency.id = "other-currency-id".into();
+        let mut refreshed = make_scoped_challenge(payee, currency, TIP20_CHANNEL_RESERVE_ADDRESS);
+        refreshed.id = "refreshed-id".into();
+
+        let (url, posted) = management_server(move |challenge_id, payload| {
+            if challenge_id != "refreshed-id" {
+                let mut headers = HeaderMap::new();
+                for challenge in [&other_currency, &refreshed] {
+                    headers.append(
+                        "www-authenticate",
+                        challenge.to_header().unwrap().parse().unwrap(),
+                    );
+                }
+                return (StatusCode::PAYMENT_REQUIRED, headers).into_response();
+            }
+            if payload["action"] == "close" {
+                let receipt = close_receipt(challenge_id, payload);
+                return (StatusCode::OK, [("payment-receipt", receipt)]).into_response();
+            }
+            StatusCode::OK.into_response()
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let attempts = |action: &str| -> Vec<String> {
+            posted
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, payload)| payload["action"] == action)
+                .map(|(challenge_id, _)| challenge_id.clone())
+                .collect()
+        };
+
+        provider
+            .send_voucher(&client, &url, &channel_id.to_string(), 2_000)
+            .await
+            .unwrap();
+        assert_eq!(attempts("voucher"), ["test-id", "refreshed-id"]);
+
+        *provider.last_challenge.lock().unwrap() = Some(expired);
+        assert!(provider.close(&client, &url).await.unwrap().is_some());
+        assert_eq!(attempts("close"), ["test-id", "refreshed-id"]);
+        assert!(provider.channels().is_empty());
+    }
+
+    #[tokio::test]
     async fn management_requests_refuse_a_refreshed_challenge_for_another_scope() {
         use axum::{http::StatusCode, response::IntoResponse};
         use tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
@@ -12170,6 +12278,23 @@ mod tests {
             crate::protocol::core::Base64UrlJson::from_typed(&refreshed_request).unwrap(),
         );
         let refreshed_header = refreshed_challenge.to_header().unwrap();
+        // A session offer in another currency comes first; its snapshot is
+        // another channel's, so it isn't the one to recover from.
+        let mut other_request = refreshed_request.clone();
+        other_request.currency = Address::repeat_byte(0x66).to_string();
+        let mut other_details = other_request.method_details.clone().unwrap();
+        other_details["sessionSnapshot"]["channelId"] =
+            serde_json::json!(B256::repeat_byte(0x77).to_string());
+        other_request.method_details = Some(other_details);
+        let other_header = PaymentChallenge::new(
+            "other-currency-id",
+            challenge.realm.clone(),
+            crate::protocol::methods::tempo::METHOD_NAME,
+            crate::protocol::methods::tempo::INTENT_SESSION,
+            crate::protocol::core::Base64UrlJson::from_typed(&other_request).unwrap(),
+        )
+        .to_header()
+        .unwrap();
         let get_calls = Arc::new(AtomicUsize::new(0));
         let head_calls = Arc::new(AtomicUsize::new(0));
         let app = Router::new().route(
@@ -12179,6 +12304,7 @@ mod tests {
                 move |headers: HeaderMap| {
                     let get_calls = Arc::clone(&get_calls);
                     let refreshed_header = refreshed_header.clone();
+                    let other_header = other_header.clone();
                     async move {
                         get_calls.fetch_add(1, Ordering::SeqCst);
                         assert_eq!(
@@ -12187,11 +12313,11 @@ mod tests {
                                 .and_then(|value| value.to_str().ok()),
                             Some(channel_id.to_string().as_str())
                         );
-                        (
-                            StatusCode::PAYMENT_REQUIRED,
-                            [("www-authenticate", refreshed_header)],
-                        )
-                            .into_response()
+                        let mut challenges = HeaderMap::new();
+                        for header in [other_header, refreshed_header] {
+                            challenges.append("www-authenticate", header.parse().unwrap());
+                        }
+                        (StatusCode::PAYMENT_REQUIRED, challenges).into_response()
                     }
                 }
             })

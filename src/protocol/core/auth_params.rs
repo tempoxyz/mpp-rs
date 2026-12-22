@@ -62,6 +62,11 @@ pub(super) struct Tokenizer<'a> {
     /// ([`Tokenizer::challenges`]). Credential lists, and challenge lists
     /// before 0.24.5, read it as part of a word.
     quoted_words: bool,
+    /// Where a challenge list holds ASCII whitespace other than SP and HTAB
+    /// (CR, LF or FF), in order, found in one pass when the tokenizer is
+    /// built, so the checks for it look positions up instead of rescanning
+    /// the text, and valid input (no positions) skips them.
+    non_ows: Vec<usize>,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -76,6 +81,8 @@ impl<'a> Tokenizer<'a> {
             quoted: false,
             unicode_escape: false,
             quoted_words: false,
+            // Only a challenge list is checked for it (see [`challenges`](Self::challenges)).
+            non_ows: Vec::new(),
         }
     }
 
@@ -87,8 +94,59 @@ impl<'a> Tokenizer<'a> {
     pub(super) fn challenges(input: &'a str) -> Self {
         Self {
             quoted_words: true,
+            non_ows: input
+                .bytes()
+                .enumerate()
+                .filter_map(|(i, byte)| is_non_ows(byte).then_some(i))
+                .collect(),
             ..Self::new(input)
         }
+    }
+
+    /// Where the token returned last starts.
+    pub(super) fn token_start(&self) -> usize {
+        self.start
+    }
+
+    /// Whether the whitespace and commas between `from` and the token before
+    /// it (or the field start) hold ASCII whitespace other than SP and HTAB.
+    /// Commas are crossed as the trailing scan of
+    /// [`non_ows_since`](Self::non_ows_since) crosses them, so an empty list
+    /// element doesn't hide such a separator.
+    ///
+    /// Only the separator run before `from` is read, so the checks for every
+    /// challenge of a list read each byte a bounded number of times.
+    pub(super) fn non_ows_before(&self, from: usize) -> bool {
+        // The last such byte before `from` is in the run if any is.
+        let Some(&last) = self.non_ows[..self.non_ows.partition_point(|&at| at < from)].last()
+        else {
+            return false;
+        };
+        self.input.as_bytes()[last + 1..from]
+            .iter()
+            .rev()
+            .all(|byte| is_separator(*byte))
+    }
+
+    /// Whether the text from `from` through the token returned last, and
+    /// the whitespace and commas after it, holds ASCII whitespace other than
+    /// SP and HTAB.
+    ///
+    /// The text through the token is not read again: only the separator run
+    /// after it is.
+    pub(super) fn non_ows_since(&self, from: usize) -> bool {
+        // The first such byte at or after `from` is in the text or the run
+        // after it if any is.
+        let Some(&first) = self
+            .non_ows
+            .get(self.non_ows.partition_point(|&at| at < from))
+        else {
+            return false;
+        };
+        first < self.pos
+            || self.input.as_bytes()[self.pos..first]
+                .iter()
+                .all(|byte| is_separator(*byte))
     }
 
     /// The input after the token returned last.
@@ -323,6 +381,17 @@ fn quoted_string_end(bytes: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// Whether `byte` is ASCII whitespace that RFC 9110 OWS (SP and HTAB)
+/// excludes: CR, LF or FF.
+fn is_non_ows(byte: u8) -> bool {
+    byte.is_ascii_whitespace() && byte != b' ' && byte != b'\t'
+}
+
+/// Whether `byte` may separate list elements: ASCII whitespace or a comma.
+fn is_separator(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == b','
+}
+
 /// Whether `value` is an RFC 9110 token (§5.6.2): one or more tchar.
 pub(super) fn is_token(value: &str) -> bool {
     !value.is_empty()
@@ -479,6 +548,55 @@ mod tests {
             for tokenizer in [Tokenizer::challenges(input), Tokenizer::new(input)] {
                 let count = tokenizer.take(input.len() + 2).count();
                 assert!(count <= input.len(), "{input:?} yielded {count} tokens");
+            }
+        }
+    }
+
+    #[test]
+    fn non_ows_checks_match_a_full_rescan() {
+        // The checks look positions up; they agree with scanning the text
+        // the way the first version did, for every token and offset.
+        fn rescan_before(input: &str, from: usize) -> bool {
+            input.as_bytes()[..from]
+                .iter()
+                .rev()
+                .take_while(|byte| is_separator(**byte))
+                .any(|byte| is_non_ows(*byte))
+        }
+        fn rescan_since(input: &str, from: usize, pos: usize) -> bool {
+            let bytes = input.as_bytes();
+            let trailing = bytes[pos..].iter().take_while(|byte| is_separator(**byte));
+            bytes[from..pos]
+                .iter()
+                .chain(trailing)
+                .any(|byte| is_non_ows(*byte))
+        }
+        for input in [
+            "Payment id=a, realm=api",
+            "Payment id=a,\u{c}realm=api",
+            "Basic realm=\"x\r\" , \t,\nPayment id=a,\t realm=api , ,\r\n Payment b=c",
+            "Basic realm=x,\u{c},Payment id=a \t\t , \t realm=b\n",
+            "\rPayment id=a\t \t, realm=api, Bearer x\n,\t, Payment c=d",
+            "Payment id=\"a\nb\",  \t \t realm=api,\r,",
+        ] {
+            let mut tokens = Tokenizer::challenges(input);
+            let mut starts = vec![0];
+            while let Some(Ok(_)) = tokens.next() {
+                let start = tokens.token_start();
+                starts.push(start);
+                for &from in &starts {
+                    assert_eq!(
+                        tokens.non_ows_before(from),
+                        rescan_before(input, from),
+                        "{input:?} before {from}"
+                    );
+                    assert_eq!(
+                        tokens.non_ows_since(from),
+                        rescan_since(input, from, tokens.pos),
+                        "{input:?} since {from} at {}",
+                        tokens.pos
+                    );
+                }
             }
         }
     }

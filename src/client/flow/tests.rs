@@ -35,6 +35,27 @@ enum Via {
 const BOTH: [Via; 2] = [Via::Fetch, Via::Middleware];
 
 #[test]
+fn payment_credential_needs_a_payment_scheme_with_a_token() {
+    for (name, value, expected) in [
+        ("authorization", "Payment abc", true),
+        ("authorization", "Bearer t, Payment abc", true),
+        ("payment-authorization", "Payment abc", true),
+        ("payment-authorization", "", false),
+        ("authorization", "Bearer t", false),
+        ("authorization", r#"Custom realm="a, Payment b""#, false),
+        ("authorization", r#"Custom realm="a", Payment = "b""#, false),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_static(value));
+        assert_eq!(
+            super::carries_payment_credential(&headers),
+            expected,
+            "{name}: {value}"
+        );
+    }
+}
+
+#[test]
 fn caller_host_header_binds_proof_realm() {
     let challenge = PaymentChallenge::new(
         "proof-id",
@@ -1481,6 +1502,92 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
     }
 }
 
+/// A Payment credential the caller attached that can't be read (too large,
+/// or not decodable) may carry a payment already made: as in mppx, the 402
+/// answering it is returned unpaid.
+#[tokio::test]
+async fn caller_attached_unreadable_credential_is_not_paid_again() {
+    let too_large = format!("Payment {}", "A".repeat(70 * 1024));
+    for value in [too_large.as_str(), "Payment !!!not-a-credential!!!"] {
+        for (name, prepaid) in [
+            ("Authorization", false),
+            ("Payment-Authorization", false),
+            ("Authorization", true),
+        ] {
+            for via in BOTH {
+                let seen = Arc::new(Mutex::new(0usize));
+                let recorded = seen.clone();
+                let app = Router::new().route(
+                    "/paid",
+                    get(move || {
+                        *recorded.lock().unwrap() += 1;
+                        async { payment_required("charge-0", "charge") }
+                    }),
+                );
+                let url = spawn_server(app).await;
+                let provider = TestProvider {
+                    prepaid,
+                    ..Default::default()
+                };
+                let request = reqwest::Client::new()
+                    .get(format!("{url}/paid"))
+                    .header(name, value);
+                let response = via
+                    .send(request, &provider, ClientEvents::default())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 402, "{name} {via:?}");
+                assert!(provider.paid().is_empty(), "{name} {via:?}");
+                assert_eq!(*seen.lock().unwrap(), 1, "{name} {via:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn credential_in_a_field_the_server_skips_counts_as_unreadable() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let credential = PaymentCredential {
+        challenge: challenge.to_echo(),
+        payload: serde_json::json!({"type": "hash", "hash": "0xattached"}),
+        source: None,
+    };
+    let header = crate::protocol::core::format_authorization(&credential).unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("authorization", header.parse().unwrap());
+    assert!(!super::attached_unreadable_credential(&headers));
+    // With another scheme's token, the field is over the limit, though the
+    // Credential alone is not.
+    let joined = format!("Bearer {}, {header}", "a".repeat(70 * 1024));
+    headers.insert("authorization", joined.parse().unwrap());
+    assert!(super::attached_unreadable_credential(&headers));
+    // A byte other than visible ASCII elsewhere in the field.
+    let bytes = format!("Bearer caf\u{e9}, {header}").into_bytes();
+    headers.insert(
+        "authorization",
+        reqwest::header::HeaderValue::from_bytes(&bytes).unwrap(),
+    );
+    assert!(super::attached_unreadable_credential(&headers));
+}
+
+#[test]
+fn payment_schemes_skips_quoted_commas_and_auth_params() {
+    assert_eq!(
+        super::payment_schemes(r#"Bearer a, Basic realm="x, Payment y", Payment = z, Payment t"#),
+        ["Payment t"]
+    );
+    assert_eq!(
+        super::payment_schemes(&format!("Payment {}", "A".repeat(70 * 1024))).len(),
+        1
+    );
+}
+
 #[test]
 fn session_receipt_spending_is_bounded_by_the_sent_voucher() {
     let challenge = PaymentChallenge::new(
@@ -1743,6 +1850,8 @@ mod new_challenge_rounds {
         paid: Arc<Mutex<Vec<String>>>,
         /// Pays charges with a hash credential, settled on chain, instead.
         hash: bool,
+        /// Preparation replaces the ID of a Challenge `charge-1` with this one.
+        prepared_id: Option<&'static str>,
         commits: Arc<AtomicUsize>,
         rollbacks: Arc<AtomicUsize>,
     }
@@ -1760,6 +1869,7 @@ mod new_challenge_rounds {
                 tempo,
                 paid: Arc::default(),
                 hash: false,
+                prepared_id: None,
                 commits: Arc::default(),
                 rollbacks: Arc::default(),
             }
@@ -1795,6 +1905,18 @@ mod new_challenge_rounds {
 
         fn accept_payment_header(&self) -> Option<String> {
             self.tempo.accept_payment_header()
+        }
+
+        async fn prepare_http_payment_challenge(
+            &self,
+            challenge: &PaymentChallenge,
+            _context: PaymentContext,
+        ) -> Result<Option<PaymentChallenge>, MppError> {
+            let mut challenge = challenge.clone();
+            if let Some(id) = self.prepared_id.filter(|_| challenge.id == "charge-1") {
+                challenge.id = id.to_owned();
+            }
+            Ok(Some(challenge))
         }
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
@@ -2165,6 +2287,176 @@ mod new_challenge_rounds {
             assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
             assert_eq!(credentials(&seen).len(), 1, "{via:?}");
             assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+        }
+    }
+
+    async fn head(
+        via: Via,
+        url: &str,
+        authorization: Option<&str>,
+        provider: &CreditProvider,
+    ) -> Result<reqwest::Response, HttpError> {
+        let mut request = reqwest::Client::new().head(format!("{url}/paid"));
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        send(via, request, provider).await
+    }
+
+    #[tokio::test]
+    async fn paid_head_retry_does_not_pay_a_new_challenge() {
+        // A HEAD response has no body, so a replay cannot say invalid-challenge.
+        let (url, seen) = spawn_credit_server(|credential| match paid_id(credential).as_deref() {
+            None => challenged(&[charge("charge-1", "100")], None),
+            Some("charge-1") => challenged(&[charge("charge-2", "100")], None),
+            Some(other) => panic!("unexpected credential for {other}"),
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = head(via, &url, None, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .all(|seen| seen.method == "HEAD"),
+                "{via:?}"
+            );
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paid_head_retry_resends_the_credential_for_the_same_challenge() {
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (url, seen) = spawn_credit_server({
+            let answered = answered.clone();
+            move |credential| match credential {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some(_) if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    challenged(&[charge("charge-1", "100")], None)
+                }
+                Some(_) => (StatusCode::OK, "").into_response(),
+            }
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            answered.store(0, Ordering::SeqCst);
+            let provider = CreditProvider::new();
+            let response = head(via, &url, None, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            let credentials = credentials(&seen);
+            assert_eq!(credentials.len(), 2, "{via:?}");
+            assert_eq!(credentials[0], credentials[1], "{via:?}");
+            assert_eq!(provider.settled(), (1, 0), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_resends_the_credential_for_a_prepared_challenge_offered_again() {
+        // Preparation gave the Challenge a new ID: the Credential answers that
+        // one, so the same Credential is resent when it is offered again.
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (url, seen) = spawn_credit_server({
+            let answered = answered.clone();
+            move |credential| match paid_id(credential).as_deref() {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some("charge-2") if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    challenged(&[charge("charge-2", "100")], None)
+                }
+                Some("charge-2") => (StatusCode::OK, "").into_response(),
+                Some(other) => panic!("unexpected credential for {other}"),
+            }
+        })
+        .await;
+
+        for head_request in [false, true] {
+            for via in BOTH {
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+                let provider = CreditProvider {
+                    prepared_id: Some("charge-2"),
+                    ..CreditProvider::new()
+                };
+                let response = if head_request {
+                    head(via, &url, None, &provider).await
+                } else {
+                    get(via, &url, &provider).await
+                }
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+                assert_eq!(provider.paid(), ["charge-2"], "{via:?}");
+                let credentials = credentials(&seen);
+                assert_eq!(credentials.len(), 2, "{via:?}");
+                assert_eq!(credentials[0], credentials[1], "{via:?}");
+                assert_eq!(provider.settled(), (1, 0), "{via:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paid_head_retry_after_a_receipt_does_not_pay_again() {
+        // The attempt settled on its receipt, so even the same Challenge is
+        // not answered with a new Credential.
+        let (url, seen) = spawn_credit_server(|credential| {
+            let mut response = challenged(&[charge("charge-1", "100")], None);
+            if credential.is_some() {
+                response
+                    .headers_mut()
+                    .insert("payment-receipt", "receipt".parse().unwrap());
+            }
+            response
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = head(via, &url, None, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn head_with_a_caller_credential_does_not_pay() {
+        let attached = PaymentCredential::new(
+            charge("earlier", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) =
+            spawn_credit_server(|_| challenged(&[charge("charge-1", "100")], None)).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = head(via, &url, Some(&authorization), &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(provider.paid().is_empty(), "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{via:?}");
         }
     }
 
