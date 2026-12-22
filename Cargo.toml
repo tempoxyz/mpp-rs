@@ -89,6 +89,7 @@ middleware = [
 # Local forward proxy that pays for 402 responses (requires client)
 forward-proxy = [
   "client",
+  "async-stream",
   "tokio/net",
   "tokio/io-util",
   "dep:hyper",
