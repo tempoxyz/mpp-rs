@@ -258,68 +258,149 @@ pub fn code_from_problem_type(problem_type: &str) -> Option<String> {
     )
 }
 
+/// The newtype struct name serde_json's `RawValue` deserializes through
+/// (with its `raw_value` feature): a JSON deserializer asked for it hands
+/// back the value's JSON text without converting it.
+const SERDE_JSON_RAW_VALUE: &str = "$serde_json::private::RawValue";
+
 /// Reads the Problem Details `code` member, taking a value other than a string
 /// as absent: RFC 9457 extension members belong to the server, and the rest of
 /// the problem still parses.
 fn lenient_code<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
-    struct Code;
-    impl<'de> serde::de::Visitor<'de> for Code {
-        type Value = Option<String>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("any JSON value")
-        }
-        fn visit_str<E>(self, code: &str) -> std::result::Result<Self::Value, E> {
-            Ok(Some(code.to_owned()))
-        }
-        fn visit_string<E>(self, code: String) -> std::result::Result<Self::Value, E> {
-            Ok(Some(code))
-        }
-        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_some<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Self::Value, D::Error> {
-            deserializer.deserialize_any(self)
-        }
-        // Skip a nested value without building it, as an unknown member is skipped.
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(None)
+    // serde_json converts a number before any visitor sees it and fails on one
+    // out of range for f64 (`1e400`), which would fail the whole problem. Asking
+    // for its raw value reads the member's text unconverted, as an unknown member
+    // is skipped; other deserializers see a newtype struct and read the value.
+    deserializer.deserialize_newtype_struct(SERDE_JSON_RAW_VALUE, RawCode)
+}
+
+/// Reads a `code` member as serde_json's raw JSON text, or as a value from any
+/// other deserializer.
+struct RawCode;
+
+impl<'de> serde::de::Visitor<'de> for RawCode {
+    type Value = Option<String>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(Code)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        match map.next_key::<String>()? {
+            Some(key) if key == SERDE_JSON_RAW_VALUE => {
+                let raw = map.next_value::<String>()?;
+                Ok(serde_json::from_str::<String>(&raw).ok())
+            }
+            Some(_) => {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                Code.visit_map(map)
+            }
+            None => Ok(None),
         }
     }
-    deserializer.deserialize_any(Code)
+    fn visit_str<E>(self, code: &str) -> std::result::Result<Self::Value, E> {
+        Ok(Some(code.to_owned()))
+    }
+    fn visit_string<E>(self, code: String) -> std::result::Result<Self::Value, E> {
+        Ok(Some(code))
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(Code)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        Code.visit_seq(seq)
+    }
+}
+
+/// Reads a `code` member's value, taking one other than a string as absent.
+struct Code;
+
+impl<'de> serde::de::Visitor<'de> for Code {
+    type Value = Option<String>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_str<E>(self, code: &str) -> std::result::Result<Self::Value, E> {
+        Ok(Some(code.to_owned()))
+    }
+    fn visit_string<E>(self, code: String) -> std::result::Result<Self::Value, E> {
+        Ok(Some(code))
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+    // Skip a nested value without building it, as an unknown member is skipped.
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(None)
+    }
 }
 
 /// The stable [`code`](MppError::code) of the first payment problem in
@@ -1498,7 +1579,16 @@ mod tests {
     #[test]
     fn test_problem_details_with_a_non_string_code_deserialize() {
         let nested = format!("{}1{}", "[".repeat(126), "]".repeat(126));
-        for code in ["4021", r#"{"n":1}"#, "null", nested.as_str()] {
+        let long = format!("1{}", "0".repeat(400));
+        for code in [
+            "4021",
+            r#"{"n":1}"#,
+            "null",
+            nested.as_str(),
+            "1e400",
+            "-1e400",
+            long.as_str(),
+        ] {
             let problem: PaymentErrorDetails = serde_json::from_str(&format!(
                 r#"{{"type":"https://paymentauth.org/problems/verification-failed","title":"t","status":402,"detail":"d","code":{code}}}"#
             ))
@@ -1531,6 +1621,39 @@ mod tests {
             error.to_string(),
             MppError::CredentialReplayed(None).to_string()
         );
+    }
+
+    #[test]
+    fn test_problem_details_code_deserializes_from_text_values_and_flattened_structs() {
+        let json = r#"{"type":"https://paymentauth.org/problems/verification-failed","title":"t","status":402,"detail":"d","code":"verification\u005ffailed"}"#;
+        let problem: PaymentErrorDetails = serde_json::from_str(json).unwrap();
+        assert_eq!(problem.code.as_deref(), Some("verification_failed"));
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let problem: PaymentErrorDetails = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(problem.code.as_deref(), Some("verification_failed"));
+        let problem = <PaymentErrorDetails as serde::Deserialize>::deserialize(&value).unwrap();
+        assert_eq!(problem.code.as_deref(), Some("verification_failed"));
+
+        #[derive(serde::Deserialize)]
+        struct Extended {
+            #[serde(flatten)]
+            problem: PaymentErrorDetails,
+            extra: u8,
+        }
+        let extended: Extended =
+            serde_json::from_str(&json.replace('}', r#","extra":1}"#)).unwrap();
+        assert_eq!(
+            extended.problem.code.as_deref(),
+            Some("verification_failed")
+        );
+        assert_eq!(extended.extra, 1);
+        let extended: Extended = serde_json::from_str(
+            &json
+                .replace(r#""verification\u005ffailed""#, "[1]")
+                .replace('}', r#","extra":1}"#),
+        )
+        .unwrap();
+        assert_eq!(extended.problem.code, None);
     }
 
     #[test]

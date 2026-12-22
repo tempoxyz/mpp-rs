@@ -138,7 +138,7 @@ integration-stripe = ["stripe", "server", "client", "axum"]
 [dependencies]
 # Core dependencies (always included)
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_json_canonicalizer = "0.3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
