@@ -1469,7 +1469,8 @@ mod tests {
                     "title": "Payment Verification Failed",
                     "status": 402,
                     "detail": "Payment verification failed: bad signature.",
-                    "challengeId": MPPX_CHALLENGE_ID
+                    "challengeId": MPPX_CHALLENGE_ID,
+                    "code": "verification_failed"
                 }
             }
         });
