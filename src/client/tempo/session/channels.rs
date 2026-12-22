@@ -99,7 +99,7 @@ impl TempoSessionProvider {
     }
 
     /// The gas token without an advertised one: the configured fee token, else
-    /// the token autoswap chose for `route` ([`AutoswapConfig::fee_token_for`]),
+    /// the token autoswap chose for `route` ([`AutoswapConfig::fee_token_for`](crate::client::tempo::AutoswapConfig::fee_token_for)),
     /// else the session currency.
     pub(super) fn fee_token(&self, currency: Address, route: Option<&AutoswapRoute>) -> Address {
         self.fee_token
