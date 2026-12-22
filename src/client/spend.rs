@@ -155,9 +155,12 @@ impl Requirement {
         {
             return Err(refuse("only charge payments can be checked"));
         }
+        // Read the request as the provider that pays it decodes it: from its
+        // JCS form, so a respelled number (`4217.0` for `4217`) names the
+        // same chain here as it does there.
         let request: serde_json::Value = challenge
             .request
-            .decode_value()
+            .decode()
             .map_err(|_| refuse("request is not valid JSON"))?;
         let field = |name: &str| request.get(name).and_then(serde_json::Value::as_str);
         let amount = field("amount")
@@ -860,6 +863,27 @@ mod tests {
         );
         let plain = Requirement::from_challenge(&charge("5", "USD", "merchant")).unwrap();
         assert_eq!(plain.network, "tempo");
+    }
+
+    #[test]
+    fn requirement_reads_the_chain_id_as_the_provider_decodes_it() {
+        // `4217.0` is the number the Challenge ID binds (its JCS form is
+        // `4217`), and the Tempo provider pays on chain 4217.
+        let token = "0x20c000000000000000000000b9537d11c60e8b50";
+        let mut respelled = charge("5000", token, "0xPayee");
+        respelled.request = Base64UrlJson::from_raw(crate::protocol::core::base64url_encode(
+            format!(
+                r#"{{"amount":"5000","currency":"{token}","methodDetails":{{"chainId":4217.0}},"recipient":"0xPayee"}}"#
+            )
+            .as_bytes(),
+        ));
+        let requirement = Requirement::from_challenge(&respelled).unwrap();
+        assert_eq!(requirement.network, "eip155:4217");
+        let limits = SpendingLimits::new().max_payment([
+            AssetLimit::new("tempo", token, 10_000),
+            AssetLimit::new("eip155:4217", token, 1000),
+        ]);
+        assert!(limits.check(&respelled).is_err());
     }
 
     #[test]
