@@ -954,9 +954,10 @@ impl ChargeMethod {
     /// When nobody waits for this request's Receipt any more (`waiting` is
     /// cleared, such as on a client disconnect), the charge is recorded as
     /// pending with its PaymentIntent instead, in the same write, so the same
-    /// Credential sent again is served rather than refused as a replay. When
-    /// the caller stops waiting while the served record is being written,
-    /// the record it wrote goes back to pending the same way.
+    /// Credential sent again is served rather than refused as a replay. A
+    /// served record is never moved back to pending: a caller that stops
+    /// waiting after that write decided to serve it loses the Receipt as one
+    /// that drops the response would.
     async fn claim(
         &self,
         attempt: &Attempt<'_>,
@@ -1034,43 +1035,19 @@ impl ChargeMethod {
             )
         };
         match found {
-            Ok(Found::Claimed) if !waiting.load(Ordering::SeqCst) => {
-                // The caller stopped waiting while the record was written:
-                // nobody receives this Receipt, so this request's served
-                // record becomes pending with its PaymentIntent.
-                let reverted = self
-                    .store
-                    .update(attempt.key, |current| {
-                        match ChargeRecord::live(current.as_ref()) {
-                            Some(ChargeRecord::Served { owner, .. })
-                                if owner.as_deref() == Some(claimant) =>
-                            {
-                                let record = pending(None, attempt, Some(payment_intent));
-                                let expires = record.expires();
-                                Change::set(record.to_value(), Some(expires))
-                            }
-                            _ => Change::noop(None),
-                        }
-                    })
-                    .await;
-                match reverted {
-                    Ok(Some(expires)) => {
-                        self.drop_expired(attempt.key, expires);
-                        Err(unknown(
-                            succeeded(),
-                            Some(RETRY_AFTER_SECONDS),
-                            attempt.challenge_expires,
-                            Some(expires),
-                        ))
-                    }
-                    _ => {
-                        self.expire_served_in_background(attempt.key, served).await;
-                        Ok(())
-                    }
-                }
-            }
             Ok(Found::Claimed) => {
-                self.expire_served_in_background(attempt.key, served).await;
+                // The record is served once this write landed: its backend
+                // expiry is written without holding up the Receipt, so a
+                // store that stalls on it can't leave a paid request
+                // unanswered while its retries are refused as replays.
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        let this = self.clone();
+                        let key = attempt.key.to_owned();
+                        runtime.spawn(async move { this.expire_served(&key, &served).await });
+                    }
+                    Err(_) => self.expire_served(attempt.key, &served).await,
+                }
                 Ok(())
             }
             Ok(Found::Served) => Err(VerificationError::credential_replayed(
@@ -1106,25 +1083,9 @@ impl ChargeMethod {
         }
     }
 
-    /// The record is served once its claim landed: its backend expiry is
-    /// written without holding up the Receipt, so a store that stalls on it
-    /// can't leave a paid request unanswered while its retries are refused as
-    /// replays.
-    async fn expire_served_in_background(&self, key: &str, served: ChargeRecord) {
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                let this = self.clone();
-                let key = key.to_owned();
-                runtime.spawn(async move { this.expire_served(&key, &served).await });
-            }
-            Err(_) => self.expire_served(key, &served).await,
-        }
-    }
-
     /// Gives a served record its expiry in the store's backend, so the store
-    /// can reclaim it. Served is final once its request is answered (nothing
-    /// moves a record out of it then), so writing it again can't undo a
-    /// transition. When the store refuses it
+    /// can reclaim it. Served is final (nothing moves a record out of it), so
+    /// writing it again can't undo a transition. When the store refuses it
     /// (a store that is full, or unavailable), the record is deleted once it
     /// expires instead, whatever the store.
     async fn expire_served(&self, key: &str, served: &ChargeRecord) {
@@ -2778,8 +2739,6 @@ mod tests {
             LoseAck,
             /// Loses the key, then runs it.
             Lose,
-            /// Writes it, then waits before reporting it.
-            Slow(Duration),
         }
 
         /// A memory store that can be told to fail its updates, or one of
@@ -2863,11 +2822,6 @@ mod tests {
                         Some(Fault::Lose) => {
                             self.inner.delete(key).await?;
                             self.inner.update_raw(key, f).await
-                        }
-                        Some(Fault::Slow(wait)) => {
-                            self.inner.update_raw(key, f).await?;
-                            tokio::time::sleep(wait).await;
-                            Ok(())
                         }
                     }
                 })
@@ -3720,54 +3674,6 @@ mod tests {
             let dropped =
                 tokio::time::timeout(Duration::from_millis(50), verify(&method, &credential)).await;
             assert!(dropped.is_err());
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                let record = record(&store, "spt_1").await;
-                if record
-                    .as_ref()
-                    .is_some_and(|r| r["type"] == "mppx:stripe:pending")
-                {
-                    assert_eq!(record.unwrap()["paymentIntent"], "pi_1");
-                    break;
-                }
-                assert!(tokio::time::Instant::now() < deadline, "not recorded");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            assert_eq!(
-                verify(&method, &credential).await.unwrap().reference,
-                "pi_1"
-            );
-            assert!(is_replay(&verify(&method, &credential).await.unwrap_err()));
-            assert_eq!(mock.creates_seen().len(), 1);
-        }
-
-        #[tokio::test]
-        async fn keeps_a_success_whose_request_was_dropped_while_its_claim_was_written() {
-            // Update 1 reserves, update 2 claims: dropped after the claim
-            // read that the request was waiting, before its write returned.
-            let store = Arc::new(TestStore::with_fault(
-                2,
-                Fault::Slow(Duration::from_secs(1)),
-            ));
-            let mock = Mock::default()
-                .creates([intent("succeeded", false)])
-                .retrieves([intent("succeeded", false)]);
-            let method = method(&mock.start().await, &store);
-            let credential = credential("spt_1", None);
-            let mut verification = Box::pin(verify(&method, &credential));
-            loop {
-                tokio::select! {
-                    _ = &mut verification => panic!("answered before its claim was written"),
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                if record(&store, "spt_1")
-                    .await
-                    .is_some_and(|r| r["type"] == "mppx:stripe:served")
-                {
-                    break;
-                }
-            }
-            drop(verification);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
                 let record = record(&store, "spt_1").await;
