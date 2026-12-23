@@ -25,6 +25,9 @@ use crate::client::DEFAULT_MAX_PAYMENT_RETRIES;
 /// Challenges that select `Payment-Authorization` are rejected before payment
 /// because this middleware cannot control the underlying client's redirect policy.
 ///
+/// A Challenge whose digest binds a body other than the one this middleware
+/// receives is not paid, so add middleware that rewrites the body before it.
+///
 /// Payment failures are returned as [`HttpError`](crate::client::HttpError) inside
 /// [`reqwest_middleware::Error::Middleware`] and can be recovered with
 /// `downcast_ref::<HttpError>()`.

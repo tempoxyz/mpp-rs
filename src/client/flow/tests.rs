@@ -1659,6 +1659,64 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
     }
 }
 
+/// The 402 answering a Credential the caller attached is never paid, so an
+/// offer that binds another body does not hide that payment's outcome.
+#[tokio::test]
+async fn caller_attached_credential_is_reported_when_the_offer_binds_another_body() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let attached = |payload: serde_json::Value| {
+        crate::protocol::core::format_authorization(&PaymentCredential {
+            challenge: challenge.to_echo(),
+            payload,
+            source: None,
+        })
+        .unwrap()
+    };
+    let hash = attached(serde_json::json!({"type": "hash", "hash": "0xattached"}));
+    let transaction = attached(serde_json::json!({"type": "transaction", "signature": "0x01"}));
+    let app = Router::new().route(
+        "/paid",
+        axum::routing::any(|| async {
+            let mut response = StatusCode::PAYMENT_REQUIRED.into_response();
+            let digest = crate::body_digest::compute(b"another body");
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                www_authenticate_with_digest("other", Some(digest))
+                    .parse()
+                    .unwrap(),
+            );
+            response
+        }),
+    );
+    let url = spawn_server(app).await;
+    for via in BOTH {
+        let provider = TestProvider::default();
+        let send = |method: reqwest::Method, header: &str| {
+            let request = reqwest::Client::new()
+                .request(method, format!("{url}/paid"))
+                .header("Authorization", header);
+            via.send(request, &provider, ClientEvents::default())
+        };
+        match send(reqwest::Method::POST, &hash).await {
+            Err(HttpError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash })) => {
+                assert_eq!(transaction_hash, "0xattached", "{via:?}");
+            }
+            other => panic!("{via:?}: {other:?}"),
+        }
+        let unreadable = send(reqwest::Method::POST, "Payment !!!not-a-credential!!!").await;
+        assert_eq!(unreadable.unwrap().status(), 402, "{via:?}");
+        let head = send(reqwest::Method::HEAD, &transaction).await;
+        assert_eq!(head.unwrap().status(), 402, "{via:?}");
+        assert!(provider.paid().is_empty(), "{via:?}");
+    }
+}
+
 /// A Payment credential the caller attached that can't be read (too large,
 /// or not decodable) may carry a payment already made: as in mppx, the 402
 /// answering it is returned unpaid.

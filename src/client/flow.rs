@@ -460,7 +460,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
             // As mppx does, a Challenge that binds another body's digest was
             // issued for another request: it is skipped before any hook or
-            // Credential, so a later offer that matches is paid.
+            // Credential, so a later offer that matches is paid. A 402 that
+            // answers a Credential the caller attached is never paid below, so
+            // its offers are not checked and the attached payment is reported.
+            let attached = attached_broadcast.is_some()
+                || attached_unreadable
+                || (head_credential_sent && previous.is_none());
             let sent = previous.as_ref().map(|(id, _)| id.as_str());
             let payable = |challenge: &PaymentChallenge| {
                 exchange.check_challenge(challenge).is_ok()
@@ -471,7 +476,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             let challenge = match select_supported_challenge(
                 &challenges,
                 ranking_accept.as_deref(),
-                |challenge| payable(challenge) && binds_request(challenge, sent),
+                |challenge| payable(challenge) && (attached || binds_request(challenge, sent)),
                 |challenges| self.provider.select_challenge(challenges),
             ) {
                 Ok(challenge) => challenge.clone(),
