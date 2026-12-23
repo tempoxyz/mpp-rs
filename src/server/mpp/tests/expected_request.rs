@@ -77,14 +77,6 @@ impl ChargeMethod for BindingMethod {
         self.calls.lock().unwrap().push("broadcast");
         Ok(Receipt::success("mock", "broadcast_ref"))
     }
-
-    async fn verify(
-        &self,
-        _: &PaymentCredential,
-        _: &ChargeRequest,
-    ) -> std::result::Result<Receipt, VerificationError> {
-        panic!("split lifecycle must not call legacy verify")
-    }
 }
 
 fn payment(binding: Binding, split: bool) -> (Mpp<BindingMethod>, Arc<Mutex<Vec<&'static str>>>) {
@@ -385,12 +377,11 @@ async fn accepting_binding_cannot_bypass_credential_guards() {
 }
 
 #[tokio::test]
-#[allow(deprecated)]
 async fn unbound_apis_do_not_call_the_expected_request_hook() {
-    for entry in 0..9 {
+    for entry in 0..7 {
         let (payment, calls) = payment(Binding::Reject, true);
         let request = request();
-        let uses_body = matches!(entry, 1 | 3 | 5);
+        let uses_body = matches!(entry, 1 | 3);
         let credential = credential(&request, uses_body.then_some(b"body"));
         match entry {
             0 => payment.validate_credential(&credential).await.map(|_| ()),
@@ -403,18 +394,13 @@ async fn unbound_apis_do_not_call_the_expected_request_hook() {
                 .broadcast_credential_with_body(&credential, b"body")
                 .await
                 .map(|_| ()),
-            4 => payment.verify_credential(&credential).await.map(|_| ()),
-            5 => payment
-                .verify_credential_with_body(&credential, b"body")
-                .await
-                .map(|_| ()),
-            6 => payment.validate(&credential, &request).await.map(|_| ()),
-            7 => payment.broadcast(&credential, &request).await.map(|_| ()),
-            8 => payment.verify(&credential, &request).await.map(|_| ()),
+            4 => payment.validate(&credential, &request).await.map(|_| ()),
+            5 => payment.broadcast(&credential, &request).await.map(|_| ()),
+            6 => payment.verify(&credential, &request).await.map(|_| ()),
             _ => unreachable!(),
         }
         .unwrap();
-        let expected_calls: &[&str] = if matches!(entry, 0 | 1 | 6) {
+        let expected_calls: &[&str] = if matches!(entry, 0 | 1 | 4) {
             &["validate"]
         } else {
             &["validate", "broadcast"]
@@ -424,14 +410,14 @@ async fn unbound_apis_do_not_call_the_expected_request_hook() {
 }
 
 #[tokio::test]
-async fn legacy_binding_hook_runs_before_default_broadcast_delegates_to_verify() {
+async fn binding_hook_runs_before_broadcast_without_validation() {
     #[derive(Clone)]
-    struct LegacyBindingMethod {
+    struct BroadcastOnlyBindingMethod {
         calls: Arc<Mutex<Vec<&'static str>>>,
         reject_binding: bool,
     }
 
-    impl ChargeMethod for LegacyBindingMethod {
+    impl ChargeMethod for BroadcastOnlyBindingMethod {
         fn method(&self) -> &str {
             "mock"
         }
@@ -450,12 +436,12 @@ async fn legacy_binding_hook_runs_before_default_broadcast_delegates_to_verify()
             Ok(())
         }
 
-        async fn verify(
+        async fn broadcast(
             &self,
             _: &PaymentCredential,
             _: &ChargeRequest,
         ) -> std::result::Result<Receipt, VerificationError> {
-            self.calls.lock().unwrap().push("verify");
+            self.calls.lock().unwrap().push("broadcast");
             Ok(Receipt::success("mock", "legacy_ref"))
         }
     }
@@ -467,7 +453,7 @@ async fn legacy_binding_hook_runs_before_default_broadcast_delegates_to_verify()
         for reject_binding in [false, true] {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let payment = Mpp::new(
-                LegacyBindingMethod {
+                BroadcastOnlyBindingMethod {
                     calls: Arc::clone(&calls),
                     reject_binding,
                 },
@@ -485,14 +471,18 @@ async fn legacy_binding_hook_runs_before_default_broadcast_delegates_to_verify()
                 assert_eq!(*calls.lock().unwrap(), ["binding"], "{entry:?}");
             } else {
                 result.unwrap();
-                assert_eq!(*calls.lock().unwrap(), ["binding", "verify"], "{entry:?}");
+                assert_eq!(
+                    *calls.lock().unwrap(),
+                    ["binding", "broadcast"],
+                    "{entry:?}"
+                );
             }
         }
     }
 }
 
 #[tokio::test]
-async fn legacy_method_without_binding_override_keeps_accepting_additional_fields() {
+async fn method_without_binding_override_keeps_accepting_additional_fields() {
     for entry in EntryPoint::ALL {
         let seen_request = Arc::new(Mutex::new(None));
         let payment = Mpp::new(

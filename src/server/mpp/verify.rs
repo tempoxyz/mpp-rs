@@ -551,31 +551,6 @@ where
             .await
     }
 
-    /// Backwards-compatible alias for [`Self::broadcast_credential`].
-    #[deprecated(
-        since = "0.15.0",
-        note = "accepts a credential paid for any route of this handler, whatever its price; use `verify_charge` (Tempo), `stripe_verify_charge` (Stripe) or `verify_credential_with_expected_request`. `broadcast_credential` keeps the unbound behavior"
-    )]
-    pub async fn verify_credential(
-        &self,
-        credential: &PaymentCredential,
-    ) -> std::result::Result<Receipt, VerificationError> {
-        self.broadcast_credential(credential).await
-    }
-
-    /// Backwards-compatible alias for [`Self::broadcast_credential_with_body`].
-    #[deprecated(
-        since = "0.15.0",
-        note = "accepts a credential paid for any route of this handler, whatever its price; use `verify_credential_with_expected_request_and_body`. `broadcast_credential_with_body` keeps the unbound behavior"
-    )]
-    pub async fn verify_credential_with_body(
-        &self,
-        credential: &PaymentCredential,
-        body: &[u8],
-    ) -> std::result::Result<Receipt, VerificationError> {
-        self.broadcast_credential_with_body(credential, body).await
-    }
-
     /// Backwards-compatible alias for [`Self::broadcast_credential_with_expected_request`].
     pub async fn verify_credential_with_expected_request(
         &self,

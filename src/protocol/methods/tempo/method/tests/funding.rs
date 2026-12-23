@@ -345,7 +345,7 @@ async fn test_verify_hash_funding_lookup_runs_before_replay_claim() {
         challenge.to_echo(),
         crate::protocol::core::PaymentPayload::hash(format!("{tx_hash:#x}")),
     );
-    let receipt = method.verify(&credential, &request).await.unwrap();
+    let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.funding_currency(), None);
     assert_eq!(*store.queued_at_claim.lock().unwrap(), Some(0));
 }

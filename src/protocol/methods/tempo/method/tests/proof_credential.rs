@@ -37,7 +37,7 @@ async fn test_zero_amount_proof_accepted() {
             .connect_http("http://127.0.0.1:1".parse().unwrap());
     let method = ChargeMethod::new(provider);
 
-    let receipt = method.verify(&credential, &request).await.unwrap_err();
+    let receipt = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(receipt.to_string().contains("Failed to fetch chain ID") || receipt.retryable);
 }
 
@@ -102,13 +102,13 @@ async fn test_proof_credential_replay_rejected() {
     method.cached_chain_id.set(42431).unwrap();
 
     // First submission succeeds and records the challenge id.
-    let receipt = method.verify(&credential, &request).await.unwrap();
+    let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, challenge.id);
     let key = format!("mpp:charge:proof:{}", challenge.id);
     assert!(store.get(&key).await.unwrap().is_some());
 
     // Replaying the identical credential is rejected as final (403).
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(err.to_string().contains("already been used"));
     assert_eq!(
         err.code,
@@ -145,10 +145,13 @@ async fn test_proof_challenge_is_single_use_across_accounts() {
         .with_store(Arc::new(MemoryStore::new()));
     method.cached_chain_id.set(42431).unwrap();
 
-    method.verify(&credentials[0], &request).await.unwrap();
+    method.broadcast(&credentials[0], &request).await.unwrap();
 
     // A valid proof from another account cannot reuse the challenge.
-    let err = method.verify(&credentials[1], &request).await.unwrap_err();
+    let err = method
+        .broadcast(&credentials[1], &request)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("already been used"));
     let err = ChargeMethodTrait::validate(&method, &credentials[1], &request)
         .await
@@ -239,11 +242,11 @@ async fn test_proof_credential_replay_rejected_across_spellings() {
     let method = ChargeMethod::new(mock_zero_commitment_provider(2)).with_store(store);
     method.cached_chain_id.set(42431).unwrap();
 
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
 
     // Re-encoded variant of the same proof is rejected as a replay.
     let err = method
-        .verify(&credential_variant, &request)
+        .broadcast(&credential_variant, &request)
         .await
         .unwrap_err();
     assert!(
@@ -347,11 +350,11 @@ async fn test_concurrent_proof_submissions_only_one_succeeds() {
     let m1 = method.clone();
     let c1 = credential.clone();
     let r1 = request.clone();
-    let t1 = tokio::spawn(async move { m1.verify(&c1, &r1).await });
+    let t1 = tokio::spawn(async move { m1.broadcast(&c1, &r1).await });
     let m2 = method.clone();
     let c2 = credential.clone();
     let r2 = request.clone();
-    let t2 = tokio::spawn(async move { m2.verify(&c2, &r2).await });
+    let t2 = tokio::spawn(async move { m2.broadcast(&c2, &r2).await });
 
     let res1 = t1.await.unwrap();
     let res2 = t2.await.unwrap();
@@ -468,7 +471,7 @@ async fn proof_expiring_during_reservation_is_rejected() {
     let method = ChargeMethod::new(mock_zero_commitment_provider(1)).with_store(store);
     method.cached_chain_id.set(42431).unwrap();
 
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(err.to_string().contains("expired"), "got: {err}");
 }
 
@@ -654,7 +657,7 @@ fn keychain_method(
 async fn test_viem_keychain_v2_proof_accepted_for_active_access_key() {
     let (credential, request) = keychain_proof_credential();
     let receipt = keychain_method(u64::MAX, false)
-        .verify(&credential, &request)
+        .broadcast(&credential, &request)
         .await
         .unwrap();
     assert_eq!(receipt.reference, "kM9xPqWvT2nJrHsY4aDfEb");
@@ -665,7 +668,7 @@ async fn test_viem_keychain_v2_proof_rejected_for_inactive_access_key() {
     let (credential, request) = keychain_proof_credential();
     for (expiry, revoked) in [(u64::MAX, true), (1, false), (0, false)] {
         let err = keychain_method(expiry, revoked)
-            .verify(&credential, &request)
+            .broadcast(&credential, &request)
             .await
             .unwrap_err();
         assert!(
@@ -687,7 +690,7 @@ async fn test_keychain_proof_for_another_account_is_rejected() {
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(err
         .to_string()
         .contains("Proof signature does not match source"));
@@ -791,7 +794,7 @@ async fn test_pre_authorized_proof_accepted_for_unregistered_access_key() {
         Ok(bool_result(true)),
         Ok(bool_result(true)),
     ]);
-    let receipt = method.verify(&credential, &request).await.unwrap();
+    let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, "kM9xPqWvT2nJrHsY4aDfEb");
 }
 
@@ -802,14 +805,14 @@ async fn test_pre_authorized_proof_accepted_for_unregistered_access_key() {
 async fn test_pre_authorized_proof_for_registered_access_key() {
     let (credential, request) = pre_authorized_credential(0x11, access_key_authorization());
     let method = mocked_method(vec![Ok(get_key_result(u64::MAX, false))]);
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
 
     for result in [
         get_key_result(u64::MAX, true),
         unregistered_key_result(true),
     ] {
         let err = mocked_method(vec![Ok(result)])
-            .verify(&credential, &request)
+            .broadcast(&credential, &request)
             .await
             .unwrap_err();
         assert!(err
@@ -841,7 +844,7 @@ async fn test_large_pre_authorized_proof_verifies() {
             > crate::protocol::methods::tempo::configurable_account::MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES
     );
     mocked_method(vec![Ok(get_key_result(u64::MAX, false))])
-        .verify(&credential, &request)
+        .broadcast(&credential, &request)
         .await
         .unwrap();
 }
@@ -921,7 +924,7 @@ async fn test_pre_authorized_proof_rejected() {
     for (name, root, authorization, responses) in cases {
         let (credential, request) = pre_authorized_credential(root, authorization);
         let err = mocked_method(responses)
-            .verify(&credential, &request)
+            .broadcast(&credential, &request)
             .await
             .unwrap_err();
         assert!(
@@ -939,7 +942,7 @@ async fn test_pre_authorized_proof_for_another_account_is_rejected() {
     let (mut credential, request) = pre_authorized_credential(0x11, access_key_authorization());
     credential.source = Some(proof::proof_source(fixture_key(0x33).address(), 42431));
     let err = mocked_method(vec![])
-        .verify(&credential, &request)
+        .broadcast(&credential, &request)
         .await
         .unwrap_err();
     assert!(err
@@ -974,8 +977,8 @@ async fn test_store_claims_proofs() {
         .with_store(Arc::new(MemoryStore::new()));
     method.cached_chain_id.set(42431).unwrap();
 
-    method.verify(&credential, &request).await.unwrap();
-    assert!(method.verify(&credential, &request).await.is_err());
+    method.broadcast(&credential, &request).await.unwrap();
+    assert!(method.broadcast(&credential, &request).await.is_err());
 }
 
 /// `ChargeMethod::new` keeps no proof replay store: proofs become single-use
@@ -1004,13 +1007,13 @@ async fn test_new_keeps_no_proof_store_by_default() {
     let method = ChargeMethod::new(mock_zero_commitment_provider(4));
     method.cached_chain_id.set(42431).unwrap();
     assert!(method.proof_store.is_none());
-    method.verify(&credential, &request).await.unwrap();
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
 
     // with_store makes the proof single-use.
     let method = method.with_store(std::sync::Arc::new(crate::store::MemoryStore::new()));
-    method.verify(&credential, &request).await.unwrap();
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    method.broadcast(&credential, &request).await.unwrap();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(
         err.code,
         Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
@@ -1091,7 +1094,7 @@ async fn test_proof_root_key_accepted_on_empty_commitment_output() {
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
 
-    let receipt = method.verify(&credential, &request).await.unwrap();
+    let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, challenge.id);
 }
 
@@ -1122,7 +1125,7 @@ async fn test_proof_rejected_for_request_with_out_of_bound_splits() {
         let method = ChargeMethod::new(provider);
         method.cached_chain_id.set(42431).unwrap();
 
-        let err = method.verify(&credential, &request).await.unwrap_err();
+        let err = method.broadcast(&credential, &request).await.unwrap_err();
         assert!(err.to_string().contains(expected), "{err}");
         let err = method
             .validate_local(&credential, &request)
@@ -1160,7 +1163,7 @@ async fn test_proof_root_key_rejected_when_account_has_config_commitment() {
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
 
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(
         err.to_string()
             .contains("Proof signature does not match source"),
@@ -1194,7 +1197,7 @@ async fn test_proof_root_key_fails_closed_on_commitment_rpc_error() {
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
 
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(err.retryable, "expected retryable RPC error, got: {err}");
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");
 }
@@ -1232,7 +1235,7 @@ async fn test_proof_keychain_envelope_wrapping_root_key_rejected() {
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
 
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(
         err.to_string()
             .contains("Proof signature does not match source"),
@@ -1268,7 +1271,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
             .connect_mocked_client(asserter);
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
-    let receipt = method.verify(&credential, &request).await.unwrap();
+    let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, challenge.id);
 
     // Rejected when on-chain commitment differs (stale or rotated config).
@@ -1279,7 +1282,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
             .connect_mocked_client(asserter);
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(
         err.to_string()
             .contains("Proof signature does not match source"),
@@ -1289,7 +1292,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
     // Rejected when on-chain commitment is zero for a non-zero version.
     let method = ChargeMethod::new(mock_zero_commitment_provider(1));
     method.cached_chain_id.set(42431).unwrap();
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(
         err.to_string()
             .contains("Proof signature does not match source"),
@@ -1302,7 +1305,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(err.retryable, "expected retryable RPC error, got: {err}");
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");
 }
@@ -1329,7 +1332,7 @@ async fn test_proof_configurable_account_v0_counterfactual_and_local_rejections(
     // Accepted for version-0 counterfactual account when stored commitment is zero.
     let method = ChargeMethod::new(mock_zero_commitment_provider(1));
     method.cached_chain_id.set(42431).unwrap();
-    let receipt = method.verify(&credential, &request).await.unwrap();
+    let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, challenge.id);
 
     // Rejected locally before RPC if credential source names another account.
@@ -1340,7 +1343,7 @@ async fn test_proof_configurable_account_v0_counterfactual_and_local_rejections(
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
-    let err = method.verify(&wrong_source, &request).await.unwrap_err();
+    let err = method.broadcast(&wrong_source, &request).await.unwrap_err();
     assert!(
         err.to_string()
             .contains("Proof signature does not match source"),
@@ -1366,7 +1369,10 @@ async fn test_proof_configurable_account_v0_counterfactual_and_local_rejections(
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
     let method = ChargeMethod::new(provider);
     method.cached_chain_id.set(42431).unwrap();
-    let err = method.verify(&bad_credential, &request).await.unwrap_err();
+    let err = method
+        .broadcast(&bad_credential, &request)
+        .await
+        .unwrap_err();
     assert!(
         err.to_string()
             .contains("Proof signature does not match source"),

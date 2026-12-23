@@ -307,9 +307,12 @@ mod integration {
         let provider = TestProvider::new();
         let events = ClientEvents::default();
         let failed_count = Arc::new(AtomicU32::new(0));
-        let _failed_sub = events.on_payment_failed({
+        let _failed_sub = events.on(ClientEventKind::PaymentFailed, {
             let failed_count = failed_count.clone();
-            move |ctx| {
+            move |event| {
+                let ClientEvent::PaymentFailed(ctx) = event else {
+                    unreachable!()
+                };
                 failed_count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     assert!(ctx.challenge.is_none());
@@ -614,18 +617,24 @@ mod integration {
                 }
             }
         });
-        let _credential_sub = events.on_credential_created({
+        let _credential_sub = events.on(ClientEventKind::CredentialCreated, {
             let credential_count = credential_count.clone();
-            move |ctx| {
+            move |event| {
+                let ClientEvent::CredentialCreated(ctx) = event else {
+                    unreachable!()
+                };
                 credential_count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     assert_eq!(ctx.credential.challenge.method.as_str(), "tempo");
                 }
             }
         });
-        let _response_sub = events.on_payment_response({
+        let _response_sub = events.on(ClientEventKind::PaymentResponse, {
             let response_count = response_count.clone();
-            move |ctx| {
+            move |event| {
+                let ClientEvent::PaymentResponse(ctx) = event else {
+                    unreachable!()
+                };
                 response_count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     assert_eq!(ctx.status, reqwest::StatusCode::OK);
@@ -683,14 +692,14 @@ mod integration {
         let response_count = Arc::new(AtomicU32::new(0));
         let failed_count = Arc::new(AtomicU32::new(0));
 
-        let _response_sub = events.on_payment_response({
+        let _response_sub = events.on(ClientEventKind::PaymentResponse, {
             let response_count = response_count.clone();
             move |_| {
                 response_count.fetch_add(1, Ordering::SeqCst);
                 async {}
             }
         });
-        let _failed_sub = events.on_payment_failed({
+        let _failed_sub = events.on(ClientEventKind::PaymentFailed, {
             let failed_count = failed_count.clone();
             move |_| {
                 failed_count.fetch_add(1, Ordering::SeqCst);
@@ -754,7 +763,7 @@ mod integration {
         let events = ClientEvents::default();
         let failed_count = Arc::new(AtomicU32::new(0));
 
-        let _failed_sub = events.on_payment_failed({
+        let _failed_sub = events.on(ClientEventKind::PaymentFailed, {
             let failed_count = failed_count.clone();
             move |_| {
                 failed_count.fetch_add(1, Ordering::SeqCst);
@@ -811,7 +820,7 @@ mod integration {
         let events = ClientEvents::default();
         let failed_count = Arc::new(AtomicU32::new(0));
 
-        let _failed_sub = events.on_payment_failed({
+        let _failed_sub = events.on(ClientEventKind::PaymentFailed, {
             let failed_count = failed_count.clone();
             move |_| {
                 failed_count.fetch_add(1, Ordering::SeqCst);
@@ -1087,10 +1096,13 @@ mod integration {
                 async { None }
             }
         });
-        let _failed_sub = events.on_payment_failed({
+        let _failed_sub = events.on(ClientEventKind::PaymentFailed, {
             let failed_count = failed_count.clone();
             let captured_reason = captured_reason.clone();
-            move |ctx| {
+            move |event| {
+                let ClientEvent::PaymentFailed(ctx) = event else {
+                    unreachable!()
+                };
                 failed_count.fetch_add(1, Ordering::SeqCst);
                 *captured_reason.lock().unwrap() = ctx.reason.clone();
                 async move {

@@ -334,11 +334,11 @@ async fn test_issue_challenge_with_body_binds_the_body_digest() {
     let credential =
         PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
     assert!(mpp
-        .verify_credential_with_body(&credential, b"tampered")
+        .broadcast_credential_with_body(&credential, b"tampered")
         .await
         .is_err());
     assert!(mpp
-        .verify_credential_with_body(&credential, b"hello")
+        .broadcast_credential_with_body(&credential, b"hello")
         .await
         .is_ok());
 }

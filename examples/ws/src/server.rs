@@ -40,7 +40,7 @@ impl ChargeMethod for MockMethod {
         "mock"
     }
 
-    fn verify(
+    fn broadcast(
         &self,
         _credential: &PaymentCredential,
         _request: &ChargeRequest,

@@ -16,7 +16,7 @@
 //! use mpp::protocol::methods::stripe::method::ChargeMethod;
 //!
 //! let method = ChargeMethod::new("sk_test_...", "internal", vec!["card"]);
-//! let receipt = method.verify(&credential, &request).await?;
+//! let receipt = method.broadcast(&credential, &request).await?;
 //! ```
 
 use std::collections::HashMap;
@@ -1344,7 +1344,7 @@ impl ChargeMethodTrait for ChargeMethod {
         Ok(())
     }
 
-    fn verify(
+    fn broadcast(
         &self,
         credential: &PaymentCredential,
         request: &ChargeRequest,
@@ -1376,7 +1376,7 @@ impl ChargeMethodTrait for ChargeMethod {
     }
 }
 
-/// Clears its flag when dropped: the caller of `verify` stopped waiting.
+/// Clears its flag when dropped: the caller of `broadcast` stopped waiting.
 struct Waiting(Arc<AtomicBool>);
 
 impl Drop for Waiting {
@@ -1875,7 +1875,7 @@ mod tests {
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
             .with_api_base("http://127.0.0.1:1");
         let err =
-            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
+            ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("100"))
                 .await
                 .unwrap_err();
         assert_eq!(err.to_problem_details(None).status, 500, "{err}");
@@ -1929,10 +1929,13 @@ mod tests {
 
             let method =
                 ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
-            let err =
-                ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
-                    .await
-                    .unwrap_err();
+            let err = ChargeMethodTrait::broadcast(
+                &method,
+                &connect_credential(),
+                &connect_request("100"),
+            )
+            .await
+            .unwrap_err();
             let problem = err.to_problem_details(None);
             assert_eq!(problem.status, 402, "{status}: {err}");
             assert_eq!(
@@ -1966,7 +1969,7 @@ mod tests {
         let method =
             ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
         let err =
-            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
+            ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("100"))
                 .await
                 .unwrap_err();
         // A refusal carries a fixed detail; Stripe's fields stay in the source.
@@ -2229,7 +2232,7 @@ mod tests {
                 ..Default::default()
             });
         let err =
-            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+            ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("1000"))
                 .await
                 .unwrap_err();
         assert!(
@@ -2279,7 +2282,7 @@ mod tests {
             .with_api_base(url)
             .with_connect(full_settlement());
         let receipt =
-            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+            ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("1000"))
                 .await
                 .unwrap();
         assert_eq!(receipt.reference, "pi_connect");
@@ -2314,7 +2317,7 @@ mod tests {
                 });
                 async move { settlement }
             });
-        ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+        ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("1000"))
             .await
             .unwrap();
         let (account, params) = seen.lock().unwrap().take().unwrap();
@@ -2330,7 +2333,7 @@ mod tests {
         // token makes it another Credential, since one Credential pays once.
         let mut other = connect_credential();
         other.payload["spt"] = "spt_other".into();
-        ChargeMethodTrait::verify(&method, &other, &connect_request("500"))
+        ChargeMethodTrait::broadcast(&method, &other, &connect_request("500"))
             .await
             .unwrap();
         let (_, params) = seen.lock().unwrap().take().unwrap();
@@ -2369,7 +2372,7 @@ mod tests {
         let method =
             ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
         let err =
-            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("1000"))
+            ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("1000"))
                 .await
                 .unwrap_err();
         let failure = std::error::Error::source(&err)
@@ -2534,7 +2537,7 @@ mod tests {
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
             .with_api_base("http://127.0.0.1:1");
         let err =
-            ChargeMethodTrait::verify(&method, &connect_credential(), &connect_request("100"))
+            ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("100"))
                 .await
                 .unwrap_err();
         let failure = std::error::Error::source(&err)
@@ -2869,7 +2872,7 @@ mod tests {
             method: &ChargeMethod,
             credential: &PaymentCredential,
         ) -> Result<Receipt, VerificationError> {
-            ChargeMethodTrait::verify(method, credential, &request()).await
+            ChargeMethodTrait::broadcast(method, credential, &request()).await
         }
 
         /// The status and `Retry-After` a failed verification answers with.
@@ -3431,7 +3434,7 @@ mod tests {
                     ..request()
                 };
                 let credential = credential("spt_1", None);
-                let err = ChargeMethodTrait::verify(&unreachable(&store), &credential, &request)
+                let err = ChargeMethodTrait::broadcast(&unreachable(&store), &credential, &request)
                     .await
                     .unwrap_err();
                 assert_eq!(answer(&err), (500, Some(2)), "{err}");
@@ -3622,7 +3625,7 @@ mod tests {
             let method = method(&mock.start().await, &store);
             let credential = credential("spt_1", None);
             verify(&method, &credential).await.unwrap_err();
-            let err = ChargeMethodTrait::verify(&method, &credential, &connect_request("5000"))
+            let err = ChargeMethodTrait::broadcast(&method, &credential, &connect_request("5000"))
                 .await
                 .unwrap_err();
             assert_eq!(answer(&err), (402, None), "{err}");

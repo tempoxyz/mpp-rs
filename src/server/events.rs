@@ -125,24 +125,6 @@ impl ServerEvents {
         self.push_event_handler(None, handler)
     }
 
-    /// Register a `payment.success` observer.
-    pub fn on_payment_success<F, Fut>(&self, handler: F) -> ServerEventSubscription
-    where
-        F: Fn(PaymentSuccessContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        self.on(ServerEventKind::PaymentSuccess, move |event| {
-            let fut = match event {
-                ServerEvent::PaymentSuccess(ctx) => Some(handler(ctx)),
-            };
-            async move {
-                if let Some(fut) = fut {
-                    fut.await;
-                }
-            }
-        })
-    }
-
     pub(crate) async fn emit_payment_success(&self, context: PaymentSuccessContext) {
         self.emit(ServerEvent::PaymentSuccess(context)).await;
     }

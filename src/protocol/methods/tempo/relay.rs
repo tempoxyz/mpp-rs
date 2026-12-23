@@ -384,7 +384,6 @@ mod tests {
     use super::*;
     use crate::protocol::core::{Base64UrlJson, ChallengeEcho, PaymentPayload};
     use crate::protocol::methods::tempo::ChargeMethod as TempoChargeMethod;
-    use crate::protocol::traits::ChargeMethod as _;
     use crate::server::Mpp;
     use axum::{
         extract::{OriginalUri, State},
@@ -684,43 +683,6 @@ mod tests {
         assert_eq!(body["challenge"]["expires"], "2099-01-01T00:00:00Z");
         assert_eq!(body["challenge"]["digest"], "sha-256=:digest:");
         assert_eq!(body["challenge"]["opaque"], "eyJyb3V0ZSI6MX0");
-    }
-
-    #[tokio::test]
-    async fn relay_legacy_verify_preserves_combined_lifecycle() {
-        let (base_url, calls) = spawn_relay([
-            (StatusCode::OK, serde_json::json!({ "success": true })),
-            (
-                StatusCode::OK,
-                serde_json::json!({
-                    "success": true,
-                    "receipt": {
-                        "method": "tempo",
-                        "reference": "0xreceipt",
-                        "timestamp": "2026-08-03T12:00:00Z"
-                    }
-                }),
-            ),
-        ])
-        .await;
-        let provider =
-            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-                .connect_http("http://127.0.0.1:1".parse().unwrap());
-        let method = TempoChargeMethod::new(provider)
-            .with_relay(RelayConfig::new("test-key").api_base_url(base_url))
-            .unwrap();
-        let credential = credential(PaymentPayload::transaction("0x1234"));
-
-        let receipt = method
-            .verify(&credential, &ChargeRequest::default())
-            .await
-            .unwrap();
-
-        assert_eq!(receipt.reference, "0xreceipt");
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].path, "/v1/mpp/validate");
-        assert_eq!(calls[1].path, "/v1/mpp/broadcast");
     }
 
     #[tokio::test]

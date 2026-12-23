@@ -46,7 +46,7 @@ impl ChargeMethod for MockMethod {
         "mock"
     }
 
-    fn verify(
+    fn broadcast(
         &self,
         _credential: &PaymentCredential,
         _request: &ChargeRequest,
@@ -66,7 +66,7 @@ impl ChargeMethod for RecordingMethod {
         "mock"
     }
 
-    fn verify(
+    fn broadcast(
         &self,
         _credential: &PaymentCredential,
         request: &ChargeRequest,
@@ -89,7 +89,7 @@ impl ChargeMethod for FailedTransactionMethod {
         "mock"
     }
 
-    fn verify(
+    fn broadcast(
         &self,
         _credential: &PaymentCredential,
         _request: &ChargeRequest,
@@ -201,7 +201,7 @@ impl ChargeMethod for TempoSuccessMethod {
         "tempo"
     }
 
-    fn verify(
+    fn broadcast(
         &self,
         _credential: &PaymentCredential,
         _request: &ChargeRequest,

@@ -1737,7 +1737,7 @@ mod tests {
                 "tempo"
             }
 
-            async fn verify(
+            async fn broadcast(
                 &self,
                 _credential: &PaymentCredential,
                 _request: &ChargeRequest,

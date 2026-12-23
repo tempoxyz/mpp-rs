@@ -79,7 +79,7 @@ async fn test_verify_hash_rejects_single_transfer_with_memo_for_two_transfers() 
         let method = ChargeMethod::new(provider);
         method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();
         let (credential, request) = (credential.clone(), request.clone());
-        async move { method.verify(&credential, &request).await }
+        async move { method.broadcast(&credential, &request).await }
     };
 
     let error = verify(1).await.unwrap_err();
@@ -156,7 +156,7 @@ async fn test_verify_hash_returns_canonical_reference() {
         challenge.to_echo(),
         crate::protocol::core::PaymentPayload::hash(format!("{tx_hash:X}")),
     );
-    let receipt = method.verify(&credential, &request).await.unwrap();
+    let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, format!("{tx_hash:#x}"));
 }
 
@@ -527,11 +527,11 @@ async fn test_new_rejects_replayed_hash_by_default() {
     // can reject the second.
     let method = mocked_hash_method(&receipt, 4);
 
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
     // A clone shares the default store.
     let err = method
         .clone()
-        .verify(&credential, &request)
+        .broadcast(&credential, &request)
         .await
         .unwrap_err();
     assert_eq!(
@@ -553,8 +553,8 @@ async fn test_instances_sharing_a_store_reject_a_replayed_hash() {
     let shared: Arc<dyn crate::store::AtomicStore> = Arc::new(MemoryStore::new());
     let first = mocked_hash_method(&receipt, 2).with_store(Arc::clone(&shared));
     let second = mocked_hash_method(&receipt, 2).with_store(shared);
-    first.verify(&credential, &request).await.unwrap();
-    let err = second.verify(&credential, &request).await.unwrap_err();
+    first.broadcast(&credential, &request).await.unwrap();
+    let err = second.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(
         err.code,
         Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
@@ -563,8 +563,8 @@ async fn test_instances_sharing_a_store_reject_a_replayed_hash() {
 
     let first = mocked_hash_method(&receipt, 2);
     let second = mocked_hash_method(&receipt, 2);
-    first.verify(&credential, &request).await.unwrap();
-    second.verify(&credential, &request).await.unwrap();
+    first.broadcast(&credential, &request).await.unwrap();
+    second.broadcast(&credential, &request).await.unwrap();
 }
 
 /// A transaction hash recorded by a released version's `put_if_absent` (a plain
@@ -598,7 +598,7 @@ async fn test_hash_recorded_by_put_if_absent_stays_claimed() {
             .unwrap();
         let err = mocked_hash_method(&receipt, 2)
             .with_store(store)
-            .verify(&credential, &request)
+            .broadcast(&credential, &request)
             .await
             .unwrap_err();
         assert_eq!(
@@ -665,10 +665,10 @@ async fn test_credential_grace_accepts_hash_mined_before_expiry_once() {
         expired_hash_fixture(time::Duration::seconds(1), Some("2"));
     let grace = std::time::Duration::from_secs(60);
     let method = grace_hash_method(&[receipt, block_at(expires - 30)], grace);
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
 
     // No RPC answers are left: reading the chain would fail differently.
-    let error = method.verify(&credential, &request).await.unwrap_err();
+    let error = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(
         error.code,
         Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
@@ -687,7 +687,7 @@ async fn test_credential_grace_rejects_hash_mined_after_expiry() {
         &[receipt, block_at(expires)],
         std::time::Duration::from_secs(60),
     );
-    let error = method.verify(&credential, &request).await.unwrap_err();
+    let error = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(
         error.code,
         Some(crate::protocol::traits::ErrorCode::Expired),
@@ -711,7 +711,7 @@ async fn test_credential_grace_needs_a_grace_and_this_release_marker() {
             expired_hash_fixture(time::Duration::seconds(ago), marker);
         // No RPC answers are queued: reading the chain would fail differently.
         let method = grace_hash_method(&[], std::time::Duration::from_secs(grace));
-        let error = method.verify(&credential, &request).await.unwrap_err();
+        let error = method.broadcast(&credential, &request).await.unwrap_err();
         assert_eq!(
             error.code,
             Some(crate::protocol::traits::ErrorCode::Expired),
@@ -733,14 +733,14 @@ async fn test_hash_expiring_after_the_server_check_is_accepted() {
         std::time::Duration::ZERO,
     );
     method.authenticated_expiry = true;
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
 
     // It still has to be mined before the expiry.
     let (request, credential, receipt, expires) =
         expired_hash_fixture(time::Duration::seconds(1), None);
     let mut method = grace_hash_method(&[receipt, block_at(expires)], std::time::Duration::ZERO);
     method.authenticated_expiry = true;
-    let error = method.verify(&credential, &request).await.unwrap_err();
+    let error = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(
         error.code,
         Some(crate::protocol::traits::ErrorCode::Expired),
@@ -878,7 +878,7 @@ async fn verify_push(
     receipt: &serde_json::Value,
 ) -> Result<Receipt, VerificationError> {
     mocked_hash_method(receipt, 1)
-        .verify(&push_credential(challenge), request)
+        .broadcast(&push_credential(challenge), request)
         .await
 }
 
@@ -1122,7 +1122,7 @@ async fn test_verify_hash_checks_sender_of_only_the_split_it_uses() {
         Address::repeat_byte(0x55)
     ));
 
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
     // The primary and the one split used.
     assert_eq!(checked.load(Ordering::Relaxed), 2);
 }

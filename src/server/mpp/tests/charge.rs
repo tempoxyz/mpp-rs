@@ -117,7 +117,7 @@ fn test_fee_payer_custom_currency_can_override_allowed_fee_tokens() {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
-        .currency("0x9999999999999999999999999999999999999999")
+        .currencies(["0x9999999999999999999999999999999999999999"])
         .fee_payer(true)
         .fee_payer_signer(fee_payer_signer)
         .fee_payer_allowed_fee_tokens(vec![custom_token])
@@ -289,7 +289,7 @@ async fn test_mpp_create_refuses_charges_with_the_default_store_in_production() 
         config: refused.config,
         events: refused.events,
     };
-    let err = refused.verify_credential(&credential).await.unwrap_err();
+    let err = refused.broadcast_credential(&credential).await.unwrap_err();
     assert!(
         err.message.starts_with("tempo has no store configured"),
         "{}",
@@ -1565,43 +1565,6 @@ fn test_credential_grace_is_refused_with_a_relay() {
         error.to_string(),
         "Invalid configuration: credential_grace is not supported with relay(...)"
     );
-    #[allow(deprecated)]
-    let error = Mpp::create(
-        offers_builder()
-            .zone_credential_grace(std::time::Duration::from_secs(60))
-            .relay(crate::server::TempoRelayConfig::new("test-api-key")),
-    )
-    .err()
-    .unwrap();
-    assert!(error.to_string().contains("relay"), "{error}");
-}
-
-/// The deprecated `zone_credential_grace` still sets the grace, and
-/// `credential_grace` wins when both are set, as in mppx.
-#[cfg(feature = "tempo")]
-#[test]
-#[allow(deprecated)]
-fn test_zone_credential_grace_is_a_deprecated_alias() {
-    let grace = std::time::Duration::from_secs(60);
-    let mpp = Mpp::create(offers_builder().zone_credential_grace(grace)).unwrap();
-    assert_eq!(mpp.config.credential_grace, grace);
-    let mpp = Mpp::create(
-        offers_builder()
-            .zone_credential_grace(grace)
-            .credential_grace(std::time::Duration::ZERO),
-    )
-    .unwrap();
-    assert!(mpp.config.credential_grace.is_zero());
-    let mpp = Mpp::create(
-        offers_builder()
-            .credential_grace(std::time::Duration::from_secs(30))
-            .zone_credential_grace(grace),
-    )
-    .unwrap();
-    assert_eq!(
-        mpp.config.credential_grace,
-        std::time::Duration::from_secs(30)
-    );
 }
 
 #[cfg(feature = "tempo")]
@@ -1645,11 +1608,6 @@ fn test_mpp_new_honors_the_method_zone_settings() {
     let method = TempoChargeMethod::new(provider.clone())
         .with_credential_grace(grace)
         .unwrap();
-    // The deprecated accessor reports the same grace, for wrappers that
-    // still forward it.
-    #[allow(deprecated)]
-    let forwarded = crate::protocol::traits::ChargeMethod::zone_credential_grace(&method);
-    assert_eq!(forwarded, grace);
     let mpp = new_mpp(method);
     assert_eq!(mpp.config.credential_grace, grace);
     let challenges = mpp

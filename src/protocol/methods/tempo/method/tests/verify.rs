@@ -184,7 +184,7 @@ async fn test_verify_rejects_disallowed_submission_mode_before_rpc() {
         let method = ChargeMethod::new(provider);
         method.cached_chain_id.set(42431).unwrap();
 
-        let error = method.verify(&credential, &request).await.unwrap_err();
+        let error = method.broadcast(&credential, &request).await.unwrap_err();
         assert_eq!(error.message, expected);
         let error = ChargeMethodTrait::validate(&method, &credential, &request)
             .await
@@ -257,7 +257,7 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
 
     // The chain ID lookup hits an unreachable RPC.
     let method = ChargeMethod::new(provider.clone());
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");
 
     let asserter = alloy::providers::mock::Asserter::new();
@@ -267,7 +267,7 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
             .connect_mocked_client(asserter);
     let method = ChargeMethod::new(mocked_provider).with_store(Arc::new(FailingAtomicStore));
     method.cached_chain_id.set(42431).unwrap();
-    let err = method.verify(&credential, &request).await.unwrap_err();
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");
 }
 
@@ -422,7 +422,7 @@ async fn test_cached_chain_id_survives_across_verify_calls() {
         challenge.to_echo(),
         crate::protocol::core::PaymentPayload::hash("0xdeadbeef"),
     );
-    let _ = method.verify(&credential, &request).await;
+    let _ = method.broadcast(&credential, &request).await;
 
     // Cache should still be empty because the RPC call failed
     assert!(

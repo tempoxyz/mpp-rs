@@ -409,7 +409,7 @@ async fn test_verify_rejects_transaction_source_mismatch_before_cosign_or_rpc() 
         method.cached_chain_id.set(CHAIN_ID).unwrap();
 
         let credential = transaction_credential(&request, &tx_bytes, Some(claimed_source.clone()));
-        let error = ChargeMethodTrait::verify(&method, &credential, &request)
+        let error = ChargeMethodTrait::broadcast(&method, &credential, &request)
             .await
             .expect_err("mismatched source must be rejected before broadcast");
 

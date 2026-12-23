@@ -331,7 +331,7 @@ mod tests {
         fn method(&self) -> &str {
             self.0
         }
-        fn verify(
+        fn broadcast(
             &self,
             _credential: &PaymentCredential,
             _request: &ChargeRequest,

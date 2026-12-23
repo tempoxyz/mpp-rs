@@ -84,7 +84,7 @@ fn test_charge_variants_offer_every_currency_and_currency_aliases_first() {
             }
         }
     }
-    let mpp = Mpp::create(offers_builder().currency(USDC)).unwrap();
+    let mpp = Mpp::create(offers_builder().currencies([USDC])).unwrap();
     assert_eq!(mpp.currency(), Some(USDC));
     assert_eq!(mpp.currencies(), [USDC]);
     assert_eq!(challenge_currencies(&mpp.charge("1").unwrap()), [USDC]);
@@ -300,41 +300,24 @@ fn test_single_element_currencies_list() {
 
 #[cfg(feature = "tempo")]
 #[test]
-fn test_legacy_currency_restricts_to_one_token() {
+fn test_single_currency_list_restricts_to_one_token() {
     use crate::protocol::methods::tempo::{MODERATO_CHAIN_ID, PATH_USD, USDC};
 
-    let mainnet = Mpp::create(offers_builder().chain_id(CHAIN_ID).currency(PATH_USD)).unwrap();
+    let mainnet = Mpp::create(offers_builder().chain_id(CHAIN_ID).currencies([PATH_USD])).unwrap();
     assert_eq!(mainnet.currencies(), [PATH_USD]);
     assert_eq!(
         challenge_currencies(&mainnet.charge("1").unwrap()),
         [PATH_USD]
     );
 
-    let moderato =
-        Mpp::create(offers_builder().chain_id(MODERATO_CHAIN_ID).currency(USDC)).unwrap();
+    let moderato = Mpp::create(
+        offers_builder()
+            .chain_id(MODERATO_CHAIN_ID)
+            .currencies([USDC]),
+    )
+    .unwrap();
     assert_eq!(moderato.currencies(), [USDC]);
     assert_eq!(moderato.currency(), Some(USDC));
-}
-
-#[cfg(feature = "tempo")]
-#[test]
-fn test_currency_and_currencies_together_is_an_error() {
-    use crate::protocol::methods::tempo::{OUSD, USDC};
-
-    let err = create_error(
-        offers_builder()
-            .chain_id(CHAIN_ID)
-            .currency(USDC)
-            .currencies([OUSD]),
-    );
-    assert!(
-        err.contains("Specify either `currency` or `currencies`, not both."),
-        "{err}"
-    );
-
-    // Order of builder calls does not matter.
-    let err = create_error(offers_builder().currencies([OUSD]).currency(USDC));
-    assert!(err.contains("not both"), "{err}");
 }
 
 #[cfg(feature = "tempo")]
@@ -387,9 +370,6 @@ fn test_invalid_currency_address_is_an_error() {
             "{err}"
         );
     }
-
-    let err = create_error(offers_builder().currency("0xcustom_token_address"));
-    assert!(err.contains("Invalid Tempo currency address"), "{err}");
 }
 
 #[cfg(feature = "tempo")]
@@ -411,7 +391,7 @@ async fn test_credential_for_any_offered_currency_verifies() {
 
     for currency in [OUSD, USDC] {
         let credential = offered_credential(&challenges, currency);
-        let receipt = mpp.verify_credential(&credential).await.unwrap();
+        let receipt = mpp.broadcast_credential(&credential).await.unwrap();
         assert!(receipt.is_success(), "{currency} should verify");
 
         let receipt = mpp
@@ -444,7 +424,7 @@ async fn test_credential_for_non_offered_currency_is_rejected() {
         .unwrap();
     let credential = PaymentCredential::new(foreign.to_echo(), PaymentPayload::hash("0x01"));
 
-    let err = mpp.verify_credential(&credential).await.unwrap_err();
+    let err = mpp.broadcast_credential(&credential).await.unwrap_err();
     assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
     assert!(
         err.message.contains("credential currency"),
@@ -529,16 +509,16 @@ async fn test_expected_request_binds_external_id() {
 
 #[cfg(feature = "tempo")]
 #[tokio::test]
-async fn test_legacy_currency_rejects_other_default_offers() {
+async fn test_single_currency_rejects_other_default_offers() {
     use crate::protocol::methods::tempo::{OUSD, USDC};
 
-    let mpp = success_mpp_from(offers_builder().chain_id(CHAIN_ID).currency(USDC));
+    let mpp = success_mpp_from(offers_builder().chain_id(CHAIN_ID).currencies([USDC]));
     let ousd_offer = success_mpp_from(offers_builder().chain_id(CHAIN_ID))
         .charge("0.10")
         .unwrap();
     let credential = offered_credential(&ousd_offer, OUSD);
 
-    let err = mpp.verify_credential(&credential).await.unwrap_err();
+    let err = mpp.broadcast_credential(&credential).await.unwrap_err();
     assert!(
         err.message.contains("credential currency"),
         "{}",
@@ -546,7 +526,7 @@ async fn test_legacy_currency_rejects_other_default_offers() {
     );
 
     let usdc = offered_credential(&mpp.charge("0.10").unwrap(), USDC);
-    assert!(mpp.verify_credential(&usdc).await.is_ok());
+    assert!(mpp.broadcast_credential(&usdc).await.is_ok());
 }
 
 #[cfg(feature = "tempo")]
@@ -573,7 +553,7 @@ async fn test_per_request_currency_override_still_works() {
     let request: ChargeRequest = challenge.request.decode().unwrap();
     assert_eq!(request.currency, USDC);
     let credential = PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0x01"));
-    assert!(mpp.verify_credential(&credential).await.is_ok());
+    assert!(mpp.broadcast_credential(&credential).await.is_ok());
 
     // Unbound handlers accept whatever currency the request names, as before.
     let unbound = Mpp::new(TempoSuccessMethod, "MPP Payment", TEST_SECRET);
@@ -583,7 +563,7 @@ async fn test_per_request_currency_override_still_works() {
         .charge_challenge("100000", OUSD, TEST_RECIPIENT)
         .unwrap();
     let credential = PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0x01"));
-    assert!(unbound.verify_credential(&credential).await.is_ok());
+    assert!(unbound.broadcast_credential(&credential).await.is_ok());
     assert!(unbound.charge("1").is_err());
 }
 
@@ -613,11 +593,11 @@ async fn test_charges_with_body_bind_every_offer() {
             Some(digest.as_str())
         );
         assert!(mpp
-            .verify_credential_with_body(&credential, body)
+            .broadcast_credential_with_body(&credential, body)
             .await
             .is_ok());
         assert!(mpp
-            .verify_credential_with_body(&credential, b"tampered")
+            .broadcast_credential_with_body(&credential, b"tampered")
             .await
             .is_err());
     }
