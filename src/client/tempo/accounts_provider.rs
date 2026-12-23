@@ -1809,12 +1809,14 @@ mod tests {
     #[test]
     fn selects_the_preferred_charge_currency() {
         let (provider, path, _) = provider();
-        let preferred_currency = Address::repeat_byte(0x33);
+        let preferred_currency: Address = "0x20c0000000000000000000000000000000000033"
+            .parse()
+            .unwrap();
         let first = challenge_with_currency(
             "first",
             "1",
             false,
-            Address::repeat_byte(0x22).to_string().as_str(),
+            "0x20c0000000000000000000000000000000000022",
         );
         let preferred = challenge_with_currency(
             "preferred",
@@ -1848,7 +1850,9 @@ mod tests {
     #[test]
     fn prefers_mach_funded_sessions_then_machine_token_charges() {
         let (provider, path, _) = provider();
-        let usdc = Address::repeat_byte(0x44);
+        let usdc: Address = "0x20c0000000000000000000000000000000000044"
+            .parse()
+            .unwrap();
         let mach = crate::protocol::methods::tempo::machine_token::MACH;
         let usdc_session = offer("usdc-session", "session", usdc, false);
         let mach_session = offer("mach-session", "session", mach, false);

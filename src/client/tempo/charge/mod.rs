@@ -320,12 +320,46 @@ pub(crate) fn can_pay_offer(challenge: &PaymentChallenge) -> bool {
     let Ok(charge) = challenge.request.decode::<ChargeRequest>() else {
         return true;
     };
+    if !is_payable_currency(&charge) {
+        return false;
+    }
     if charge.amount_u256().map_or(true, |amount| amount.is_zero())
         || !(sets_server_memo(&charge) || is_fee_sponsored(&charge))
     {
         return true;
     }
     resolve_push_mode(&charge).is_ok_and(|push| ensure_hash_payable(&charge, push).is_ok())
+}
+
+/// Whether a charge's currency is one a client may pay, as mppx's
+/// `isPayableCurrency`. A paid charge calls its currency to transfer it, at
+/// the payer's gas cost unless sponsored, so only a TIP-20 token (an address
+/// starting with `0x20c0` and ten zero bytes), whose transfer cost the
+/// protocol fixes, may be that call target, as the Tempo charge spec
+/// requires. A zero-amount proof calls nothing. The amount is compared as
+/// text, so an oversized one is not parsed.
+pub(crate) fn is_payable_currency(charge: &ChargeRequest) -> bool {
+    if charge.amount.bytes().all(|byte| byte == b'0') {
+        return true;
+    }
+    let currency = charge.currency.as_bytes();
+    currency.len() == 42
+        && currency[..2].eq_ignore_ascii_case(b"0x")
+        && currency[2..26].eq_ignore_ascii_case(b"20c000000000000000000000")
+        && currency[26..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Why [`is_payable_currency`] refuses `currency`, naming only its start, as
+/// mppx does.
+pub(crate) fn unpayable_currency_reason(currency: &str) -> String {
+    let printable = |c: char| if (' '..='~').contains(&c) { c } else { '?' };
+    let mut shown: String = currency.chars().take(63).map(printable).collect();
+    if currency.chars().nth(66).is_some() {
+        shown.push_str("...");
+    } else {
+        shown.extend(currency.chars().skip(63).map(printable));
+    }
+    format!("Tempo charge currency is not a TIP-20 token address: {shown}")
 }
 
 /// Resolve the transaction's `validBefore`: the requested timestamp, or
@@ -499,6 +533,12 @@ impl TempoCharge {
         challenge.validate_for_charge("tempo")?;
 
         let charge_req: ChargeRequest = challenge.request.decode()?;
+        if !is_payable_currency(&charge_req) {
+            return Err(MppError::InvalidChallenge {
+                id: Some(challenge.id.clone()),
+                reason: Some(unpayable_currency_reason(&charge_req.currency)),
+            });
+        }
         let details = charge_req.tempo_method_details()?;
 
         let recipient = charge_req.recipient_address()?;
@@ -2367,6 +2407,49 @@ mod tests {
                     "amount {amount}, supportedModes {supported_modes}"
                 );
             }
+        }
+    }
+
+    /// As mppx does, only a TIP-20 currency is paid: another one is refused
+    /// before signing and skipped as an offer, unless the charge is a
+    /// zero-amount proof.
+    #[test]
+    fn test_charge_currency_must_be_a_tip20_token() {
+        use serde_json::json;
+
+        let challenge = |amount: &str, currency: &str| {
+            let request = Base64UrlJson::from_value(&json!({
+                "amount": amount,
+                "currency": currency,
+                "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+                "methodDetails": { "chainId": 42431 },
+            }))
+            .unwrap();
+            PaymentChallenge::new("test-id", "api.example.com", "tempo", "charge", request)
+        };
+        for currency in [
+            "0x1111111111111111111111111111111111111111",
+            "0x20c0000000000000000000010000000000000000",
+            "0x20c00000000000000000000000000000000000",
+        ] {
+            let paid = challenge("500000", currency);
+            assert!(!can_pay_offer(&paid), "{currency}");
+            assert!(
+                matches!(
+                    TempoCharge::from_challenge(&paid),
+                    Err(MppError::InvalidChallenge { .. })
+                ),
+                "{currency}"
+            );
+            assert!(can_pay_offer(&challenge("0", currency)), "{currency}");
+        }
+        for currency in [
+            "0x20c0000000000000000000003333333333333333",
+            "0x20C000000000000000000000ABCDEFABCDEF0123",
+        ] {
+            let paid = challenge("500000", currency);
+            assert!(can_pay_offer(&paid), "{currency}");
+            assert!(TempoCharge::from_challenge(&paid).is_ok(), "{currency}");
         }
     }
 
