@@ -337,16 +337,20 @@ pub(crate) fn can_pay_offer(challenge: &PaymentChallenge) -> bool {
 /// starting with `0x20c0` and ten zero bytes), whose transfer cost the
 /// protocol fixes, may be that call target, as the Tempo charge spec
 /// requires. A zero-amount proof calls nothing. The amount is compared as
-/// text, so an oversized one is not parsed.
+/// text, so an oversized one is not parsed. The `0x` prefix is optional: this
+/// SDK's server accepts and sends a currency without it.
 pub(crate) fn is_payable_currency(charge: &ChargeRequest) -> bool {
     if charge.amount.bytes().all(|byte| byte == b'0') {
         return true;
     }
     let currency = charge.currency.as_bytes();
-    currency.len() == 42
-        && currency[..2].eq_ignore_ascii_case(b"0x")
-        && currency[2..26].eq_ignore_ascii_case(b"20c000000000000000000000")
-        && currency[26..].iter().all(u8::is_ascii_hexdigit)
+    let digits = match currency {
+        [b'0', b'x' | b'X', digits @ ..] => digits,
+        _ => currency,
+    };
+    digits.len() == 40
+        && digits[..24].eq_ignore_ascii_case(b"20c000000000000000000000")
+        && digits[24..].iter().all(u8::is_ascii_hexdigit)
 }
 
 /// Why [`is_payable_currency`] refuses `currency`, naming only its start, as
@@ -2431,6 +2435,8 @@ mod tests {
             "0x1111111111111111111111111111111111111111",
             "0x20c0000000000000000000010000000000000000",
             "0x20c00000000000000000000000000000000000",
+            "1111111111111111111111111111111111111111",
+            "20c000000000000000000000333333333333333333",
         ] {
             let paid = challenge("500000", currency);
             assert!(!can_pay_offer(&paid), "{currency}");
@@ -2446,6 +2452,7 @@ mod tests {
         for currency in [
             "0x20c0000000000000000000003333333333333333",
             "0x20C000000000000000000000ABCDEFABCDEF0123",
+            "20c0000000000000000000003333333333333333",
         ] {
             let paid = challenge("500000", currency);
             assert!(can_pay_offer(&paid), "{currency}");
