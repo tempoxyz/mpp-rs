@@ -628,6 +628,18 @@ impl TempoProvider {
     /// Reject a challenge whose currency or amount violates the client policy.
     /// Runs during challenge selection and again before any RPC or signing work.
     fn check_policy(&self, challenge: &PaymentChallenge) -> Result<(), MppError> {
+        // Only a TIP-20 currency may be paid, as the Tempo charge spec requires.
+        if let Ok(request) = challenge
+            .request
+            .decode::<crate::protocol::intents::ChargeRequest>()
+        {
+            if !super::charge::is_payable_currency(&request) {
+                return Err(MppError::InvalidChallenge {
+                    id: Some(challenge.id.clone()),
+                    reason: Some(super::charge::unpayable_currency_reason(&request.currency)),
+                });
+            }
+        }
         if let Some(allowed) = &self.allowed_chain_ids {
             use crate::protocol::methods::tempo::charge::TempoChargeExt;
             let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
@@ -2011,6 +2023,46 @@ mod tests {
             none.rejection_reason(&policy_challenge("any", "1", OUSD))
                 .unwrap(),
             format!("currency {OUSD} (OUSD) is not one of the client's currencies: none")
+        );
+    }
+
+    /// As mppx does, a paid charge whose currency is not a TIP-20 token
+    /// address is skipped during selection and refused before any RPC
+    /// request, while a zero-amount proof in any currency is not.
+    #[tokio::test]
+    async fn test_non_tip20_currency_is_not_paid() {
+        const NON_TIP20: &str = "0x1111111111111111111111111111111111111111";
+        // Nothing listens there, so a payment that reached the RPC would fail otherwise.
+        let provider = policy_provider("http://127.0.0.1:9");
+        let offer = policy_challenge("offer-0", "500000", NON_TIP20);
+        let tip20 = policy_challenge("offer-1", "500000", POLICY_CURRENCY);
+
+        assert_eq!(
+            provider.select_challenge(&[&offer, &tip20]).unwrap().id,
+            "offer-1"
+        );
+        let reason = format!("Tempo charge currency is not a TIP-20 token address: {NON_TIP20}");
+        assert_eq!(provider.rejection_reason(&offer).unwrap(), reason);
+        match provider.pay(&offer).await.unwrap_err() {
+            MppError::InvalidChallenge {
+                reason: Some(got), ..
+            } => assert_eq!(got, reason),
+            error => panic!("{error}"),
+        }
+
+        let upper = policy_challenge("upper", "1", "0x20C0000000000000000000003333333333333333");
+        assert!(provider.check_policy(&upper).is_ok());
+        let proof = policy_challenge("proof", "0", NON_TIP20);
+        assert!(provider.check_policy(&proof).is_ok());
+        assert!(super::super::charge::can_pay_offer(&proof));
+
+        let long = policy_challenge("long", "1", &format!("0x{}", "1".repeat(1_000)));
+        assert_eq!(
+            provider.rejection_reason(&long).unwrap(),
+            format!(
+                "Tempo charge currency is not a TIP-20 token address: 0x{}...",
+                "1".repeat(61)
+            )
         );
     }
 

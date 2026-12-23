@@ -1252,7 +1252,9 @@ fn test_stock_client_server_memo_transaction_meets_the_verifier() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
     let method = ChargeMethod::new(provider);
-    let currency = Address::repeat_byte(0x20);
+    let currency: Address = "0x20c0000000000000000000000000000000000020"
+        .parse()
+        .unwrap();
     let recipient = Address::repeat_byte(0x33);
     let server_memo = alloy::hex::encode_prefixed([0xab; 32]);
     for (sponsored, digest, should_accept) in [
