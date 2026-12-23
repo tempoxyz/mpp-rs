@@ -253,6 +253,69 @@ async fn test_cosign_sponsors_key_authorization() {
         .expect("key authorization is sponsored");
 }
 
+/// As mppx does, the larger default gas allowance for installing an access
+/// key keeps the default fee budget per unit of gas, so the mainnet Tempo ID
+/// key install (9,742,696 gas signed by the client) is sponsored at 24 gwei,
+/// while an explicit `max_total_fee` still binds.
+#[tokio::test]
+async fn test_cosign_scales_the_fee_budget_with_the_key_authorization_gas() {
+    use alloy::signers::SignerSync;
+    use tempo_alloy::primitives::transaction::PrimitiveSignature;
+
+    let tempo_id =
+        crate::protocol::methods::tempo::tempo_id_key_authorization(Address::repeat_byte(0xde));
+    let policy = FeePayerPolicy::resolve(CHAIN_ID, None);
+    let cosign = |overrides: Option<FeePayerPolicyOverride>, gas_limit: u64, max_fee_per_gas| {
+        let (method, client_signer, fee_token) = make_cosign_method(overrides);
+        let signature = client_signer
+            .sign_hash_sync(&tempo_id.signature_hash())
+            .unwrap();
+        let mut tx = make_fee_payer_tx(60);
+        tx.gas_limit = gas_limit;
+        tx.max_fee_per_gas = max_fee_per_gas;
+        tx.key_authorization = Some(
+            tempo_id
+                .clone()
+                .into_signed(PrimitiveSignature::Secp256k1(signature)),
+        );
+        let encoded = sign_and_encode_0x78(tx, &client_signer);
+        async move {
+            method
+                .cosign_fee_payer_transaction(
+                    &encoded,
+                    method.fee_payer_signer.as_deref().unwrap(),
+                    fee_token,
+                )
+                .await
+        }
+    };
+
+    // 11,598,100 gas keeps 0.05 USD per 2,000,000 gas.
+    let budget = policy.max_total_fee * 11_598_100 / u128::from(policy.max_gas);
+    assert_eq!(budget, 289_952_500_000_000_000);
+    cosign(None, 9_742_696, 24_000_000_000)
+        .await
+        .expect("the Tempo ID key install is sponsored");
+    let per_gas = budget / 11_598_100;
+    cosign(None, 11_598_100, per_gas)
+        .await
+        .expect("the whole budget is sponsored");
+    let err = cosign(None, 11_598_100, per_gas + 1)
+        .await
+        .expect_err("a fee above the budget is refused");
+    assert!(err.to_string().contains("Total fee"), "got: {err}");
+
+    // An explicit fee budget is not scaled.
+    let overrides = FeePayerPolicyOverride {
+        max_total_fee: Some(policy.max_total_fee),
+        ..Default::default()
+    };
+    let err = cosign(Some(overrides), 9_742_696, 24_000_000_000)
+        .await
+        .expect_err("an explicit max_total_fee binds");
+    assert!(err.to_string().contains("Total fee"), "got: {err}");
+}
+
 /// cosign_fee_payer_transaction rejects txs with expired valid_before.
 #[tokio::test]
 async fn test_cosign_rejects_expired_valid_before() {

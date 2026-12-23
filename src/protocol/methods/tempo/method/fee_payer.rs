@@ -93,6 +93,8 @@ impl FeePayerPolicy {
     /// when the transaction carries `key_authorization` and the overrides set
     /// no `max_gas`, as mppx does: the default plus the gas the node charges
     /// to store the key, its limits and its call scopes, up to 20,000,000.
+    /// Unless the overrides set `max_total_fee`, that larger gas default
+    /// keeps the default fee budget per unit of gas, as mppx does.
     pub(super) fn resolve_for_transaction(
         chain_id: u64,
         overrides: Option<&FeePayerPolicyOverride>,
@@ -101,10 +103,17 @@ impl FeePayerPolicy {
         let mut policy = Self::resolve(chain_id, overrides);
         if let Some(key_authorization) = key_authorization {
             if overrides.and_then(|o| o.max_gas).is_none() {
+                let base_max_gas = policy.max_gas;
                 policy.max_gas =
                     crate::protocol::methods::tempo::fee_payer_key_authorization_max_gas(
                         key_authorization,
                     );
+                if overrides.and_then(|o| o.max_total_fee).is_none() {
+                    policy.max_total_fee = policy
+                        .max_total_fee
+                        .saturating_mul(u128::from(policy.max_gas))
+                        / u128::from(base_max_gas.max(1));
+                }
             }
         }
         policy
