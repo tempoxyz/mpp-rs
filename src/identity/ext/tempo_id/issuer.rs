@@ -201,7 +201,7 @@ impl fmt::Debug for TempoIdIssuer {
 /// Every attestation carries the user ID as `uid`, so a server can tell that
 /// attestations of several types name one user, and the app that exchanged
 /// the token as `azp`. The access token is checked as
-/// [`server::create`] checks it, including its DPoP proof, which the client
+/// [`server::try_create`] checks it, including its DPoP proof, which the client
 /// signs for this issuer's attest endpoint.
 ///
 /// [`handle`](TempoIdIssuer::handle) answers, relative to `url`:
@@ -310,7 +310,8 @@ pub fn create(config: IssuerConfig) -> Result<TempoIdIssuer, IdentityError> {
 
     Ok(TempoIdIssuer {
         attestation,
-        tempo_id: server::create(server_config),
+        tempo_id: server::try_create(server_config)
+            .map_err(|err| IdentityError::InvalidConfig(format!("token audience: {err}")))?,
         types: config.types,
         attest_path,
         audiences,

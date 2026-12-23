@@ -753,6 +753,7 @@ impl<S> Mpp<crate::protocol::methods::stripe::method::ChargeMethod, S> {
             network_id: self.method.network_id().to_string(),
             payment_method_types: self.method.payment_method_types().to_vec(),
             metadata: options.metadata.cloned(),
+            livemode: self.method.livemode(),
         };
 
         let request = ChargeRequest {

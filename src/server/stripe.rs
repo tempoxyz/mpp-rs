@@ -60,6 +60,7 @@ pub struct StripeBuilder {
     pub(crate) stripe_api_base: Option<String>,
     pub(crate) requires_auth: bool,
     pub(crate) connect: Option<Connect>,
+    pub(crate) livemode: Option<bool>,
     pub(crate) store: Option<Arc<dyn AtomicStore>>,
 }
 
@@ -118,6 +119,14 @@ impl StripeBuilder {
     /// remains available for application authentication.
     pub fn requires_auth(mut self, enabled: bool) -> Self {
         self.requires_auth = enabled;
+        self
+    }
+
+    /// Say in every Challenge whether the Stripe account is in live (`true`)
+    /// or test (`false`) mode (`methodDetails.livemode`), as mppx's
+    /// `livemode` option does (default: unset, so Challenges omit it).
+    pub fn livemode(mut self, livemode: bool) -> Self {
+        self.livemode = Some(livemode);
         self
     }
 
@@ -200,6 +209,7 @@ pub fn stripe(config: StripeConfig<'_>) -> StripeBuilder {
         stripe_api_base: None,
         requires_auth: false,
         connect: None,
+        livemode: None,
         store: None,
     }
 }

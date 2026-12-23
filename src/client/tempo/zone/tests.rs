@@ -2980,6 +2980,25 @@ async fn test_refuses_an_expired_challenge_before_paying() {
     assert!(zone_calls.lock().unwrap().is_empty());
 }
 
+/// As mppx does, a withdrawal whose Credential would be too large for a
+/// server to read is never sent.
+#[tokio::test]
+async fn test_refuses_a_challenge_whose_credential_would_be_too_large_before_paying() {
+    let (zone_url, zone_calls) = unused_zone_rpc().await;
+    let (provider, _) =
+        provider_with_zone(TempoZone::new(zone_url, MODERATO_ZONE_3).unwrap()).await;
+    let mut challenge = challenge_with(json!({}), expires_in(600));
+    challenge.description = Some("x".repeat(70 * 1024));
+    let error = provider.pay(&challenge).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("would be too large to send, so it was not paid"),
+        "{error}"
+    );
+    assert!(zone_calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn test_opaque_origin_never_resumes_a_withdrawal() {
     let (provider, sent, logs) = resumable_provider().await;

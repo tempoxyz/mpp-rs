@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.29.0 (2026-12-22)
+
+### Minor Changes
+
+- Added `livemode` to Stripe charge Challenges (`methodDetails.livemode`), set with `StripeBuilder::livemode` or `ChargeMethod::with_livemode`, and `StripeProvider::with_livemode` on the client, which refuses a Challenge for the other mode before calling `create_token`, as mppx does. `StripeMethodDetails` and `CreateTokenParams` gain a public `livemode` field, so struct literals of either must now set it (`None` when unknown). (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+- Added `tempo_id::server::try_create`, which refuses a config without an API-specific `audience` (none, Tempo ID's origin or its userinfo endpoint), and deprecated `tempo_id::server::create`, which now panics on such a config, as mppx requires the audience. Fixed the proxy matching a path segment that still held a percent escape once decoded, such as `%2573`. (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+
+### Patch Changes
+
+- Fixed `LimitedProvider` paying a later offer when `max_payment` refused the first one: it now selects as the wrapped provider would and refuses that offer, as mppx does. (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+- Changed automatic session payments over HTTP and MCP to return a `402` that answers a session Credential with a new Challenge instead of paying it. (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+
+## 0.28.0 (2026-12-22)
+
+### Minor Changes
+
+- Added a stable `code` to payment problems, as mppx does: `MppError::code` and `CredentialError::code` return it (`verification_failed`, `session.insufficient_balance`, `credential_replayed`), servers send it as the Problem Details `code` member, and `error::code` reads it from an error's source chain instead of matching messages. Added `PaymentErrorDetails::code`, `with_code` and `error::code_from_problem_type`; code that builds `PaymentErrorDetails` with a struct literal must now set `code`. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+
+### Patch Changes
+
+- Changed `WWW-Authenticate` parsing to accept only SP and HTAB as whitespace in a `Payment` Challenge, as mppx does: CR, LF or form feed between auth-params, around `=`, or between the list comma and the `Payment` scheme now rejects the Challenge instead of being skipped as a separator. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Added stable codes to errors that are not payment problems, as mppx does: `MppError::code` returns `broadcast_outcome_unknown` for `PaymentOutcomeUnknown`, `tempo.zone_settlement_pending` for `ZoneSettlementPending`, `legacy_unicode_escaped_challenge` for a legacy-escaped challenge and `tempo.spending_limit_exceeded` for a Tempo spending limit; `PaymentSimulationError::code` and `TempoClientError::code` return theirs, and `error::code` finds them in a source chain. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed `ForwardProxy` answering a paid event stream's payment events without a limit; it now answers them in order, one at a time per stream, before reading the next frame. A `payment-need-voucher` event the server has already covered no longer sends a voucher. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed the client paying again after a 402 that answers a Payment Credential the caller attached but that can't be read (over the 64 KiB limit or not decodable): the 402 is now returned unpaid, as mppx does. The Tempo charge client also refuses a push payment or Zone withdrawal whose Credential would be too large to send, before moving any funds. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed session clients answering a refreshed voucher or close Challenge in another currency, and recovering a WebSocket session from another channel's snapshot, as mppx does. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Fixed `SpendingLimits` applying the method's limit instead of the chain's limit to a charge that spells `methodDetails.chainId` as a decimal (such as `4217.0`): it now gets the chain's limit, as mppx does. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Changed `SpendingLimits` to refuse a charge whose `methodDetails` is neither an object nor `null`, which the payment method could otherwise read differently from the checked requirement. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+- Split the Tempo session provider module into submodules by responsibility. There is no API or behavior change. (by @brendanjryan, [#904](https://github.com/tempoxyz/mpp-rs/pull/904))
+
+## 0.27.0 (2026-12-21)
+
+### Minor Changes
+
+- Changed the store interface to match mppx's: `Store::put` now takes `PutOptions` with an optional `ttl` (mppx's `ttlMs`), conflicted updates fail with the new `StoreError::UpdateConflict`, and `StoreError` is `#[non_exhaustive]`. Added `AtomicStore` with `update` and `Change`, and the `store::try_claim`/`store::release_claim` replay helpers; `SqlStore` stores TTL values as mppx's `mppx:expiring` record, as mppx does, while `FileStore` writes that record's expiry as a header before the value. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Changed `machine_token::find_route` to return `Result<Option<MachineTokenRoute>, MppError>` and fail when the machine-token balance or the route simulation cannot be read, including when the node rate-limits the read, instead of reporting no route. The Tempo client still pays with its other funding when that read fails, as mppx does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Breaking: `Store` now has only mppx's methods, `get`, `put` (with an optional TTL in `PutOptions`) and `delete`; atomic operations are on `AtomicStore`, as in mppx. Removed, with their replacements:
+- `Store::put_if_absent`, `Store::put_if_absent_with_ttl`: use `store::try_claim` (with an expiry, and an owner to release with `store::release_claim`) for replay keys, or `AtomicStoreExt::update` otherwise.
+- `Store::compare_exchange`: use `AtomicStoreExt::update` with `Change::set`, `Change::delete` or `Change::noop`.
+- `Store::put_with_ttl`: use `Store::put` with `PutOptions::with_ttl`.
+- Custom stores implement `AtomicStore::update_raw` instead. `ChargeMethod::with_store`, `TempoBuilder::store`, `ChannelStoreAdapter::new` and the Tempo ID issuer and server stores now take `Arc<dyn AtomicStore>`; `ChannelStoreAdapter` now works on `FileStore`. Charge replay protection claims keys with `try_claim`, as mppx's charge server does, and keys that earlier versions recorded with `put_if_absent` stay claimed (until their expiry, or forever without one). (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Updated `tempo-alloy` to 1.17, which reads the configurable-account key authorizations Tempo ID issues, and re-exported it as `mpp::tempo_alloy`, so you can build a `TempoAccountsWallet` for `TempoAccountsProvider` with the version mpp uses. The `tempo` feature now needs Rust 1.100, which tempo-alloy 1.17 requires. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+
+### Patch Changes
+
+- Fixed Tempo charge verification to refuse a credential of any type, including a zero-amount proof, for a request with `splits: []` or more than 10 splits, as mppx does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Added `PaymentChallenge::is_same_payment`, which says whether a freshly issued Challenge asks for the payment a payer approved, ignoring the `id`, `expires`, issuance-only `opaque` metadata (such as `_mpp_nonce`) and Tempo session snapshots, as mppx's `Challenge.isSamePayment` does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Added `with_prepare_broadcast` and `with_simulate_before_broadcast` to the Tempo `ChargeMethod`, as mppx's `prepareBroadcast` and `simulateBeforeBroadcast`, to receive a `transaction` Credential's exact final bytes before broadcast and to skip pre-broadcast simulations of payer-funded transactions (sponsored transactions always simulate). A reverted receipt now fails with `transaction reverted` and a `RevertedTransactionError` source. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Added prices, payment methods and retry instructions to HTTP 402 problem hints, covering every offered Challenge, as mppx does. Other 402 problems without a hint now say how to recover without paying twice, and the malformed-Credential message no longer doubles its final period. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Fixed session opens refusing a credential source when a configurable account (Tempo ID) signs the transaction or authorizes the access key that signs it. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Fixed the client paying a new Challenge when a `402` answered a `HEAD` request that carried a Credential, as mppx does: that `402` has no body to say the Credential was a replay, so it is returned unless it offers the same Challenge again, which gets the same Credential resent. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Added `StripeProvider::with_spt` for wallets that already hold a Shared Payment Token, and the Stripe provider now rejects an empty SPT, as mppx does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Fixed the default fee-sponsor gas cap for transactions that install an access key: it is now 2,000,000 gas plus what the node charges to store the key's limits and call scopes, at least 8,000,000 and at most 20,000,000, instead of a fixed 8,000,000 that refused the measured Tempo ID key, as mppx does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Added optional `response_headers` and `challenge` hooks to identity `PaymentCheck`, as mppx does: the Axum extractors add the headers `challenge` returns for the 402's Payment Challenges to every 402 of the route, even without identity requirements, and refuse a header the check does not list in `response_headers`. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Fixed Tempo charge verification rejecting zero-amount proofs signed by an access key the chain has not registered yet. A TIP-1165 pre-authorized proof signature now verifies through the key authorization it carries, as mppx does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Fixed session opens accepting a credential source from an access key whose authorization installs it on another account. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Added `hidden`, `parameters` and `offers` to proxy `RouteDocs`, to leave a route out of `/openapi.json`, emit its OpenAPI parameters, and advertise discovery offers (such as amount-less offers) for a route whose price depends on the request, as mppx does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Changed Tempo charge verification of an unsponsored transaction Credential to check other Challenges' memos as a hash Credential is checked: a matched transfer without this Challenge's memo is rejected before broadcasting when the transaction also pays another Challenge, and for both a transfer of zero no longer counts as paying one. Fixed split matching for such a Credential to take the transfer carrying this Challenge's memo regardless of transfer order. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Changed Stripe charge failures to report a `StripeChargeError` source with a stable `stripe.*` code and whether Stripe may have charged, and to answer refusals with a fixed detail instead of Stripe's message, as mppx does. A charge that may have gone through is now answered as an internal error instead of a fresh Challenge, so the client does not pay again. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+- Changed the Stripe charge server to reject a Credential whose PaymentIntent is still being processed or was already answered for the same idempotency key (a Stripe idempotency conflict or replayed error) with an `invalid-challenge` problem instead of `verification-failed`, so clients stop retrying it, as mppx does. (by @mablr, [#882](https://github.com/tempoxyz/mpp-rs/pull/882))
+
 ## 0.26.1 (2026-12-16)
 
 ### Patch Changes

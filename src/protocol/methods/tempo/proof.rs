@@ -138,9 +138,10 @@ pub fn verify_proof(
     };
 
     if let TempoSignature::Primitive(signature) = &signature {
-        signature
-            .recover_signer(&signing_hash(account, chain_id, challenge_id, realm))
-            .is_ok_and(|recovered| recovered == expected_signer)
+        is_primitive_signature_type(signature.signature_type())
+            && signature
+                .recover_signer(&signing_hash(account, chain_id, challenge_id, realm))
+                .is_ok_and(|recovered| recovered == expected_signer)
     } else {
         // Non-primitive envelopes require a separate on-chain authorization check.
         false
@@ -161,6 +162,9 @@ pub fn recover_proof_signer(
     let signature = parse_signature(signature_hex)?;
     let hash = signing_hash(account, chain_id, challenge_id, realm);
     let recovered = if let TempoSignature::Primitive(signature) = &signature {
+        if !is_primitive_signature_type(signature.signature_type()) {
+            return Err(MppError::invalid_payload("unsupported proof signature"));
+        }
         signature.recover_signer(&hash)
     } else if let TempoSignature::Keychain(signature) = &signature {
         // The envelope must act for the account the proof names; otherwise an
@@ -180,12 +184,13 @@ pub fn recover_proof_signer(
     recovered.map_err(|_| MppError::invalid_payload("proof signature recovery failed"))
 }
 
-/// Whether a Keychain envelope's inner signature is a primitive one (secp256k1,
-/// P256 or WebAuthn). From T14 it can also be a configurable account approval,
-/// whose `key_id` verifies the owner quorum only against the config it
-/// carries, so it does not authenticate the access key it names. Comparing
-/// types rather than matching variants compiles against tempo-primitives 1.11,
-/// which has no configurable account variant.
+/// Whether a signature type is one mpp accepts as a primitive signature:
+/// secp256k1, P256 or WebAuthn. A Keychain envelope's inner signature can also
+/// be a configurable account approval from T14, whose `key_id` verifies the
+/// owner quorum only against the config it carries, so it does not
+/// authenticate the access key it names. SLH-DSA-128s and ML-DSA-65 are
+/// excluded too: Tempo accepts them only from T15, which mainnet and Moderato
+/// do not schedule.
 #[cfg(feature = "evm")]
 pub(crate) fn is_primitive_signature_type(
     signature_type: tempo_alloy::primitives::transaction::SignatureType,
@@ -580,5 +585,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered, access.address());
+    }
+
+    #[test]
+    fn test_rejects_post_quantum_proofs_before_t15() {
+        use tempo_alloy::primitives::crypto::post_quantum_test_utils;
+        use tempo_alloy::primitives::transaction::SignatureType;
+
+        // SLH-DSA fails the same check, but signing with it takes over a minute in a debug build.
+        let signature_type = SignatureType::MlDsa65;
+        let account = post_quantum_test_utils::address(signature_type, 1);
+        let hash = signing_hash(
+            account,
+            FIXTURE_CHAIN_ID,
+            FIXTURE_CHALLENGE_ID,
+            FIXTURE_REALM,
+        );
+        let signature = post_quantum_test_utils::sign(signature_type, 1, &hash);
+        // The signature is valid; only its type keeps the proof from being accepted.
+        assert_eq!(signature.recover_signer(&hash).unwrap(), account);
+        let proof = alloy::hex::encode_prefixed(TempoSignature::Primitive(signature).to_bytes());
+
+        assert!(!verify_proof(
+            account,
+            FIXTURE_CHAIN_ID,
+            FIXTURE_CHALLENGE_ID,
+            FIXTURE_REALM,
+            &proof,
+            account,
+        ));
+        assert!(recover_proof_signer(
+            account,
+            FIXTURE_CHAIN_ID,
+            FIXTURE_CHALLENGE_ID,
+            FIXTURE_REALM,
+            &proof,
+        )
+        .is_err());
     }
 }

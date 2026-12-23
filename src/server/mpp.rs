@@ -835,6 +835,9 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
         if let Some(api_base) = builder.stripe_api_base {
             method = method.with_api_base(api_base);
         }
+        if let Some(livemode) = builder.livemode {
+            method = method.with_livemode(livemode);
+        }
         let method = method
             .with_connect_config(builder.connect)
             .with_store_config(builder.store);

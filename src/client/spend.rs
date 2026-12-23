@@ -155,9 +155,12 @@ impl Requirement {
         {
             return Err(refuse("only charge payments can be checked"));
         }
+        // Read the request as the provider that pays it decodes it: from its
+        // JCS form, so a respelled number (`4217.0` for `4217`) names the
+        // same chain here as it does there.
         let request: serde_json::Value = challenge
             .request
-            .decode_value()
+            .decode()
             .map_err(|_| refuse("request is not valid JSON"))?;
         let field = |name: &str| request.get(name).and_then(serde_json::Value::as_str);
         let amount = field("amount")
@@ -166,7 +169,14 @@ impl Requirement {
         let asset = field("currency")
             .ok_or_else(|| refuse("request has no currency"))?
             .to_string();
-        let details = request.get("methodDetails");
+        let details = request
+            .get("methodDetails")
+            .filter(|details| !details.is_null());
+        // A method reads other shapes too (an array by position), so details
+        // this does not read as an object could pay payees it never saw.
+        if details.is_some_and(|details| !details.is_object()) {
+            return Err(refuse("request has malformed method details"));
+        }
         let detail = |name: &str| details.and_then(|details| details.get(name));
         let method = challenge.method.as_str().to_string();
         let stripe = method.eq_ignore_ascii_case(STRIPE);
@@ -344,8 +354,9 @@ impl SpendingLimits {
 /// wraps pays, so the limits hold whatever the payment method.
 ///
 /// While any limit is set, it supports, advertises and selects only `charge`
-/// offers the limits allow, refuses session vouchers (prepaid or requested
-/// in a stream), and runs `authorize` once per payment: in the pay methods,
+/// offers, refuses the selected offer when the limits do not allow it (rather
+/// than paying a later offer, as mppx does), refuses session vouchers
+/// (prepaid or requested in a stream), and runs `authorize` once per payment: in the pay methods,
 /// not in preparation. When it pays, `max_payment` and `authorize` count the
 /// fee the wrapped provider quotes on top of the amount
 /// ([`PaymentProvider::payment_fee`], such as a Zone withdrawal fee), and the
@@ -524,8 +535,11 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         if self.limits.is_empty() {
             return self.inner.select_challenge(challenges);
         }
-        // Only offers the limits allow, in the order given, so the wrapped
-        // provider ranks the eligible ones as it would.
+        // Only unexpired offers the limits can read, in the order given, so
+        // the wrapped provider ranks them as it would. `max_payment` is not
+        // a filter: the selected offer is checked when it is prepared and
+        // paid, and refused there rather than paying a later offer, as mppx
+        // does.
         let mut requirements = Vec::new();
         let eligible = challenges
             .iter()
@@ -533,6 +547,9 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
             .filter(|&challenge| {
                 if self.inner.resumes_payment(challenge) {
                     return true;
+                }
+                if challenge.is_expired() {
+                    return false;
                 }
                 // The flow selects the prepared Challenge again: reuse its
                 // normalization rather than decoding its request a second time.
@@ -543,11 +560,8 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
                         Err(_) => return false,
                     },
                 };
-                let allowed = self.limits.check_bounds(challenge, &requirement).is_ok();
-                if allowed {
-                    requirements.push((challenge, requirement));
-                }
-                allowed
+                requirements.push((challenge, requirement));
+                true
             })
             .collect::<Vec<_>>();
         if eligible.is_empty() {
@@ -863,6 +877,27 @@ mod tests {
     }
 
     #[test]
+    fn requirement_reads_the_chain_id_as_the_provider_decodes_it() {
+        // `4217.0` is the number the Challenge ID binds (its JCS form is
+        // `4217`), and the Tempo provider pays on chain 4217.
+        let token = "0x20c000000000000000000000b9537d11c60e8b50";
+        let mut respelled = charge("5000", token, "0xPayee");
+        respelled.request = Base64UrlJson::from_raw(crate::protocol::core::base64url_encode(
+            format!(
+                r#"{{"amount":"5000","currency":"{token}","methodDetails":{{"chainId":4217.0}},"recipient":"0xPayee"}}"#
+            )
+            .as_bytes(),
+        ));
+        let requirement = Requirement::from_challenge(&respelled).unwrap();
+        assert_eq!(requirement.network, "eip155:4217");
+        let limits = SpendingLimits::new().max_payment([
+            AssetLimit::new("tempo", token, 10_000),
+            AssetLimit::new("eip155:4217", token, 1000),
+        ]);
+        assert!(limits.check(&respelled).is_err());
+    }
+
+    #[test]
     fn max_payment_bounds_amount_and_asset() {
         let limits = SpendingLimits::new().max_payment([AssetLimit::new("tempo", "USD", 1000)]);
         assert!(limits.check(&charge("1000", "USD", "merchant")).is_ok());
@@ -1059,8 +1094,8 @@ mod tests {
         assert_eq!(inner.paid.lock().unwrap().len(), 1);
     }
 
-    #[test]
-    fn limited_provider_offers_only_charges_its_limits_allow() {
+    #[tokio::test]
+    async fn limited_provider_selects_charges_and_refuses_the_first_over_its_limits() {
         let limited = LimitedProvider::new(
             Recording {
                 accept: Some("tempo/session, tempo/charge;q=0.5, stripe/*;q=0.2"),
@@ -1086,13 +1121,30 @@ mod tests {
         let mut second = charge("10", "USD", "merchant");
         second.id = "second".into();
         let offers = [&session, &over, &unlisted, &first, &second];
+        // The first charge is selected whatever the limits, as mppx does,
+        // and refused rather than paying a later offer the limits allow.
+        let selected = limited.select_challenge(&offers).unwrap();
+        assert!(std::ptr::eq(selected, &over));
+        let refused = limited
+            .prepare_http_payment_challenge(selected, context())
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("exceeds the limit of 1000"));
+        assert!(limited.pay(selected).await.is_err());
+        assert!(limited.inner().paid.lock().unwrap().is_empty());
+        let selected = limited
+            .select_challenge(&[&session, &unlisted, &first])
+            .unwrap();
+        assert!(std::ptr::eq(selected, &unlisted));
+        assert!(limited.pay(selected).await.is_err());
+        assert!(limited.inner().paid.lock().unwrap().is_empty());
         assert_eq!(
-            limited.select_challenge(&offers).map(|c| c.id.as_str()),
+            limited
+                .select_challenge(&[&session, &first, &over])
+                .map(|c| c.id.as_str()),
             Some("first")
         );
-        assert!(limited
-            .select_challenge(&[&session, &over, &unlisted])
-            .is_none());
+        assert!(limited.select_challenge(&[&session]).is_none());
 
         // Without limits the wrapper changes nothing.
         let open = LimitedProvider::new(
@@ -1151,14 +1203,14 @@ mod tests {
             SpendingLimits::new().max_payment([AssetLimit::new("tempo", "USD", 1000)]),
         );
         let offers = [
-            charge("5000", "USD", "merchant"),
             charge("1000", "USD", "merchant"),
+            charge("5000", "USD", "merchant"),
         ];
         NORMALIZED.with(|count| count.set(0));
         let selected = limited
             .select_challenge(&offers.iter().collect::<Vec<_>>())
             .unwrap();
-        assert_eq!(selected.id, offers[1].id);
+        assert!(std::ptr::eq(selected, &offers[0]));
         let prepared = limited
             .prepare_http_payment_challenge(selected, context())
             .await
@@ -1174,7 +1226,7 @@ mod tests {
 
         // Other terms are normalized and checked again.
         assert!(limited
-            .pay_with_context(&offers[0], context())
+            .pay_with_context(&offers[1], context())
             .await
             .is_err());
         assert_eq!(NORMALIZED.with(std::cell::Cell::get), offers.len() + 1);
@@ -1384,5 +1436,39 @@ mod tests {
         let mut expired = charge("1", "Points", "merchant");
         expired.expires = Some("2000-01-01T00:00:00Z".into());
         assert!(limits.check(&expired).is_err());
+    }
+
+    #[test]
+    fn requirement_refuses_method_details_that_are_not_an_object() {
+        let token = "0x20c000000000000000000000b9537d11c60e8b50";
+        let with_details = |details: serde_json::Value| {
+            challenge(
+                "charge",
+                serde_json::json!({
+                    "amount": "1000",
+                    "currency": token,
+                    "recipient": "0xPayee",
+                    "methodDetails": details
+                }),
+            )
+        };
+        // The Tempo provider reads an array positionally, so its fourth item
+        // would be paid as splits the requirement never saw.
+        let positional = with_details(serde_json::json!([
+            null,
+            null,
+            null,
+            [{ "amount": "300", "recipient": "0x1111111111111111111111111111111111111111" }],
+            null
+        ]));
+        assert!(Requirement::from_challenge(&positional).is_err());
+        assert!(Requirement::from_challenge(&with_details(serde_json::json!("x"))).is_err());
+        let limits = SpendingLimits::new().max_payment([AssetLimit::new("tempo", token, 1000)]);
+        assert!(limits.check(&positional).is_err());
+
+        // `null` reads as no details, as the provider reads it.
+        let none = Requirement::from_challenge(&with_details(serde_json::Value::Null)).unwrap();
+        assert_eq!(none.network, "tempo");
+        assert!(none.splits.is_empty());
     }
 }
