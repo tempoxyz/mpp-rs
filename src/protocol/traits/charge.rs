@@ -125,6 +125,11 @@ impl ChargeValidation {
 ///     credential: PaymentCredential,
 ///     request: ChargeRequest,
 /// ) -> impl IntoResponse {
+///     if method.supports_validation() {
+///         if let Err(e) = method.validate_for_broadcast(&credential, &request).await {
+///             return (StatusCode::PAYMENT_REQUIRED, e.to_string());
+///         }
+///     }
 ///     match method.broadcast(&credential, &request).await {
 ///         Ok(receipt) => (StatusCode::OK, receipt.to_header()),
 ///         Err(e) => (StatusCode::PAYMENT_REQUIRED, e.to_string()),

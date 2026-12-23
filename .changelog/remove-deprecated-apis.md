@@ -7,8 +7,8 @@ Removed the deprecated APIs and the combined `ChargeMethod::verify` hook, as mpp
 | Removed | Use |
 | --- | --- |
 | `TempoBuilder::currency(currency)` | `TempoBuilder::currencies([currency])` |
-| `Mpp::verify_credential`, `Mpp::verify_credential_with_body` | `Mpp::broadcast_credential`, `Mpp::broadcast_credential_with_body` |
-| `TempoBuilder::zone_credential_grace`, Tempo `ChargeMethod::with_zone_credential_grace` | `TempoBuilder::credential_grace`, Tempo `ChargeMethod::with_credential_grace` |
+| `Mpp::verify_credential`, `Mpp::verify_credential_with_body` | The route-bound `verify_charge` (Tempo), `stripe_verify_charge` (Stripe) or `verify_credential_with_expected_request` (`_and_body`). `broadcast_credential` (`_with_body`) keeps the old behavior of accepting any route's price |
+| `TempoBuilder::zone_credential_grace`, Tempo `ChargeMethod::with_zone_credential_grace` | `TempoBuilder::credential_grace`, Tempo `ChargeMethod::with_credential_grace`. Code that set both keeps only the `credential_grace` call, which took precedence |
 | `ChargeMethod::zone_credential_grace` (trait method) | `ChargeMethod::credential_grace` |
 | `ChargeMethod::verify` (trait method) and the `broadcast` default that called it | Implement `broadcast`, plus `validate` and `supports_validation` for a check that doesn't move funds. To verify a Credential directly, call `broadcast`, after `validate_for_broadcast` when the method's `supports_validation` returns `true` |
 | `ClientEvents::on_credential_created(h)`, `on_payment_response(h)`, `on_payment_failed(h)` | `ClientEvents::on(ClientEventKind::CredentialCreated, h)`, and likewise `PaymentResponse` and `PaymentFailed`. `h` receives the `ClientEvent` |
