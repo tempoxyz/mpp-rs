@@ -457,7 +457,9 @@ where
     /// [`DEFAULT_MAX_PAYMENT_RETRIES`](crate::client::DEFAULT_MAX_PAYMENT_RETRIES)
     /// Credentials sent. Each round selects and checks its challenge like the
     /// first. A session Credential answered with a new challenge ends the call
-    /// with that answer instead.
+    /// with that answer instead, or with
+    /// [`MppError::SessionPaymentOutcomeUnknown`] when it opens a channel and
+    /// the answer does not acknowledge the open, which is then kept.
     /// A Challenge offered again gets the same Credential resent, never a new
     /// payment. Only a payment requirement starts a round
     /// ([`ToolCaller::payment_answer_from_output`]): any other answer, one
@@ -505,7 +507,24 @@ where
                 // as in the HTTP client: paying it would authorize another
                 // voucher increment for the same call.
                 Some(previous) if previous.challenge().intent.as_str() == "session" => {
-                    previous.rollback().await?;
+                    if crate::client::flow::opens_session(previous.credential()) {
+                        // A channel open the server did not acknowledge is
+                        // left pending, as in the HTTP client: the server can
+                        // still submit it, so stop for the caller to
+                        // reconcile it.
+                        if !crate::client::flow::acknowledges_open(
+                            &challenges,
+                            previous.credential(),
+                        ) {
+                            return Err(MppError::SessionPaymentOutcomeUnknown {
+                                context: "the server did not acknowledge the channel open".into(),
+                            }
+                            .into());
+                        }
+                        previous.commit().await?;
+                    } else {
+                        previous.rollback().await?;
+                    }
                     return response.map_err(McpClientError::Transport);
                 }
                 Some(previous) => {
@@ -639,6 +658,7 @@ mod tests {
         lifecycle: Arc<Lifecycle>,
         supported: bool,
         tops_up: bool,
+        opens: bool,
     }
 
     impl TestProvider {
@@ -647,6 +667,7 @@ mod tests {
                 lifecycle: Arc::new(Lifecycle::default()),
                 supported: true,
                 tops_up: false,
+                opens: false,
             }
         }
 
@@ -672,6 +693,12 @@ mod tests {
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
             self.lifecycle.pays.fetch_add(1, Ordering::SeqCst);
+            if self.opens {
+                return Ok(PaymentCredential::new(
+                    challenge.to_echo(),
+                    json!({"action": "open", "channelId": "0xab", "cumulativeAmount": "1"}),
+                ));
+            }
             let payload = if challenge.intent.as_str() == "session" {
                 PaymentPayload::proof("voucher")
             } else {
@@ -1039,6 +1066,68 @@ mod tests {
         assert_eq!(caller.calls.lock().unwrap().len(), 2);
         assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
         assert_eq!(provider.lifecycle.rollbacks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_open_is_kept_unless_the_new_challenge_acknowledges_it() {
+        let session = |id, request: Value| TestError {
+            challenges: Some(vec![PaymentChallenge::new(
+                id,
+                "mcp.example.test",
+                "tempo",
+                "session",
+                Base64UrlJson::from_value(&request).unwrap(),
+            )]),
+            ..payment_error(true)
+        };
+        let snapshot = |accepted| {
+            json!({
+                "amount": "1",
+                "methodDetails": {
+                    "sessionSnapshot": {"channelId": "0xAB", "acceptedCumulative": accepted}
+                }
+            })
+        };
+        for (answer, acknowledged) in [
+            (json!({"amount": "1"}), false),
+            (snapshot("0"), false),
+            (snapshot("1"), true),
+        ] {
+            let caller = TestCaller::new([
+                Err(session("session-1", json!({"amount": "1"}))),
+                Err(session("session-2", answer.clone())),
+            ]);
+            let provider = TestProvider {
+                opens: true,
+                ..TestProvider::new()
+            };
+            let client = McpClient::new(caller.clone(), provider.clone(), context());
+
+            let error = client.call_tool(params()).await.unwrap_err();
+
+            assert_eq!(
+                matches!(
+                    error,
+                    McpClientError::Payment(MppError::SessionPaymentOutcomeUnknown { .. })
+                ),
+                !acknowledged,
+                "{answer}"
+            );
+            assert_eq!(caller.calls.lock().unwrap().len(), 2, "{answer}");
+            let lifecycle = &provider.lifecycle;
+            assert_eq!(lifecycle.pays.load(Ordering::SeqCst), 1, "{answer}");
+            assert_eq!(lifecycle.rollbacks.load(Ordering::SeqCst), 0, "{answer}");
+            assert_eq!(
+                lifecycle.commits.load(Ordering::SeqCst),
+                usize::from(acknowledged),
+                "{answer}"
+            );
+            assert_eq!(
+                lifecycle.abandons.load(Ordering::SeqCst),
+                usize::from(!acknowledged),
+                "{answer}"
+            );
+        }
     }
 
     #[tokio::test]

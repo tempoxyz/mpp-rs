@@ -1513,7 +1513,7 @@ fn same_credential(a: &PaymentCredential, b: &PaymentCredential) -> bool {
 }
 
 /// Whether `credential` opens a session channel.
-fn opens_session(credential: &PaymentCredential) -> bool {
+pub(crate) fn opens_session(credential: &PaymentCredential) -> bool {
     credential.challenge.intent.as_str() == "session"
         && credential.payload.get("action").and_then(|v| v.as_str()) == Some("open")
 }
@@ -1533,7 +1533,7 @@ fn same_channel(a: &PaymentCredential, b: &PaymentCredential) -> bool {
 /// Whether one of `challenges` carries a session snapshot of the channel
 /// `open` opened at its amount, which acknowledges the open, as mppx's
 /// `acknowledgesOpen` does.
-fn acknowledges_open(challenges: &[PaymentChallenge], open: &PaymentCredential) -> bool {
+pub(crate) fn acknowledges_open(challenges: &[PaymentChallenge], open: &PaymentCredential) -> bool {
     let field = |value: &serde_json::Value, name: &str| {
         value.get(name).and_then(|v| v.as_str()).map(str::to_owned)
     };
