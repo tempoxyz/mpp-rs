@@ -62,6 +62,17 @@ pub trait Exchange: Send {
         true
     }
 
+    /// Whether [`send`](Self::send) delivers the request body as given.
+    ///
+    /// Defaults to true, so a Challenge whose `digest` binds another body is
+    /// refused, as mppx does. A transport that rewrites the body (compressing,
+    /// re-encoding or signing it) returns false: its server binds the bytes it
+    /// receives, so the flow does not check `digest`, as for a streamed body
+    /// it cannot read.
+    fn sends_body_unchanged(&self) -> bool {
+        true
+    }
+
     /// Whether the last [`send`](Self::send) that failed did so before the
     /// request left, such as an identity prover refusing it, so the server
     /// cannot have seen its Credential. Defaults to false: a failed send may
@@ -354,6 +365,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // Challenge's `digest` against. `None` for a body that cannot be
         // read without sending it, which is not checked.
         let request_digest = match retry.body() {
+            _ if !exchange.sends_body_unchanged() => None,
             None => Some(crate::body_digest::compute(b"")),
             Some(body) => body.as_bytes().map(crate::body_digest::compute),
         };
@@ -498,16 +510,38 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     // cannot pay is the server's final answer.
                     // Every offer the client could pay otherwise binds
                     // another body's digest.
+                    // An expired offer counts: the body it binds is refused first.
                     let digest_refused = !challenges
                         .iter()
                         .all(|challenge| binds_request(challenge, sent))
-                        && select_supported_challenge(
-                            &challenges,
-                            ranking_accept.as_deref(),
-                            payable,
-                            |challenges| self.provider.select_challenge(challenges),
-                        )
-                        .is_ok();
+                        && matches!(
+                            select_supported_challenge(
+                                &challenges,
+                                ranking_accept.as_deref(),
+                                payable,
+                                |challenges| self.provider.select_challenge(challenges),
+                            ),
+                            Ok(_) | Err(ChallengeSelectionError::Expired(_))
+                        );
+                    // As mppx does, a channel open the server already received
+                    // is not rolled back because the new offers bind another
+                    // body: it is committed when acknowledged, and otherwise
+                    // kept for the caller to reconcile.
+                    let open = if digest_refused {
+                        previous.take_if(|(_, pending)| {
+                            pending.challenge().intent.as_str() == "session"
+                                && opens_session(pending.credential())
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((_, pending)) = open {
+                        if !acknowledges_open(&challenges, pending.credential()) {
+                            return Err(self.unacknowledged_open(pending).await);
+                        }
+                        pending.commit().await.map_err(HttpError::Payment)?;
+                        return Ok(resp);
+                    }
                     reject(previous.take()).await?;
                     if !paid_challenge_ids.is_empty() {
                         return Ok(resp);

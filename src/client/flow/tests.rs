@@ -3630,3 +3630,160 @@ async fn https_only_refuses_plain_http_outside_loopback() {
     assert!(response.is_ok());
     assert_eq!(provider.paid().len(), 1);
 }
+
+/// A session Challenge `id` binding `digest`, whose snapshot reports
+/// `accepted` for channel `0xsession` when given.
+fn session_required_with_digest(
+    id: &str,
+    digest: String,
+    accepted: Option<&str>,
+) -> axum::response::Response {
+    let details = match accepted {
+        Some(accepted) => serde_json::json!({
+            "sessionSnapshot": {"channelId": "0xSESSION", "acceptedCumulative": accepted},
+        }),
+        None => serde_json::json!({}),
+    };
+    let request =
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1000", "methodDetails": details}))
+            .unwrap();
+    let mut challenge = PaymentChallenge::new(id, "127.0.0.1", "tempo", "session", request);
+    challenge.digest = Some(digest);
+    (
+        StatusCode::PAYMENT_REQUIRED,
+        [(
+            WWW_AUTHENTICATE,
+            format_www_authenticate(&challenge).unwrap(),
+        )],
+    )
+        .into_response()
+}
+
+/// As mppx does, a channel open answered with a new session Challenge that
+/// binds another body is not rolled back: it is committed when the snapshot
+/// acknowledges it, and otherwise kept with an unknown outcome.
+#[tokio::test]
+async fn session_open_answered_with_a_digest_mismatch_is_not_dropped() {
+    let other = crate::body_digest::compute(br#"{"op":"delete"}"#);
+    for (accepted, acknowledged) in [(None, false), (Some("1000"), true)] {
+        for via in BOTH {
+            let requests = Arc::new(AtomicU32::new(0));
+            let app = Router::new().route(
+                "/paid",
+                get({
+                    let requests = requests.clone();
+                    let other = other.clone();
+                    move || async move {
+                        match requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => payment_required("session-0", "session"),
+                            _ => session_required_with_digest("next", other, accepted),
+                        }
+                    }
+                }),
+            );
+            let url = spawn_server(app).await;
+            let provider = TestProvider {
+                open: true,
+                ..Default::default()
+            };
+
+            let request = reqwest::Client::new().get(format!("{url}/paid"));
+            let result = via.send(request, &provider, ClientEvents::default()).await;
+
+            assert_eq!(provider.paid(), ["session-0"], "{via:?} {accepted:?}");
+            assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 0, "{via:?}");
+            if acknowledged {
+                let response = result.unwrap_or_else(|err| panic!("{via:?}: {err}"));
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+                assert_eq!(provider.committed.load(Ordering::SeqCst), 1, "{via:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(HttpError::Payment(
+                            MppError::SessionPaymentOutcomeUnknown { .. }
+                        ))
+                    ),
+                    "{via:?}: {result:?}"
+                );
+                assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
+            }
+        }
+    }
+}
+
+/// A sole expired offer that binds another body is refused for its digest,
+/// not reported as an unsupported method.
+#[tokio::test]
+async fn expired_challenge_binding_another_body_is_refused_for_its_digest() {
+    let request = Base64UrlJson::from_value(&serde_json::json!({"amount": "1000"})).unwrap();
+    let mut challenge = PaymentChallenge::new("expired", "127.0.0.1", "tempo", "charge", request);
+    challenge.digest = Some(crate::body_digest::compute(br#"{"op":"delete"}"#));
+    challenge.expires = Some("2020-01-01T00:00:00Z".to_owned());
+    let (url, _) = spawn_digest_server(vec![format_www_authenticate(&challenge).unwrap()]).await;
+    for via in BOTH {
+        let provider = TestProvider::default();
+        let request = reqwest::Client::new()
+            .post(format!("{url}/paid"))
+            .body(br#"{"op":"read"}"#.to_vec());
+        let result = via.send(request, &provider, ClientEvents::default()).await;
+        assert!(
+            matches!(&result, Err(HttpError::InvalidChallenge(message)) if message.contains("digest")),
+            "{via:?}: {result:?}"
+        );
+        assert!(provider.paid().is_empty(), "{via:?}");
+    }
+}
+
+/// An exchange that sends the body re-encoded: its server binds the bytes it
+/// receives, so the flow does not check `digest`.
+struct RewritesBody(reqwest::Client);
+
+impl Exchange for RewritesBody {
+    type Error = HttpError;
+
+    fn sends_body_unchanged(&self) -> bool {
+        false
+    }
+
+    async fn send(&mut self, request: reqwest::Request) -> Result<reqwest::Response, HttpError> {
+        self.0.execute(request).await.map_err(HttpError::request)
+    }
+}
+
+/// A transport that rewrites the body opts out of the digest check, while the
+/// default exchange keeps refusing the same Challenge.
+#[tokio::test]
+async fn exchange_that_rewrites_the_body_skips_the_digest_check() {
+    let other = crate::body_digest::compute(br#"{"op":"read","gzip":true}"#);
+    let (url, _) =
+        spawn_digest_server(vec![www_authenticate_with_digest("rewritten", Some(other))]).await;
+    let provider = TestProvider::default();
+    let flow = super::PaymentFlow {
+        provider: &provider,
+        policy: &AcceptPaymentPolicy::Always,
+        events: &ClientEvents::default(),
+        max_payment_retries: 1,
+        require_https: false,
+        waiting: None,
+    };
+    let build = || {
+        reqwest::Client::new()
+            .post(format!("{url}/paid"))
+            .body(br#"{"op":"read"}"#.to_vec())
+            .build()
+            .unwrap()
+    };
+
+    let mut client = reqwest::Client::new();
+    assert!(flow.run(&mut client, build(), None).await.is_err());
+    assert!(provider.paid().is_empty());
+
+    let mut exchange = RewritesBody(reqwest::Client::new());
+    let response = flow
+        .run(&mut exchange, build(), None)
+        .await
+        .unwrap_or_else(|_| panic!("expected the rewritten request to be paid"));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.paid(), ["rewritten"]);
+}

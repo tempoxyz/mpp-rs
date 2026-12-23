@@ -590,6 +590,10 @@ where
         self.inner.allows_prepaid()
     }
 
+    fn sends_body_unchanged(&self) -> bool {
+        self.inner.sends_body_unchanged()
+    }
+
     fn http_client(&self) -> Option<reqwest::Client> {
         self.inner.http_client()
     }
