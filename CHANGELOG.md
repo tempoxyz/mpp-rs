@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.29.0 (2026-12-22)
+
+### Minor Changes
+
+- Added `livemode` to Stripe charge Challenges (`methodDetails.livemode`), set with `StripeBuilder::livemode` or `ChargeMethod::with_livemode`, and `StripeProvider::with_livemode` on the client, which refuses a Challenge for the other mode before calling `create_token`, as mppx does. `StripeMethodDetails` and `CreateTokenParams` gain a public `livemode` field, so struct literals of either must now set it (`None` when unknown). (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+- Added `tempo_id::server::try_create`, which refuses a config without an API-specific `audience` (none, Tempo ID's origin or its userinfo endpoint), and deprecated `tempo_id::server::create`, which now panics on such a config, as mppx requires the audience. Fixed the proxy matching a path segment that still held a percent escape once decoded, such as `%2573`. (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+
+### Patch Changes
+
+- Fixed `LimitedProvider` paying a later offer when `max_payment` refused the first one: it now selects as the wrapped provider would and refuses that offer, as mppx does. (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+- Changed automatic session payments over HTTP and MCP to return a `402` that answers a session Credential with a new Challenge instead of paying it. (by @brendanjryan, [#906](https://github.com/tempoxyz/mpp-rs/pull/906))
+
 ## 0.28.0 (2026-12-22)
 
 ### Minor Changes
