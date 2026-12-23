@@ -62,8 +62,9 @@ pub struct RouteDocs {
     pub parameters: Vec<Value>,
     /// Discovery offers emitted in `x-payment-info` instead of the one derived
     /// from a paid endpoint, for a price that depends on the request (omit
-    /// `amount` for a price computed per request). Ignored on free routes.
-    /// Discovery is advisory: the route's 402 Challenge stays authoritative.
+    /// `amount` for a price computed per request; discovery publishes it as
+    /// `null`). Ignored on free routes. The route's 402 Challenge stays
+    /// authoritative.
     pub offers: Option<Vec<Value>>,
     /// Leaves the route out of the generated OpenAPI document. The route still
     /// serves requests.
@@ -819,7 +820,16 @@ pub fn generate_openapi(config: &ProxyConfig) -> Value {
                 );
 
                 let offers = match route.docs.offers.as_deref() {
-                    Some(offers) if !offers.is_empty() => offers.to_vec(),
+                    Some(offers) if !offers.is_empty() => offers
+                        .iter()
+                        .map(|offer| {
+                            let mut offer = offer.clone();
+                            if let Value::Object(fields) = &mut offer {
+                                fields.entry("amount").or_insert(Value::Null);
+                            }
+                            offer
+                        })
+                        .collect(),
                     _ => vec![payment_offer(p)],
                 };
                 operation.insert("x-payment-info".to_string(), json!({ "offers": offers }));
@@ -1738,9 +1748,12 @@ mod tests {
             json!([id_param])
         );
         assert_eq!(paths["/api/v1/pages"]["get"]["parameters"], json!(refs));
+        // An offer without an amount publishes it as `null`.
+        let mut published = offers.clone();
+        published[0]["amount"] = Value::Null;
         assert_eq!(
             paths["/api/v1/generate"]["post"]["x-payment-info"],
-            json!({ "offers": offers })
+            json!({ "offers": published })
         );
         assert!(paths["/api/v1/free"]["post"]
             .get("x-payment-info")
