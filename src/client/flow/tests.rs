@@ -283,6 +283,8 @@ struct TestProvider {
     settling: Arc<AtomicU32>,
     /// Pay charges with a `zone` Credential instead of a hash.
     zone: bool,
+    /// The digest the preparation hook puts on the Challenge it returns.
+    prepared_digest: Option<String>,
 }
 
 impl TestProvider {
@@ -306,7 +308,11 @@ impl PaymentProvider for TestProvider {
         _context: PaymentContext,
     ) -> Result<Option<PaymentChallenge>, MppError> {
         let first = self.prepared.fetch_add(1, Ordering::SeqCst) == 0;
-        Ok((!(first && self.refresh_first_challenge)).then(|| challenge.clone()))
+        let mut challenge = challenge.clone();
+        if let Some(digest) = &self.prepared_digest {
+            challenge.digest = Some(digest.clone());
+        }
+        Ok((!(first && self.refresh_first_challenge)).then_some(challenge))
     }
 
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
@@ -1187,6 +1193,46 @@ async fn challenge_binding_another_body_is_skipped_for_one_that_matches() {
                 .unwrap_or_else(|err| panic!("{via:?}: {err}"));
             assert_eq!(response.status(), StatusCode::OK, "{via:?}");
             assert_eq!(provider.paid(), ["matching"], "{via:?}");
+        }
+    }
+}
+
+/// A Challenge the provider's preparation hook returns is checked against
+/// the request's body like the one the server offered.
+#[tokio::test]
+async fn prepared_challenge_binding_another_body_is_never_paid() {
+    let body = br#"{"op":"read"}"#;
+    let matching = crate::body_digest::compute(body);
+    let (url, _) = spawn_digest_server(vec![www_authenticate_with_digest(
+        "offered",
+        Some(matching.clone()),
+    )])
+    .await;
+    for via in BOTH {
+        for (digest, pays) in [
+            (matching.clone(), true),
+            (crate::body_digest::compute(br#"{"op":"delete"}"#), false),
+        ] {
+            let provider = TestProvider {
+                prepared_digest: Some(digest),
+                ..TestProvider::default()
+            };
+            let request = reqwest::Client::new()
+                .post(format!("{url}/paid"))
+                .body(body.to_vec());
+            let result = via.send(request, &provider, ClientEvents::default()).await;
+            if pays {
+                assert_eq!(result.unwrap().status(), StatusCode::OK, "{via:?}");
+                assert_eq!(provider.paid(), ["offered"], "{via:?}");
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, HttpError::InvalidChallenge(message)
+                        if message == "Refusing to pay a Challenge whose digest does not match the request body."),
+                    "{via:?}: {error}"
+                );
+                assert!(provider.paid().is_empty(), "{via:?}");
+            }
         }
     }
 }

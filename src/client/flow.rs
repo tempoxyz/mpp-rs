@@ -764,6 +764,17 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     {
                         return Err(self.fail(Some(challenge), error).await);
                     }
+                    if !binds_request(&challenge, None) {
+                        return Err(self
+                            .fail(
+                                Some(challenge),
+                                HttpError::InvalidChallenge(
+                                    "Refusing to pay a Challenge whose digest does not match the request body."
+                                        .into(),
+                                ),
+                            )
+                            .await);
+                    }
                     if let Err(error) = exchange.prepare_challenge(&resp, &challenge).await {
                         return Err(self.fail(Some(challenge), error).await);
                     }
