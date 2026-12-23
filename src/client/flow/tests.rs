@@ -1232,6 +1232,77 @@ async fn session_open_answered_with_a_new_challenge_is_not_dropped() {
 /// pending and the flow stops with an unknown outcome.
 #[tokio::test]
 async fn session_open_is_not_replaced_by_a_handler_credential() {
+    // The channel the handler pays on, and the replacements rolled back.
+    for (channel, rolled_back) in [("0xother", 1), ("0xSESSION", 0)] {
+        for via in BOTH {
+            let paid_requests = Arc::new(AtomicU32::new(0));
+            let app = Router::new().route(
+                "/paid",
+                get({
+                    let paid_requests = paid_requests.clone();
+                    move |request: Request<Body>| async move {
+                        if !is_paid(&request) {
+                            return payment_required("session-0", "session");
+                        }
+                        match paid_requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => payment_required("session-0", "session"),
+                            _ => (StatusCode::OK, "paid").into_response(),
+                        }
+                    }
+                }),
+            );
+            let url = spawn_server(app).await;
+            let provider = TestProvider {
+                open: true,
+                ..Default::default()
+            };
+            let events = ClientEvents::default();
+            let rounds = Arc::new(AtomicU32::new(0));
+            let _subscription = events.on_challenge_received({
+                let rounds = rounds.clone();
+                move |ctx| {
+                    let first = rounds.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        (!first).then(|| {
+                            PaymentCredential::new(
+                                ctx.challenge.to_echo(),
+                                serde_json::json!({"action": "voucher", "channelId": channel}),
+                            )
+                        })
+                    }
+                }
+            });
+
+            let request = reqwest::Client::new().get(format!("{url}/paid"));
+            let result = via.send(request, &provider, events).await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(HttpError::Payment(
+                        MppError::SessionPaymentOutcomeUnknown { .. }
+                    ))
+                ),
+                "{via:?}: {result:?}"
+            );
+            assert_eq!(provider.paid(), ["session-0"], "{via:?}");
+            assert_eq!(paid_requests.load(Ordering::SeqCst), 1, "{via:?}");
+            // Only an unsent replacement on another channel is rolled back; the open
+            // stays pending.
+            assert_eq!(
+                provider.rolled_back.load(Ordering::SeqCst),
+                rolled_back,
+                "{via:?} {channel}"
+            );
+            assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
+        }
+    }
+}
+
+/// An open the server acknowledged is committed, not rolled back, when a
+/// `challenge.received` handler's own Credential is sent after it.
+#[tokio::test]
+async fn acknowledged_session_open_is_kept_when_a_handler_pays_next() {
     for via in BOTH {
         let paid_requests = Arc::new(AtomicU32::new(0));
         let app = Router::new().route(
@@ -1240,10 +1311,10 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
                 let paid_requests = paid_requests.clone();
                 move |request: Request<Body>| async move {
                     if !is_paid(&request) {
-                        return payment_required("session-0", "session");
+                        return session_snapshot_required("session-0", "0");
                     }
                     match paid_requests.fetch_add(1, Ordering::SeqCst) {
-                        0 => payment_required("session-0", "session"),
+                        0 => session_snapshot_required("session-0", "1000"),
                         _ => (StatusCode::OK, "paid").into_response(),
                     }
                 }
@@ -1264,7 +1335,7 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
                     (!first).then(|| {
                         PaymentCredential::new(
                             ctx.challenge.to_echo(),
-                            serde_json::json!({"action": "voucher", "channelId": "0xother"}),
+                            serde_json::json!({"action": "voucher", "channelId": "0xsession"}),
                         )
                     })
                 }
@@ -1272,22 +1343,11 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
         });
 
         let request = reqwest::Client::new().get(format!("{url}/paid"));
-        let result = via.send(request, &provider, events).await;
+        let _ = via.send(request, &provider, events).await;
 
-        assert!(
-            matches!(
-                result,
-                Err(HttpError::Payment(
-                    MppError::SessionPaymentOutcomeUnknown { .. }
-                ))
-            ),
-            "{via:?}: {result:?}"
-        );
-        assert_eq!(provider.paid(), ["session-0"], "{via:?}");
-        assert_eq!(paid_requests.load(Ordering::SeqCst), 1, "{via:?}");
-        // Only the unsent replacement is rolled back; the open stays pending.
-        assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 1, "{via:?}");
-        assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
+        assert_eq!(paid_requests.load(Ordering::SeqCst), 2, "{via:?}");
+        assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 0, "{via:?}");
+        assert!(provider.committed.load(Ordering::SeqCst) >= 1, "{via:?}");
     }
 }
 

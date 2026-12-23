@@ -663,11 +663,24 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             // As mppx does, an unacknowledged open is not
                             // replaced: the server can still submit it.
                             if open_acknowledged == Some(false) {
-                                // The replacement was never sent.
-                                let _ = replacement.rollback().await;
+                                // The replacement was never sent. One on the
+                                // open's own channel is abandoned instead:
+                                // rolling it back would forget the open.
+                                if same_channel(replacement.credential(), pending.credential()) {
+                                    drop(replacement);
+                                } else {
+                                    let _ = replacement.rollback().await;
+                                }
                                 return Err(self.unacknowledged_open(pending).await);
                             }
-                            if let Err(err) = pending.rollback().await {
+                            // An acknowledged open stands: the replacement is
+                            // a further payment.
+                            let settled = if open_acknowledged == Some(true) {
+                                pending.commit().await
+                            } else {
+                                pending.rollback().await
+                            };
+                            if let Err(err) = settled {
                                 // The replacement was never sent. Its own
                                 // failed rollback is dropped as abandoned.
                                 let _ = replacement.rollback().await;
@@ -1503,6 +1516,18 @@ fn same_credential(a: &PaymentCredential, b: &PaymentCredential) -> bool {
 fn opens_session(credential: &PaymentCredential) -> bool {
     credential.challenge.intent.as_str() == "session"
         && credential.payload.get("action").and_then(|v| v.as_str()) == Some("open")
+}
+
+/// Whether two session Credentials name the same channel.
+fn same_channel(a: &PaymentCredential, b: &PaymentCredential) -> bool {
+    let id = |credential: &PaymentCredential| {
+        credential
+            .payload
+            .get("channelId")
+            .and_then(|v| v.as_str())
+            .map(str::to_ascii_lowercase)
+    };
+    id(a).is_some_and(|channel| id(b) == Some(channel))
 }
 
 /// Whether one of `challenges` carries a session snapshot of the channel
