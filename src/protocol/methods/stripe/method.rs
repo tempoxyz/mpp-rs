@@ -119,6 +119,11 @@ enum CreateFailure {
     ReplayedUnknown(Box<StripeChargeError>),
     /// The first request with this idempotency key is still in flight.
     InFlight,
+    /// Stripe refused the create with a 400 `idempotency_error`: its
+    /// parameters differ from the first request's with this idempotency key
+    /// (such as PaymentIntent options resolved again), so sending it again
+    /// gets the same answer.
+    Mismatch,
     /// Any other failure, such as a request that could not be built.
     Other(VerificationError),
 }
@@ -625,6 +630,12 @@ impl ChargeMethod {
                     },
                 )));
             };
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && error["type"] == "idempotency_error"
+                && error["code"] != "idempotency_key_in_use"
+            {
+                return Err(CreateFailure::Mismatch);
+            }
             // The first request with this key may still complete, as mppx
             // answers an idempotency conflict. Stripe reports one as a client
             // error: a server error carrying these markers leaves the outcome
@@ -1160,7 +1171,7 @@ impl ChargeMethod {
                 match failure {
                     CreateFailure::Charge(error) => refusal(*error),
                     CreateFailure::ReplayedUnknown(error) => internal(*error),
-                    CreateFailure::InFlight => {
+                    CreateFailure::InFlight | CreateFailure::Mismatch => {
                         VerificationError::credential_replayed("Payment is already being processed")
                     }
                     CreateFailure::Other(error) => error,
@@ -1184,6 +1195,17 @@ impl ChargeMethod {
             }
             // Any other replayed Stripe 5xx keeps its answer.
             CreateFailure::ReplayedUnknown(error) => internal(*error),
+            // Stripe refused the resend because its parameters differ from
+            // the first create's: every retry gets the same answer, so the
+            // charge stays pending and the answer has no `Retry-After`.
+            CreateFailure::Mismatch => internal(StripeChargeError::new(
+                StripeChargeCode::OutcomeUnknown,
+                StripeErrorFields {
+                    status_code: Some(400),
+                    error_type: Some("idempotency_error".to_string()),
+                    ..Default::default()
+                },
+            )),
             // Any other answer (such as a 429) says nothing about the earlier
             // request's charge, which stays pending.
             CreateFailure::Charge(error) => {
@@ -1621,7 +1643,7 @@ fn answered(created: &Result<CreatedIntent, CreateFailure>) -> bool {
                 || (matches!(error.stripe.status_code, Some(500..=599))
                     && error.stripe.error_type.is_some())
         }
-        Err(CreateFailure::InFlight | CreateFailure::Other(_)) => false,
+        Err(CreateFailure::InFlight | CreateFailure::Mismatch | CreateFailure::Other(_)) => false,
     }
 }
 
@@ -3098,6 +3120,35 @@ mod tests {
             let method = method(&mock.start().await, &store);
             let err = verify(&method, &credential).await.unwrap_err();
             assert_eq!(answer(&err), (500, Some(2)), "{err}");
+            assert_eq!(
+                verify(&method, &credential).await.unwrap().reference,
+                "pi_1"
+            );
+        }
+
+        #[tokio::test]
+        async fn answers_a_resend_with_mismatched_parameters_without_retry_after() {
+            let store = Arc::new(TestStore::default());
+            let credential = credential("spt_1", None);
+            verify(&unreachable(&store), &credential).await.unwrap_err();
+            // Stripe refuses a resend whose parameters differ from the first
+            // create's, and would refuse every retry the same way.
+            let mock = Mock::default().creates([
+                failure(
+                    400,
+                    false,
+                    serde_json::json!({ "error": { "type": "idempotency_error" } }),
+                ),
+                intent("succeeded", true),
+            ]);
+            let method = method(&mock.start().await, &store);
+            let err = verify(&method, &credential).await.unwrap_err();
+            assert_eq!(answer(&err), (500, None), "{err}");
+            // The charge stays pending, so a resend Stripe replays recovers it.
+            assert_eq!(
+                record(&store, "spt_1").await.unwrap()["type"],
+                "mppx:stripe:pending"
+            );
             assert_eq!(
                 verify(&method, &credential).await.unwrap().reference,
                 "pi_1"
