@@ -7,7 +7,9 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, HOST, WWW_AUTHENTICATE};
+use reqwest::header::{
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, WWW_AUTHENTICATE,
+};
 use reqwest::{Method, Request, Response, StatusCode};
 
 use super::accept_payment_policy::AcceptPaymentPolicy;
@@ -255,6 +257,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // Set while the last request sent is such a HEAD.
         let head = *request.method() == Method::HEAD;
         let mut head_credential_sent = head && carries_payment_credential(request.headers());
+        // Set once payment-expired answers a Credential this flow sent: from
+        // then on only that Credential may be sent again.
+        let mut resend_only = false;
 
         let retry = request.try_clone();
         // The provider sees the request as the caller built it.
@@ -390,6 +395,20 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     .await);
             }
 
+            // As mppx does: payment-expired answering a Credential this flow
+            // sent doesn't say whether it settled, since a paid request sent
+            // again after its Challenge expired gets the same answer. Only
+            // that Credential may be sent again, for the same Challenge;
+            // paying another could pay twice. That holds for the rest of the
+            // request: a later answer without the problem doesn't say the
+            // Credential failed either.
+            if previous.is_some() && !resend_only {
+                let problem;
+                (resp, problem) = read_problem_type(resp).await;
+                resend_only = problem.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM);
+            }
+            let expired = resend_only;
+
             let www_auth_values: Vec<&[u8]> = resp
                 .headers()
                 .get_all(WWW_AUTHENTICATE)
@@ -450,6 +469,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 |challenges| self.provider.select_challenge(challenges),
             ) {
                 Ok(challenge) => challenge.clone(),
+                // Only resent below, never paid: whether its Challenge has
+                // since expired is the server's to answer.
+                Err(ChallengeSelectionError::Expired(challenge)) if expired => *challenge,
                 Err(ChallengeSelectionError::Expired(challenge)) => {
                     reject(previous.take()).await?;
                     let err = HttpError::Payment(expired_payment_error(&challenge));
@@ -502,9 +524,14 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             };
 
             // A provider's selector must not bypass transport restrictions.
-            if let Err(error) =
+            // After payment-expired nothing is paid: the Credential sent is
+            // resent as it is, or the server's answer is final (below).
+            let checked = if expired {
+                Ok(())
+            } else {
                 self.check_challenge(exchange, &challenge, ranking_accept.as_deref())
-            {
+            };
+            if let Err(error) = checked {
                 reject(previous.take()).await?;
                 return Err(self.fail(Some(challenge), error).await);
             }
@@ -582,6 +609,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 return Ok(resp);
             }
 
+            // As mppx does, after payment-expired the Credential sent is resent
+            // only for the Challenge it pays (as above for a session); paying
+            // any other Challenge could pay twice, so the answer is final.
+            if expired
+                && previous
+                    .as_ref()
+                    .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
+            {
+                reject(previous.take()).await?;
+                return Ok(resp);
+            }
+
             // As mppx does, the Challenge just answered, offered again, gets the
             // same Credential resent rather than a second payment. Any other
             // Challenge is a new attempt, so the previous one was refused.
@@ -612,28 +651,34 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         return Err(self.fail(Some(challenge), error).await);
                     }
                     payment_attempt += 1;
-                    // Like mppx's pending settlement, release the provider's
-                    // hold on the Credential, which stays valid, so a callback
-                    // paying through this provider does not wait on it. Only
-                    // a callback that can return a Credential needs that:
-                    // otherwise the Credential is resent under the hold, which
-                    // keeps a session provider's concurrent payments ordered.
-                    // A callback that declines gets the released Credential
-                    // resent: providers offer no way to take the hold again,
-                    // and one taken again could not undo a payment made while
-                    // it was free.
-                    if self.events.may_supply_credential() {
-                        pending.release();
-                    }
                     let open_acknowledged = opens_session(pending.credential())
                         .then(|| acknowledges_open(&challenges, pending.credential()));
-                    let override_credential = self
-                        .events
-                        .emit_challenge_received(ChallengeReceivedContext {
-                            challenge: pending.challenge().clone(),
-                            challenges,
-                        })
-                        .await;
+                    // After payment-expired the Credential is resent as it is,
+                    // without asking handlers, as mppx does.
+                    let override_credential = if expired {
+                        None
+                    } else {
+                        // Like mppx's pending settlement, release the
+                        // provider's hold on the Credential, which stays valid,
+                        // so a callback paying through this provider does not
+                        // wait on it. Only a callback that can return a
+                        // Credential needs that: otherwise the Credential is
+                        // resent under the hold, which keeps a session
+                        // provider's concurrent payments ordered. A callback
+                        // that declines gets the released Credential resent:
+                        // providers offer no way to take the hold again, and
+                        // one taken again could not undo a payment made while
+                        // it was free.
+                        if self.events.may_supply_credential() {
+                            pending.release();
+                        }
+                        self.events
+                            .emit_challenge_received(ChallengeReceivedContext {
+                                challenge: pending.challenge().clone(),
+                                challenges,
+                            })
+                            .await
+                    };
                     match override_credential {
                         // Declined, or no callback: resend the same Credential.
                         // A callback that returns that Credential (a provider
@@ -1558,6 +1603,62 @@ pub(crate) fn acknowledges_open(challenges: &[PaymentChallenge], open: &PaymentC
                             == Some(amount)
                 })
     })
+}
+
+/// Problem type of a Credential whose Challenge expired before it was paid.
+pub(crate) const PAYMENT_EXPIRED_PROBLEM: &str = "https://paymentauth.org/problems/payment-expired";
+
+/// The problem type of a response that is an `application/problem+json`
+/// document, with the response rebuilt from the body read, so the caller
+/// still gets it whole. Any other response is returned untouched.
+async fn read_problem_type(mut resp: Response) -> (Response, Option<String>) {
+    use reqwest::ResponseBuilderExt;
+
+    let is_problem = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .contains("application/problem+json")
+        });
+    if !is_problem {
+        return (resp, None);
+    }
+    let mut builder = http_types::Response::builder()
+        .status(resp.status())
+        .version(resp.version())
+        .url(resp.url().clone());
+    if let Some(extensions) = builder.extensions_mut() {
+        extensions.extend(std::mem::take(resp.extensions_mut()));
+    }
+    let mut headers = resp.headers().clone();
+    let mut body = Vec::new();
+    let complete = loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => break true,
+            Err(_) => break false,
+        }
+    };
+    // A body cut off while it was read no longer matches its length.
+    if !complete {
+        headers.remove(CONTENT_LENGTH);
+    }
+    let problem_type = complete
+        .then(|| serde_json::from_slice::<serde_json::Value>(&body).ok())
+        .flatten()
+        .and_then(|problem| problem.get("type")?.as_str().map(str::to_owned));
+    if let Some(slot) = builder.headers_mut() {
+        *slot = headers;
+    }
+    let resp = match builder.body(body) {
+        Ok(rebuilt) => Response::from(rebuilt),
+        // Every part came from a valid response.
+        Err(_) => Response::from(http_types::Response::new(Vec::new())),
+    };
+    (resp, problem_type)
 }
 
 /// Settles a previous attempt as refused: the server answered its Credential
