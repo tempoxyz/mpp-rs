@@ -350,6 +350,26 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             return Err(self.fail(None, HttpError::CloneFailed).await);
         };
 
+        // The digest of the body every paid retry sends, as mppx checks a
+        // Challenge's `digest` against. `None` for a body that cannot be
+        // read without sending it, which is not checked.
+        let request_digest = match retry.body() {
+            None => Some(crate::body_digest::compute(b"")),
+            Some(body) => body.as_bytes().map(crate::body_digest::compute),
+        };
+        // Whether `challenge` binds the body this flow sends, or none. The
+        // Challenge of the Credential sent last is not checked again, so
+        // that Credential can be sent again.
+        let binds_request = |challenge: &PaymentChallenge, sent: Option<&str>| {
+            sent.is_some_and(|id| constant_time_eq(id, &challenge.id))
+                || challenge.digest.as_deref().is_none_or(|digest| {
+                    request_digest.as_deref().is_none_or(|expected| {
+                        crate::body_digest::normalize(digest)
+                            .is_some_and(|digest| constant_time_eq(&digest, expected))
+                    })
+                })
+        };
+
         let mut paid_challenge_ids = HashSet::new();
         // Challenges whose Credential was sent and not voided (committed, or
         // left unsettled because the payment may have settled): never paid
@@ -438,15 +458,20 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 }
             }
 
+            // As mppx does, a Challenge that binds another body's digest was
+            // issued for another request: it is skipped before any hook or
+            // Credential, so a later offer that matches is paid.
+            let sent = previous.as_ref().map(|(id, _)| id.as_str());
+            let payable = |challenge: &PaymentChallenge| {
+                exchange.check_challenge(challenge).is_ok()
+                    && self
+                        .provider
+                        .supports(challenge.method.as_str(), challenge.intent.as_str())
+            };
             let challenge = match select_supported_challenge(
                 &challenges,
                 ranking_accept.as_deref(),
-                |challenge| {
-                    exchange.check_challenge(challenge).is_ok()
-                        && self
-                            .provider
-                            .supports(challenge.method.as_str(), challenge.intent.as_str())
-                },
+                |challenge| payable(challenge) && binds_request(challenge, sent),
                 |challenges| self.provider.select_challenge(challenges),
             ) {
                 Ok(challenge) => challenge.clone(),
@@ -466,9 +491,33 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 Err(ChallengeSelectionError::NoSupportedChallenge(message)) => {
                     // A paid request answered with challenges the provider
                     // cannot pay is the server's final answer.
+                    // Every offer the client could pay otherwise binds
+                    // another body's digest.
+                    let digest_refused = !challenges
+                        .iter()
+                        .all(|challenge| binds_request(challenge, sent))
+                        && select_supported_challenge(
+                            &challenges,
+                            ranking_accept.as_deref(),
+                            payable,
+                            |challenges| self.provider.select_challenge(challenges),
+                        )
+                        .is_ok();
                     reject(previous.take()).await?;
                     if !paid_challenge_ids.is_empty() {
                         return Ok(resp);
+                    }
+                    if digest_refused {
+                        return Err(self
+                            .fail(
+                                None,
+                                HttpError::InvalidChallenge(
+                                    "Refusing to pay a Challenge whose digest does not match \
+                                     the request body."
+                                        .into(),
+                                ),
+                            )
+                            .await);
                     }
                     if let Some(error) = legacy_escape {
                         return Err(self
