@@ -564,11 +564,21 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // that Credential's Challenge again, which is resent below: each
             // new Challenge would authorize another voucher increment for the
             // same request.
-            if previous.as_ref().is_some_and(|(id, pending)| {
+            if let Some((_, pending)) = previous.take_if(|(id, pending)| {
                 pending.challenge().intent.as_str() == "session"
                     && !constant_time_eq(id, &challenge.id)
             }) {
-                reject(previous.take()).await?;
+                // As mppx does, a channel open the server did not acknowledge
+                // is not dropped: it already reached the server, which can
+                // still submit it, so stop for the caller to reconcile it.
+                if opens_session(pending.credential()) {
+                    if !acknowledges_open(&challenges, pending.credential()) {
+                        return Err(self.unacknowledged_open(pending).await);
+                    }
+                    pending.commit().await.map_err(HttpError::Payment)?;
+                } else {
+                    pending.rollback().await.map_err(HttpError::Payment)?;
+                }
                 return Ok(resp);
             }
 
@@ -615,6 +625,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     if self.events.may_supply_credential() {
                         pending.release();
                     }
+                    let open_acknowledged = opens_session(pending.credential())
+                        .then(|| acknowledges_open(&challenges, pending.credential()));
                     let override_credential = self
                         .events
                         .emit_challenge_received(ChallengeReceivedContext {
@@ -648,6 +660,13 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                                 challenge.clone(),
                                 credential.clone(),
                             );
+                            // As mppx does, an unacknowledged open is not
+                            // replaced: the server can still submit it.
+                            if open_acknowledged == Some(false) {
+                                // The replacement was never sent.
+                                let _ = replacement.rollback().await;
+                                return Err(self.unacknowledged_open(pending).await);
+                            }
                             if let Err(err) = pending.rollback().await {
                                 // The replacement was never sent. Its own
                                 // failed rollback is dropped as abandoned.
@@ -1162,6 +1181,32 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             .ok()
     }
 
+    /// Stops on a session open that the server answered with a `402` without
+    /// acknowledging it, as mppx's `PaymentOutcomeUnknownError` does. The
+    /// open is left pending with the provider rather than rolled back: the
+    /// server can still submit it, and dropping it would let the next payment
+    /// sign a second open.
+    async fn unacknowledged_open<E>(&self, pending: PendingPayment<P>) -> FlowError<E> {
+        let challenge = pending.challenge().clone();
+        let reason = outcome_unknown(
+            Some(StatusCode::PAYMENT_REQUIRED.as_u16()),
+            &challenge,
+            pending.credential(),
+        );
+        drop(pending);
+        let error = HttpError::Payment(MppError::SessionPaymentOutcomeUnknown {
+            context: "the server did not acknowledge the channel open".into(),
+        });
+        self.events
+            .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
+                challenge: Some(challenge),
+                error: error.to_string(),
+                reason,
+            }))
+            .await;
+        FlowError::Payment(error)
+    }
+
     /// Emits `payment.failed` for `error` and hands it back.
     async fn fail<E>(&self, challenge: Option<PaymentChallenge>, error: HttpError) -> FlowError<E> {
         self.events
@@ -1452,6 +1497,42 @@ fn same_credential(a: &PaymentCredential, b: &PaymentCredential) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether `credential` opens a session channel.
+fn opens_session(credential: &PaymentCredential) -> bool {
+    credential.challenge.intent.as_str() == "session"
+        && credential.payload.get("action").and_then(|v| v.as_str()) == Some("open")
+}
+
+/// Whether one of `challenges` carries a session snapshot of the channel
+/// `open` opened at its amount, which acknowledges the open, as mppx's
+/// `acknowledgesOpen` does.
+fn acknowledges_open(challenges: &[PaymentChallenge], open: &PaymentCredential) -> bool {
+    let field = |value: &serde_json::Value, name: &str| {
+        value.get(name).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    let (Some(channel_id), Some(amount)) = (
+        field(&open.payload, "channelId"),
+        field(&open.payload, "cumulativeAmount").and_then(|v| v.parse::<u128>().ok()),
+    ) else {
+        return false;
+    };
+    challenges.iter().any(|challenge| {
+        challenge.intent.as_str() == "session"
+            && challenge
+                .request
+                .decode_value()
+                .ok()
+                .and_then(|request| request.pointer("/methodDetails/sessionSnapshot").cloned())
+                .is_some_and(|snapshot| {
+                    field(&snapshot, "channelId")
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&channel_id))
+                        && field(&snapshot, "acceptedCumulative")
+                            .and_then(|v| v.parse::<u128>().ok())
+                            == Some(amount)
+                })
+    })
 }
 
 /// Settles a previous attempt as refused: the server answered its Credential
