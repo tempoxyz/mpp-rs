@@ -838,7 +838,9 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
         if let Some(livemode) = builder.livemode {
             method = method.with_livemode(livemode);
         }
-        let method = method.with_connect_config(builder.connect);
+        let method = method
+            .with_connect_config(builder.connect)
+            .with_store_config(builder.store);
 
         Ok(Self::from_config(
             method,

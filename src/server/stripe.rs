@@ -7,9 +7,12 @@ pub use crate::protocol::methods::stripe::{
     ConnectSettlement, StripeCredentialPayload, StripeMethodDetails, TransferData,
 };
 
+use std::sync::Arc;
+
 use crate::protocol::core::PaymentCredential;
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::methods::stripe::method::Connect;
+use crate::store::AtomicStore;
 
 /// Configuration for the Stripe payment method.
 ///
@@ -58,6 +61,7 @@ pub struct StripeBuilder {
     pub(crate) requires_auth: bool,
     pub(crate) connect: Option<Connect>,
     pub(crate) livemode: Option<bool>,
+    pub(crate) store: Option<Arc<dyn AtomicStore>>,
 }
 
 impl StripeBuilder {
@@ -150,6 +154,20 @@ impl StripeBuilder {
         self.connect = Some(Connect::resolver(resolve));
         self
     }
+
+    /// Record each Credential's Stripe charge in this store, as mppx's
+    /// `store` option does (default: an in-memory store for this server).
+    ///
+    /// A charge whose outcome is unknown (no response from Stripe, a Stripe
+    /// 5xx, or a PaymentIntent still `processing`) is answered with a 500 and
+    /// `Retry-After`, and the same Credential sent again pays for the request
+    /// once Stripe's PaymentIntent succeeded. Share one store across server
+    /// instances so a retry that lands on another instance can recover. See
+    /// [`StripeChargeMethod::with_store`].
+    pub fn store(mut self, store: Arc<dyn AtomicStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
 }
 
 /// Create a Stripe payment method configuration.
@@ -192,5 +210,6 @@ pub fn stripe(config: StripeConfig<'_>) -> StripeBuilder {
         requires_auth: false,
         connect: None,
         livemode: None,
+        store: None,
     }
 }
