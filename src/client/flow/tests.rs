@@ -3568,6 +3568,335 @@ mod new_challenge_rounds {
             assert_eq!(provider.settled(), (0, 1), "{via:?}");
         }
     }
+
+    // A paid request sent again after its Challenge expired gets the same
+    // answer, so payment-expired doesn't say whether the Credential settled:
+    // paying a fresh Challenge could pay twice.
+
+    /// Answers the first Credential with payment-expired offering `offers`,
+    /// and any later one with OK.
+    async fn spawn_expiring_server(
+        offers: Vec<PaymentChallenge>,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>, Arc<AtomicUsize>) {
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (url, seen) = spawn_credit_server({
+            let answered = answered.clone();
+            move |credential| match credential {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some(_) if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    challenged(&offers, Some("payment-expired"))
+                }
+                Some(_) => (StatusCode::OK, "paid").into_response(),
+            }
+        })
+        .await;
+        (url, seen, answered)
+    }
+
+    #[tokio::test]
+    async fn payment_expired_does_not_pay_a_fresh_challenge() {
+        for offers in [
+            vec![charge("fresh", "100")],
+            vec![charge("fresh", "100"), charge("charge-1", "100")],
+        ] {
+            let (url, seen, answered) = spawn_expiring_server(offers).await;
+
+            for via in BOTH {
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+                let provider = CreditProvider::new();
+                let response = get(via, &url, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+                let problem: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(
+                    problem["type"], "https://paymentauth.org/problems/payment-expired",
+                    "{via:?}"
+                );
+                assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+                assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+                assert_eq!(provider.settled(), (0, 1), "{via:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_expired_resends_the_same_credential_after_its_challenge_expired() {
+        // Offered again with an expiry that has since passed.
+        let reoffered = charge("charge-1", "100").with_expires("2020-01-01T00:00:00Z");
+        let (url, seen, answered) = spawn_expiring_server(vec![reoffered]).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            answered.store(0, Ordering::SeqCst);
+            let provider = CreditProvider::new();
+            let response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            let credentials = credentials(&seen);
+            assert_eq!(credentials.len(), 2, "{via:?}");
+            assert_eq!(credentials[0], credentials[1], "{via:?}");
+            assert_eq!(provider.settled(), (1, 0), "{via:?}");
+        }
+    }
+
+    /// A Credential resent after payment-expired goes as it is: no
+    /// `challenge.received` handler is asked for another one.
+    #[tokio::test]
+    async fn payment_expired_resends_the_same_credential_without_asking_handlers() {
+        let (url, seen, answered) =
+            spawn_expiring_server(vec![charge("charge-1", "10000"), charge("fresh", "100")]).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            answered.store(0, Ordering::SeqCst);
+            let provider = LeasingProvider::default();
+            let events = ClientEvents::default();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let _sub = events.on_challenge_received({
+                let provider = provider.clone();
+                let asked = asked.clone();
+                move |ctx| {
+                    let provider = provider.clone();
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    async move { provider.pay(&ctx.challenge).await.ok() }
+                }
+            });
+
+            let response = get_with_events(via, &url, &provider, events)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            let credentials = credentials(&seen);
+            assert_eq!(credentials.len(), 2, "{via:?}");
+            assert_eq!(credentials[0], credentials[1], "{via:?}");
+            assert_eq!(provider.settled(), (1, 0), "{via:?}");
+            assert_eq!(provider.leases(), 0, "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_expired_later_402_does_not_pay_a_fresh_challenge() {
+        // After the Credential is resent, a 402 without the problem still
+        // doesn't say it failed.
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (url, seen) = spawn_credit_server({
+            let answered = answered.clone();
+            move |credential| match credential {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some(_) => match answered.fetch_add(1, Ordering::SeqCst) {
+                    0 => challenged(&[charge("charge-1", "100")], Some("payment-expired")),
+                    1 => challenged(&[charge("fresh", "100")], None),
+                    _ => (StatusCode::OK, "paid twice").into_response(),
+                },
+            }
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            answered.store(0, Ordering::SeqCst);
+            let provider = CreditProvider::new();
+            let response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            let credentials = credentials(&seen);
+            assert_eq!(credentials.len(), 2, "{via:?}");
+            assert_eq!(credentials[0], credentials[1], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 3, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_expired_answering_a_caller_credential_is_paid_as_before() {
+        // A Credential the caller attached is the caller's: this client
+        // doesn't know whether it can send it again.
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) = spawn_credit_server(|credential| match paid_id(credential).as_deref() {
+            Some("attached") => challenged(&[charge("fresh", "100")], Some("payment-expired")),
+            Some("fresh") => (StatusCode::OK, "paid").into_response(),
+            other => panic!("unexpected credential for {other:?}"),
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let request = reqwest::Client::new()
+                .get(format!("{url}/paid"))
+                .header("authorization", &authorization);
+            let response = send(via, request, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+            assert_eq!(provider.paid(), ["fresh"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+        }
+    }
+
+    // A problem document not read whole within mppx's bound (64 KiB, 2
+    // seconds) may be payment-expired, so no fresh Challenge is paid.
+
+    /// Answers the Credential for `charge-1` with a problem 402 offering a
+    /// fresh Challenge, whose body `body` makes, and any later one with OK.
+    async fn spawn_unread_problem_server(body: fn() -> Body) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        spawn_credit_server(move |credential| match paid_id(credential).as_deref() {
+            None => challenged(&[charge("charge-1", "100")], None),
+            Some("charge-1") => {
+                let mut response = challenged(&[charge("fresh", "100")], None);
+                *response.body_mut() = body();
+                response
+            }
+            Some(_) => (StatusCode::OK, "paid twice").into_response(),
+        })
+        .await
+    }
+
+    fn oversized_problem() -> String {
+        // Its type comes after the bound, so it isn't read.
+        serde_json::json!({
+            "detail": "x".repeat(70_000),
+            "type": "https://paymentauth.org/problems/verification-failed",
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn oversized_problem_does_not_pay_a_fresh_challenge() {
+        let (url, seen) = spawn_unread_problem_server(|| Body::from(oversized_problem())).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            // The caller still gets the whole body.
+            assert_eq!(
+                response.content_length(),
+                Some(oversized_problem().len() as u64),
+                "{via:?}"
+            );
+            assert_eq!(
+                response.text().await.unwrap(),
+                oversized_problem(),
+                "{via:?}"
+            );
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn problem_cut_off_by_a_read_error_does_not_pay_a_fresh_challenge() {
+        use futures_util::StreamExt;
+
+        let (url, seen) = spawn_unread_problem_server(|| {
+            let start = futures_util::stream::iter([Ok(axum::body::Bytes::from_static(
+                br#"{"type":"https://paymentauth.org/problems/"#,
+            ))]);
+            // After the headers and the first bytes have gone out.
+            let cut_off = futures_util::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Err(std::io::Error::other("cut off"))
+            });
+            Body::from_stream(start.chain(cut_off))
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            // The read error reaches the caller instead of a shorter body.
+            assert!(response.bytes().await.is_err(), "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    fn stalled_problem_body() -> Body {
+        use futures_util::StreamExt;
+
+        Body::from_stream(
+            futures_util::stream::iter([Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                b"{",
+            ))])
+            .chain(futures_util::stream::pending()),
+        )
+    }
+
+    #[tokio::test]
+    async fn problem_still_arriving_after_the_deadline_does_not_pay_a_fresh_challenge() {
+        let (url, seen) = spawn_unread_problem_server(stalled_problem_body).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let mut response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            // The bytes read come first, then the rest of the stream.
+            assert_eq!(
+                response.chunk().await.unwrap().as_deref(),
+                Some(&b"{"[..]),
+                "{via:?}"
+            );
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    // Multi-threaded, so the server keeps running while this thread joins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn problem_deadline_needs_no_tokio_timer() {
+        let (url, _seen) = spawn_unread_problem_server(stalled_problem_body).await;
+
+        // A runtime built without a time driver panics on a Tokio timer.
+        let status = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let provider = CreditProvider::new();
+                    let response = get(Via::Fetch, &url, &provider).await.unwrap();
+                    assert_eq!(provider.paid(), ["charge-1"]);
+                    response.status()
+                })
+        })
+        .join()
+        .expect("no panic without a time driver");
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    }
 }
 
 /// Sends every request to `target`, so the flow sees a non-loopback URL
