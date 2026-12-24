@@ -1672,6 +1672,55 @@ async fn prepaid_server_error_reports_unknown_outcome() {
     }
 }
 
+/// payment-outcome-unknown answering a prepaid Credential: the payment may
+/// still settle, so the request is not sent again unpaid, which could pay a
+/// fresh Challenge too, and the Credential is reported.
+#[tokio::test]
+async fn prepaid_outcome_unknown_is_final_and_reported() {
+    let requests = Arc::new(AtomicU32::new(0));
+    let app = Router::new().route(
+        "/paid",
+        get({
+            let requests = requests.clone();
+            move |request: Request<Body>| async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                if is_paid(&request) {
+                    outcome_unknown()
+                } else {
+                    payment_required("session-1", "session")
+                }
+            }
+        }),
+    );
+    let url = spawn_server(app).await;
+
+    for via in BOTH {
+        requests.store(0, Ordering::SeqCst);
+        let provider = TestProvider {
+            prepaid: true,
+            ..TestProvider::default()
+        };
+        let events = ClientEvents::default();
+        let (failed, _subscription) = failed_events(&events);
+        let request = reqwest::Client::new().get(format!("{url}/paid"));
+        let response = via
+            .send(request, &provider, events)
+            .await
+            .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+        assert!(provider.paid().is_empty(), "{via:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{via:?}");
+        let failed = failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1, "{via:?}");
+        assert_eq!(failed[0].challenge.as_ref().unwrap().id, "prepaid-1");
+        let Some(PaymentFailureReason::OutcomeUnknown { status, .. }) = &failed[0].reason else {
+            panic!("{via:?}: {:?}", failed[0].reason);
+        };
+        assert_eq!(*status, Some(402), "{via:?}");
+    }
+}
+
 #[tokio::test]
 async fn prepaid_credentials_respect_request_preferences() {
     let app = Router::new().route(
@@ -4139,6 +4188,8 @@ mod new_challenge_rounds {
                 let (id, reported_status, credential) = reported(&failed);
                 assert_eq!(id, "charge-1", "{name} {via:?}");
                 assert_eq!(reported_status, Some(status), "{name} {via:?}");
+                // It may still settle: its provider state is kept.
+                assert_eq!(provider.settled(), (0, 0), "{name} {via:?}");
                 assert_eq!(
                     serde_json::to_value(&credential).unwrap(),
                     credentials[0],
@@ -4237,6 +4288,7 @@ mod new_challenge_rounds {
                 assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
                 assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
                 assert_eq!(reported(&failed).0, "charge-1", "{via:?}");
+                assert_eq!(provider.settled(), (0, 0), "{via:?}");
                 // The caller still gets the problem.
                 let problem: serde_json::Value = response.json().await.unwrap();
                 assert_eq!(
@@ -4287,7 +4339,8 @@ mod new_challenge_rounds {
     }
 
     /// A bodiless 402 answering a paid HEAD can't say why: its Credential,
-    /// which may still settle, is reported (mppx's `finishSent`).
+    /// which may still settle, is reported (mppx's `finishSent`), in the last
+    /// round too.
     #[tokio::test]
     async fn paid_head_retry_reports_its_credential() {
         for offers in [vec![], vec![charge("fresh", "100")]] {
@@ -4296,21 +4349,96 @@ mod new_challenge_rounds {
                 Some(_) => challenged(&offers, None),
             })
             .await;
-            for via in BOTH {
+            for (via, max_retries) in BOTH.into_iter().flat_map(|via| [(via, 3), (via, 1)]) {
                 let provider = CreditProvider::new();
                 let events = ClientEvents::default();
                 let (failed, _failures) = failed_events(&events);
                 let request = reqwest::Client::new().head(format!("{url}/paid"));
-                let response = send_with(via, request, &provider, events, 3)
+                let response = send_with(via, request, &provider, events, max_retries)
                     .await
-                    .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+                    .unwrap_or_else(|err| panic!("{via:?} {max_retries}: {err}"));
 
-                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
-                assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
-                assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
-                assert_eq!(reported(&failed).0, "charge-1", "{via:?}");
+                let case = (via, max_retries);
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{case:?}");
+                assert_eq!(provider.paid(), ["charge-1"], "{case:?}");
+                assert_eq!(seen.lock().unwrap().len(), 2, "{case:?}");
+                assert_eq!(reported(&failed).0, "charge-1", "{case:?}");
                 seen.lock().unwrap().clear();
             }
+        }
+    }
+
+    /// With no paid round allowed, a bodiless 402 answering a HEAD that
+    /// carried the caller's Credential reports it, as mppx's `stop` does.
+    #[tokio::test]
+    async fn head_with_a_caller_credential_reports_it_without_paid_rounds() {
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) =
+            spawn_credit_server(|_| challenged(&[charge("fresh", "100")], None)).await;
+        for via in BOTH {
+            let provider = CreditProvider::new();
+            let events = ClientEvents::default();
+            let (failed, _failures) = failed_events(&events);
+            let request = reqwest::Client::new()
+                .head(format!("{url}/paid"))
+                .header("authorization", &authorization);
+            let response = send_with(via, request, &provider, events, 0)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(provider.paid().is_empty(), "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{via:?}");
+            let (id, status, credential) = reported(&failed);
+            assert_eq!(id, "attached", "{via:?}");
+            assert_eq!(status, Some(402), "{via:?}");
+            assert_eq!(
+                serde_json::to_value(&credential).unwrap(),
+                serde_json::to_value(&attached).unwrap(),
+                "{via:?}"
+            );
+            seen.lock().unwrap().clear();
+        }
+    }
+
+    /// The Credential the caller attached to a request whose body can't be
+    /// sent again is reported too: nothing is sent again to report it.
+    #[tokio::test]
+    async fn outcome_unknown_answering_a_caller_credential_with_a_streaming_body_reports_it() {
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) = spawn_credit_server(|_| outcome_unknown_offering(&[])).await;
+        for via in BOTH {
+            let provider = CreditProvider::new();
+            let events = ClientEvents::default();
+            let (failed, _failures) = failed_events(&events);
+            let request = reqwest::Client::new()
+                .post(format!("{url}/paid"))
+                .header("authorization", &authorization)
+                .body(streaming_body("payload"));
+            let response = send_with(via, request, &provider, events, 3)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(provider.paid().is_empty(), "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{via:?}");
+            let (id, status, credential) = reported(&failed);
+            assert_eq!(id, "attached", "{via:?}");
+            assert_eq!(status, Some(402), "{via:?}");
+            assert_eq!(
+                serde_json::to_value(&credential).unwrap(),
+                serde_json::to_value(&attached).unwrap(),
+                "{via:?}"
+            );
+            seen.lock().unwrap().clear();
         }
     }
 

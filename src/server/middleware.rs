@@ -191,9 +191,11 @@ impl PaymentVerifier for FnVerifier {
 ///
 /// A credential that cannot be verified because of a server-side failure
 /// (RPC, store) is answered with `500` and no challenge, so the client does
-/// not pay again. The layer is generic over the response body, so its own
-/// responses have an empty body by default. Use [`Self::with_problem_details`]
-/// to opt into RFC 9457 JSON bodies.
+/// not pay again. So is a payment whose outcome is unknown, which
+/// [`Self::with_problem_details`] answers with its `402`
+/// `payment-outcome-unknown` problem. The layer is generic over the response
+/// body, so its own responses have an empty body by default. Use
+/// [`Self::with_problem_details`] to opt into RFC 9457 JSON bodies.
 pub struct PaymentLayer<V> {
     verifier: Arc<V>,
 }
@@ -638,9 +640,11 @@ fn https_refusal<B: Default>() -> Response<B> {
 ///
 /// A payment problem is answered with its status and the fresh challenge
 /// from `challenge` so the client can retry. A server-side failure is
-/// answered with `500`, and a `403`, a `bad-request` (more than one
-/// credential) or a `payment-outcome-unknown` with its status, all without
-/// a challenge.
+/// answered with `500`, and a `403` or a `bad-request` (more than one
+/// credential) with its status, all without a challenge. A
+/// `payment-outcome-unknown` has no challenge either: it is a bodiless `500`,
+/// which clients report as a payment that may still settle, until
+/// [`ProblemDetailsService`] writes its `402` problem.
 ///
 /// An error that sets [`MppError::with_retry_after`] also gets a
 /// `Retry-After` header, as mppx's HTTP transport sends.
@@ -666,13 +670,20 @@ fn rejection_without_retry_after<B: Default>(
     }
     let status = StatusCode::from_u16(error.to_problem_details(None).status)
         .unwrap_or(StatusCode::PAYMENT_REQUIRED);
-    // More than one credential is a bad request, answered without a challenge,
-    // as is an unknown payment outcome, which may still settle.
+    // An unknown payment outcome may still settle. Its 402 says so only in
+    // its body, so a response without one stays the 500 clients read as that.
+    if matches!(
+        error.without_retry_after(),
+        MppError::PaymentOutcomeUnknown { .. }
+    ) {
+        let mut resp = internal_error_response();
+        resp.extensions_mut()
+            .insert(ProblemDetails(error.to_problem_details(None)));
+        return resp;
+    }
+    // More than one credential is a bad request, answered without a challenge.
     if status == StatusCode::FORBIDDEN
-        || matches!(
-            error.without_retry_after(),
-            MppError::BadRequest(_) | MppError::PaymentOutcomeUnknown { .. }
-        )
+        || matches!(error.without_retry_after(), MppError::BadRequest(_))
     {
         let mut resp = error_response(status, "");
         resp.extensions_mut()
@@ -1901,10 +1912,11 @@ mod tests {
             }
         }
 
-        /// The payment may still settle, so it answers 402 with no
-        /// challenge, as mppx does.
+        /// The payment may still settle, so it answers with no challenge.
+        /// Without a body to carry the 402 problem, it is the 500 clients
+        /// report as a payment that may still settle.
         #[tokio::test]
-        async fn test_unknown_outcome_returns_402_without_challenge() {
+        async fn test_unknown_outcome_returns_500_without_challenge() {
             let mpp = Mpp::new_with_config(
                 OutcomeUnknownChargeMethod,
                 "test-realm",
@@ -1931,7 +1943,7 @@ mod tests {
                 .unwrap();
             let resp = svc.call(req).await.unwrap();
 
-            assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert!(!resp.headers().contains_key(WWW_AUTHENTICATE_HEADER));
             assert!(!resp.headers().contains_key(header::RETRY_AFTER));
             assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");

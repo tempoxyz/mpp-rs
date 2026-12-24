@@ -269,6 +269,7 @@ async fn typed_rejections_preserve_status_challenge_and_body_binding() {
 
 /// An unknown payment outcome may still settle: it answers 402 with no
 /// challenge, so a client may only send the same Credential again (mppx).
+/// Without a body to say so, it is a 500, which clients report as such.
 #[tokio::test]
 async fn payment_outcome_unknown_is_402_without_challenge() {
     for body_aware in [false, true] {
@@ -286,7 +287,12 @@ async fn payment_outcome_unknown_is_402_without_challenge() {
                 application.clone(),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+            let status = if problem_details {
+                StatusCode::PAYMENT_REQUIRED
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            assert_eq!(response.status(), status);
             assert!(!response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
             assert!(!response.headers().contains_key(header::RETRY_AFTER));
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");

@@ -359,6 +359,29 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             return Ok(resp);
         }
 
+        // As mppx does, payment-outcome-unknown answering a Credential the
+        // caller attached ends the request: it is not sent again, and its
+        // payment may still settle, so it is reported to reconcile. One whose
+        // payment already moved funds raises its transaction hash, as below for
+        // a 402 that offers a Challenge, while a paid round is allowed. Nothing
+        // is sent again here, so this comes before the request is cloned.
+        if attached_charge.is_some() || attached_broadcast.is_some() {
+            let problem;
+            (resp, problem) = read_problem_type(resp).await;
+            if outcome_unknown_problem(&problem) {
+                if self.max_payment_retries > 0 {
+                    if let Some((header, credential)) = attached_broadcast.take() {
+                        return Err(self
+                            .attached_outcome_unknown(header, credential, resp.status())
+                            .await);
+                    }
+                }
+                if let Some(attached) = attached_charge {
+                    return Ok(self.report_attached(attached, resp).await);
+                }
+            }
+        }
+
         // Refused before a Challenge is selected, so nothing is signed, as
         // mppx's requireHttps does.
         if let Some(url) = insecure {
@@ -396,28 +419,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     })
                 })
         };
-
-        // As mppx does, payment-outcome-unknown answering a Credential the
-        // caller attached ends the request: it is not sent again, and its
-        // payment may still settle, so it is reported to reconcile. One whose
-        // payment already moved funds raises its transaction hash, as below for
-        // a 402 that offers a Challenge, while a paid round is allowed.
-        if attached_charge.is_some() || attached_broadcast.is_some() {
-            let problem;
-            (resp, problem) = read_problem_type(resp).await;
-            if outcome_unknown_problem(&problem) {
-                if self.max_payment_retries > 0 {
-                    if let Some((header, credential)) = attached_broadcast.take() {
-                        return Err(self
-                            .attached_outcome_unknown(header, credential, resp.status())
-                            .await);
-                    }
-                }
-                if let Some(attached) = attached_charge {
-                    return Ok(self.report_attached(attached, resp).await);
-                }
-            }
-        }
 
         let mut paid_challenge_ids = HashSet::new();
         // Challenges whose Credential was sent and not voided (committed, or
@@ -498,7 +499,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
             if www_auth_values.is_empty() && !resend_unknown {
                 if !paid_challenge_ids.is_empty() {
-                    return self.stop(previous.take(), report, resp).await;
+                    return self.stop(previous.take(), unknown, report, resp).await;
                 }
                 reject(previous.take()).await?;
                 return Err(self.fail(None, HttpError::MissingChallenge).await);
@@ -619,7 +620,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         return Ok(resp);
                     }
                     if !paid_challenge_ids.is_empty() {
-                        return self.stop(previous.take(), report, resp).await;
+                        return self.stop(previous.take(), unknown, report, resp).await;
                     }
                     reject(previous.take()).await?;
                     if digest_refused {
@@ -706,7 +707,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         return Ok(self.report_attached(attached, resp).await);
                     }
                 }
-                return self.stop(previous.take(), true, resp).await;
+                return self.stop(previous.take(), unknown, true, resp).await;
             }
 
             // A 402 answering a session Credential is final unless it offers
@@ -739,7 +740,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     .as_ref()
                     .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
             {
-                return self.stop(previous.take(), report, resp).await;
+                return self.stop(previous.take(), unknown, report, resp).await;
             }
 
             // As mppx does, the Challenge just answered, offered again, gets the
@@ -1169,12 +1170,25 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     (resp, problem) = read_problem_type(resp).await;
                     unknown = outcome_unknown_problem(&problem);
                 }
-                pending.rollback().await.map_err(HttpError::Payment)?;
                 unvoided_challenge_ids.remove(&challenge.id);
-                if unknown && status.is_client_error() && !settled {
+                // So is a bodiless 402 answering a paid HEAD (mppx's `stop`).
+                let report = !settled
+                    && ((unknown && status.is_client_error())
+                        || (head_credential_sent && status == StatusCode::PAYMENT_REQUIRED));
+                if report {
                     let challenge = paid_challenge(&challenge, &credential);
                     let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
-                    return Ok(self.report_unknown(challenge, reason, resp).await);
+                    resp = self.report_unknown(challenge, reason, resp).await;
+                }
+                // A payment whose outcome is unknown may still settle: its
+                // provider state is kept, as for a 5xx.
+                if unknown {
+                    drop(pending);
+                } else {
+                    pending.rollback().await.map_err(HttpError::Payment)?;
+                }
+                if report {
+                    return Ok(resp);
                 }
             }
 
@@ -1216,6 +1230,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         .await;
                     return Err(error.into());
                 }
+                // A paid HEAD's bodiless 402 is reported, as above.
+                if head_credential_sent && status == StatusCode::PAYMENT_REQUIRED {
+                    let challenge = paid_challenge(&challenge, &credential);
+                    let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
+                    return Ok(self.report_unknown(challenge, reason, resp).await);
+                }
                 return Ok(resp);
             }
 
@@ -1228,6 +1248,13 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             }
         }
 
+        // With no paid round allowed, a bodiless 402 answering a HEAD that
+        // carried the caller's charge Credential reports it (mppx's `stop`).
+        if head_credential_sent && resp.status() == StatusCode::PAYMENT_REQUIRED {
+            if let Some(attached) = attached_charge {
+                return Ok(self.report_attached(attached, resp).await);
+            }
+        }
         Ok(resp)
     }
 
@@ -1309,28 +1336,30 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
     }
 
     /// Ends the request with `resp` once it answered the Credential
-    /// `previous` sent, as mppx's `stop`: that Credential is refused, and
-    /// reported when its payment may still settle (`report`): once
-    /// payment-outcome-unknown answered it, or for a paid HEAD, whose 402 has
-    /// no body to say why.
+    /// `previous` sent, as mppx's `stop`: that Credential is reported when
+    /// its payment may still settle (`report`): once payment-outcome-unknown
+    /// answered it, or for a paid HEAD, whose 402 has no body to say why. It is
+    /// refused, unless payment-outcome-unknown answered it (`unknown`): then
+    /// its provider state is kept, as for a 5xx.
     async fn stop<E>(
         &self,
         previous: Option<(String, PendingPayment<P>)>,
+        unknown: bool,
         report: bool,
-        resp: Response,
+        mut resp: Response,
     ) -> Result<Response, FlowError<E>> {
-        let sent = previous.as_ref().filter(|_| report).map(|(_, pending)| {
+        if let Some((_, pending)) = previous.as_ref().filter(|_| report) {
             let credential = pending.credential().clone();
-            (paid_challenge(pending.challenge(), &credential), credential)
-        });
-        reject(previous).await?;
-        Ok(match sent {
-            Some((challenge, credential)) => {
-                let reason = outcome_unknown(Some(resp.status().as_u16()), &challenge, &credential);
-                self.report_unknown(challenge, reason, resp).await
-            }
-            None => resp,
-        })
+            let challenge = paid_challenge(pending.challenge(), &credential);
+            let reason = outcome_unknown(Some(resp.status().as_u16()), &challenge, &credential);
+            resp = self.report_unknown(challenge, reason, resp).await;
+        }
+        if unknown {
+            drop(previous);
+        } else {
+            reject(previous).await?;
+        }
+        Ok(resp)
     }
 
     /// Neither provider selection nor preparation can expand transport or
@@ -1423,6 +1452,20 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 }))
                 .await;
             return Ok(Prepaid::Answered(resp));
+        }
+        // payment-outcome-unknown: the payment may still settle, so the
+        // request is not sent again unpaid, which could pay a fresh Challenge
+        // too. The Credential is reported and the answer is final, as for a 5xx.
+        let (resp, problem) = if status == StatusCode::PAYMENT_REQUIRED {
+            read_problem_type(resp).await
+        } else {
+            (resp, Problem::Read(None))
+        };
+        if outcome_unknown_problem(&problem) {
+            let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
+            return Ok(Prepaid::Answered(
+                self.report_unknown(challenge, reason, resp).await,
+            ));
         }
         if status == StatusCode::PAYMENT_REQUIRED || status == StatusCode::GONE {
             if status == StatusCode::GONE {
