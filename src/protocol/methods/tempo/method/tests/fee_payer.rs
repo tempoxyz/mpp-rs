@@ -1177,11 +1177,12 @@ async fn assert_sponsored_ousd_charge_succeeds(
     let asserter = Asserter::new();
     // The sender's calls are simulated before fee-token selection and
     // co-signing, and the co-signed transaction after (mppx
-    // preflightSponsorship).
+    // preflightSponsorship), once a receipt lookup finds it not yet included.
     asserter.push_success(&serde_json::json!("0x"));
     for &balance in balances {
         push_balance(&asserter, balance);
     }
+    asserter.push_success(&serde_json::Value::Null);
     asserter.push_success(&serde_json::json!("0x"));
     let tx_hash = B256::repeat_byte(0x11);
     let block_hash = B256::repeat_byte(0x22);

@@ -237,6 +237,10 @@ async fn test_unsponsored_simulation_answers_a_used_transaction_as_replayed() {
         (false, true, true),
     ] {
         let asserter = Asserter::new();
+        if broadcast {
+            // Not yet included when the broadcast first looks it up.
+            asserter.push_success(&serde_json::Value::Null);
+        }
         asserter.push_failure(super::simulate::revert("transfer amount exceeds balance"));
         if !claimed {
             asserter.push_success(&if mined {
@@ -452,9 +456,10 @@ async fn test_broadcast_rejects_challenge_expired_before_send() {
     );
     let request = challenge_bound_request(currency, recipient, amount);
 
-    // Only the simulation is answered: a broadcast would fail with a
-    // different error than the expiry asserted below.
+    // Only the receipt lookup and the simulation are answered: a broadcast
+    // would fail with a different error than the expiry asserted below.
     let asserter = Asserter::new();
+    asserter.push_success(&serde_json::Value::Null);
     asserter.push_success(&Bytes::new());
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
@@ -554,6 +559,8 @@ async fn test_broadcast_returns_receipt_when_expiry_crosses_send() {
         .clone(),
     );
     let asserter = Asserter::new();
+    // Not yet included before the broadcast.
+    asserter.push_success(&serde_json::Value::Null);
     asserter.push_success(&Bytes::new());
     asserter.push_success(&serde_json::json!({
         "type": "0x76",
@@ -621,10 +628,11 @@ async fn test_failed_broadcast_releases_submission_claim() {
     );
     let request = challenge_bound_request(currency, recipient, amount);
 
-    // Both broadcasts fail before the transaction lands: the receipt lookup
-    // that follows each failed broadcast finds nothing.
+    // Both broadcasts fail before the transaction lands: the receipt lookups
+    // before and after each failed broadcast find nothing.
     let asserter = Asserter::new();
     for _ in 0..2 {
+        asserter.push_success(&serde_json::Value::Null);
         asserter.push_success(&Bytes::new());
         asserter.push_failure_msg("node unavailable");
         asserter.push_success(&serde_json::Value::Null);
@@ -716,6 +724,22 @@ async fn broadcast_after_send_error(
     store: Option<Arc<crate::store::MemoryStore>>,
     send_error: alloy_json_rpc::ErrorPayload,
 ) -> (B256, Result<B256, VerificationError>) {
+    let (tx_hash, result, _) =
+        broadcast_after_lookups(tx_bytes, RecoveryLookup::Missing, lookup, store, send_error).await;
+    (tx_hash, result)
+}
+
+/// As [`broadcast_after_send_error`], with the receipt lookup before the
+/// broadcast answering per `before` (`Missing`: not yet included). Also
+/// returns how many mocked RPC answers were left unread: 3 when nothing was
+/// simulated or sent.
+async fn broadcast_after_lookups(
+    tx_bytes: &[u8],
+    before: RecoveryLookup,
+    lookup: RecoveryLookup,
+    store: Option<Arc<crate::store::MemoryStore>>,
+    send_error: alloy_json_rpc::ErrorPayload,
+) -> (B256, Result<B256, VerificationError>, usize) {
     use alloy::providers::mock::Asserter;
 
     let currency = Address::repeat_byte(0x20);
@@ -732,46 +756,51 @@ async fn broadcast_after_send_error(
         ..Default::default()
     };
 
-    let receipt_hash = if lookup == RecoveryLookup::WrongHash {
-        B256::repeat_byte(0x12)
-    } else {
-        tx_hash
-    };
-    let mut log = make_transfer_with_memo_log(currency, sender, recipient, amount, memo);
-    log["blockHash"] = serde_json::json!(B256::repeat_byte(0xdd));
-    log["blockNumber"] = serde_json::json!("0x1");
-    log["transactionHash"] = serde_json::json!(receipt_hash);
-    log["transactionIndex"] = serde_json::json!("0x0");
-    log["logIndex"] = serde_json::json!("0x0");
-    log["removed"] = serde_json::json!(false);
-
     let asserter = Asserter::new();
+    let push_lookup = |lookup: RecoveryLookup| {
+        let receipt_hash = if lookup == RecoveryLookup::WrongHash {
+            B256::repeat_byte(0x12)
+        } else {
+            tx_hash
+        };
+        let mut log = make_transfer_with_memo_log(currency, sender, recipient, amount, memo);
+        log["blockHash"] = serde_json::json!(B256::repeat_byte(0xdd));
+        log["blockNumber"] = serde_json::json!("0x1");
+        log["transactionHash"] = serde_json::json!(receipt_hash);
+        log["transactionIndex"] = serde_json::json!("0x0");
+        log["logIndex"] = serde_json::json!("0x0");
+        log["removed"] = serde_json::json!(false);
+        match lookup {
+            RecoveryLookup::Missing => asserter.push_success(&serde_json::Value::Null),
+            RecoveryLookup::LookupError => asserter.push_failure_msg("Lookup unavailable"),
+            _ => asserter.push_success(&serde_json::json!({
+                "transactionHash": receipt_hash,
+                "transactionIndex": "0x0",
+                "blockHash": B256::repeat_byte(0xdd),
+                "blockNumber": "0x1",
+                "from": sender,
+                "to": currency,
+                "cumulativeGasUsed": "0x5208",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x1",
+                "contractAddress": null,
+                "logs": [log],
+                "logsBloom": alloy::primitives::Bloom::ZERO,
+                "status": if lookup == RecoveryLookup::Reverted { "0x0" } else { "0x1" },
+                "type": "0x76",
+                "feePayer": sender,
+            })),
+        }
+    };
+    // The receipt lookup before the broadcast, the simulation, the failed
+    // send, then the receipt lookup after it.
+    push_lookup(before);
     asserter.push_success(&Bytes::new());
     asserter.push_failure(send_error);
-    match lookup {
-        RecoveryLookup::Missing => asserter.push_success(&serde_json::Value::Null),
-        RecoveryLookup::LookupError => asserter.push_failure_msg("Lookup unavailable"),
-        _ => asserter.push_success(&serde_json::json!({
-            "transactionHash": receipt_hash,
-            "transactionIndex": "0x0",
-            "blockHash": B256::repeat_byte(0xdd),
-            "blockNumber": "0x1",
-            "from": sender,
-            "to": currency,
-            "cumulativeGasUsed": "0x5208",
-            "gasUsed": "0x5208",
-            "effectiveGasPrice": "0x1",
-            "contractAddress": null,
-            "logs": [log],
-            "logsBloom": alloy::primitives::Bloom::ZERO,
-            "status": if lookup == RecoveryLookup::Reverted { "0x0" } else { "0x1" },
-            "type": "0x76",
-            "feePayer": sender,
-        })),
-    }
+    push_lookup(lookup);
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-            .connect_mocked_client(asserter);
+            .connect_mocked_client(asserter.clone());
     let mut method = ChargeMethod::new(provider).without_store();
     if let Some(store) = store {
         method = method.with_store(store);
@@ -789,7 +818,8 @@ async fn broadcast_after_send_error(
             None,
         )
         .await;
-    (tx_hash, result)
+    let left = asserter.read_q().len();
+    (tx_hash, result, left)
 }
 
 /// A node can include a transaction and still fail the synchronous reply; the
@@ -932,14 +962,225 @@ async fn test_resend_after_unknown_outcome_recovers_receipt() {
         Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown)
     );
 
-    let (_, result) = broadcast_after_send_error(
+    // The first attempt left its own-broadcast record, so the resend that
+    // finds the transaction already mined settles it.
+    let (_, result, _) = broadcast_after_lookups(
         &tx_bytes,
+        RecoveryLookup::Included,
         RecoveryLookup::Included,
         Some(store),
         already_known(),
     )
     .await;
     assert_eq!(result.expect("the resend settles"), tx_hash);
+}
+
+// ==================== Transactions included before the broadcast ====================
+
+/// The own-broadcast record `broadcast_after_lookups` reads for its hash.
+async fn own_broadcast_record(
+    store: &crate::store::MemoryStore,
+    tx_hash: B256,
+) -> Option<serde_json::Value> {
+    store
+        .get(&format!("mpp:charge:own-broadcast:{tx_hash:#x}"))
+        .await
+        .unwrap()
+}
+
+/// As mppx's `a transaction already mined before its broadcast is refused as
+/// a replay`: another server or an earlier settlement may have counted it,
+/// so an empty store is no evidence it is unpaid. Nothing is simulated or
+/// sent.
+#[tokio::test]
+async fn test_transaction_mined_before_broadcast_is_replayed() {
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result, left) = broadcast_after_lookups(
+        &recovery_tx(),
+        RecoveryLookup::Included,
+        RecoveryLookup::Included,
+        Some(store.clone()),
+        already_known(),
+    )
+    .await;
+    let error = result.expect_err("a transaction mined before its broadcast must not settle");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "{error}"
+    );
+    assert_eq!(left, 3, "nothing was simulated or sent");
+    assert!(store
+        .get(&format!("mpp:charge:{tx_hash:#x}"))
+        .await
+        .unwrap()
+        .is_none());
+
+    // Without a store, nothing records this server's broadcasts either.
+    let (_, result, left) = broadcast_after_lookups(
+        &recovery_tx(),
+        RecoveryLookup::Included,
+        RecoveryLookup::Included,
+        None,
+        already_known(),
+    )
+    .await;
+    assert_eq!(
+        result.expect_err("no own broadcast without a store").code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+    assert_eq!(left, 3, "nothing was simulated or sent");
+}
+
+#[tokio::test]
+async fn test_sponsored_transaction_mined_before_broadcast_is_replayed() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (_, result, sent) = charge
+        .broadcast_after_lookups(&store, "challenge-123", already_known(), true, true)
+        .await;
+    let error = result.expect_err("a transaction mined before its broadcast must not settle");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "{error}"
+    );
+    assert!(!sent, "nothing was simulated or sent");
+}
+
+/// A transaction that reverted before its broadcast can never settle: it
+/// reports the reverted hash, as a reverted broadcast does, without sending.
+#[tokio::test]
+async fn test_transaction_reverted_before_broadcast_reports_reverted_hash() {
+    let (tx_hash, result, left) = broadcast_after_lookups(
+        &recovery_tx(),
+        RecoveryLookup::Reverted,
+        RecoveryLookup::Reverted,
+        Some(Arc::new(crate::store::MemoryStore::new())),
+        already_known(),
+    )
+    .await;
+    let error = result.expect_err("a reverted transaction must not settle");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::TransactionFailed),
+        "{error}"
+    );
+    let reverted = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<RevertedTransactionError>())
+        .expect("reports the reverted transaction");
+    assert_eq!(reverted.reverted_transaction, tx_hash);
+    assert_eq!(left, 3, "nothing was simulated or sent");
+}
+
+/// A receipt lookup that fails, or finds a receipt for another hash, sends
+/// nothing and is not refused as a replay.
+#[tokio::test]
+async fn test_failed_receipt_lookup_before_broadcast_sends_nothing() {
+    for before in [RecoveryLookup::LookupError, RecoveryLookup::WrongHash] {
+        let (_, result, left) = broadcast_after_lookups(
+            &recovery_tx(),
+            before,
+            RecoveryLookup::Included,
+            Some(Arc::new(crate::store::MemoryStore::new())),
+            already_known(),
+        )
+        .await;
+        let error = result.expect_err("the transaction's state is unknown");
+        assert_ne!(
+            error.code,
+            Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+            "{error}"
+        );
+        assert_eq!(left, 3, "nothing was simulated or sent");
+    }
+}
+
+/// A failed read of the own-broadcast record for a mined transaction is a
+/// retryable error, not a replay, and sends nothing.
+#[tokio::test]
+async fn test_broadcast_record_read_failure_for_mined_transaction_is_not_replayed() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(FailBroadcastReadStore {
+        inner: crate::store::MemoryStore::new(),
+    });
+    let (_, result, sent) = charge
+        .broadcast_after_lookups(&store, "challenge-123", already_known(), true, true)
+        .await;
+    let error = result.expect_err("the broadcast record could not be read");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Internal),
+        "{error}"
+    );
+    assert!(!sent, "nothing was simulated or sent");
+}
+
+/// A transaction already mined after this server's own broadcast for the same
+/// Challenge settles on retry; another Challenge's record does not count.
+#[tokio::test]
+async fn test_transaction_mined_after_own_broadcast_settles() {
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    for (challenge_id, settles) in [("challenge-456", false), ("challenge-123", true)] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        store
+            .put(
+                &format!("mpp:charge:own-broadcast:{tx_hash:#x}"),
+                serde_json::json!({
+                    "challengeId": challenge_id,
+                    // 2100-01-01, in milliseconds.
+                    "expires": 4_102_444_800_000u64,
+                }),
+                crate::store::PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        let (_, result, _) = broadcast_after_lookups(
+            &tx_bytes,
+            RecoveryLookup::Included,
+            RecoveryLookup::Included,
+            Some(store),
+            already_known(),
+        )
+        .await;
+        if settles {
+            assert_eq!(result.expect("own broadcast settles"), tx_hash);
+        } else {
+            assert_eq!(
+                result.expect_err("another Challenge's broadcast").code,
+                Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+            );
+        }
+    }
+}
+
+/// A broadcast of this server's own that does not settle leaves its record
+/// for the retry, whatever kind of charge it pays. A send the node refused,
+/// or a duplicate of someone else's submission, leaves none.
+#[tokio::test]
+async fn test_failed_settlement_records_only_own_sends() {
+    for (label, send_error, recorded) in [
+        ("lost reply", gateway_error(), true),
+        ("sync send timeout", sync_send_timeout(), true),
+        ("refused", refused_send(), false),
+        ("already known", already_known(), false),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        let (tx_hash, result) = broadcast_after_send_error(
+            &recovery_tx(),
+            RecoveryLookup::Missing,
+            Some(store.clone()),
+            send_error,
+        )
+        .await;
+        result.expect_err("nothing landed");
+        let record = own_broadcast_record(&store, tx_hash).await;
+        assert_eq!(record.is_some(), recorded, "{label}: {record:?}");
+        if let Some(record) = record {
+            assert_eq!(record["challengeId"], "challenge-123", "{label}");
+        }
+    }
 }
 
 // ==================== Sponsored transfers without attribution ====================
@@ -1004,6 +1245,25 @@ impl SponsoredServerMemoCharge {
         send_error: alloy_json_rpc::ErrorPayload,
         landed: bool,
     ) -> (B256, Result<B256, VerificationError>) {
+        let (tx_hash, result, sent) = self
+            .broadcast_after_lookups(store, challenge_id, send_error, false, landed)
+            .await;
+        assert!(sent, "all mocked RPC calls consumed");
+        (tx_hash, result)
+    }
+
+    /// As [`Self::broadcast_after_failed_send`], with the receipt lookup
+    /// before the broadcast finding the co-signed transaction already mined
+    /// when `mined_before`. Also returns whether it was simulated and sent:
+    /// otherwise nothing after that lookup was.
+    async fn broadcast_after_lookups<S: crate::store::AtomicStore + 'static>(
+        &self,
+        store: &Arc<S>,
+        challenge_id: &str,
+        send_error: alloy_json_rpc::ErrorPayload,
+        mined_before: bool,
+        landed: bool,
+    ) -> (B256, Result<B256, VerificationError>, bool) {
         use alloy::providers::mock::Asserter;
 
         let fee_token: Address = PATH_USD.parse().unwrap();
@@ -1022,12 +1282,9 @@ impl SponsoredServerMemoCharge {
             .unwrap();
         let tx_hash = keccak256(&cosigned);
 
-        // Sender simulation, sponsored simulation, the failed send, then the
-        // receipt lookup.
-        asserter.push_success(&serde_json::json!("0x"));
-        asserter.push_success(&serde_json::json!("0x"));
-        asserter.push_failure(send_error);
-        if landed {
+        // Sender simulation, the receipt lookup before the broadcast,
+        // sponsored simulation, the failed send, then the receipt lookup.
+        let receipt = || {
             let ousd: Address = OUSD.parse().unwrap();
             let block_hash = B256::repeat_byte(0x22);
             let mut log = make_transfer_with_memo_log(
@@ -1043,7 +1300,7 @@ impl SponsoredServerMemoCharge {
             log["transactionIndex"] = serde_json::json!("0x0");
             log["logIndex"] = serde_json::json!("0x0");
             log["removed"] = serde_json::json!(false);
-            asserter.push_success(&serde_json::json!({
+            serde_json::json!({
                 "type": "0x76",
                 "status": "0x1",
                 "cumulativeGasUsed": "0x5208",
@@ -1060,7 +1317,18 @@ impl SponsoredServerMemoCharge {
                 "contractAddress": null,
                 "feePayer": self.fee_payer.address(),
                 "feeToken": fee_token,
-            }));
+            })
+        };
+        asserter.push_success(&serde_json::json!("0x"));
+        if mined_before {
+            asserter.push_success(&receipt());
+        } else {
+            asserter.push_success(&serde_json::Value::Null);
+        }
+        asserter.push_success(&serde_json::json!("0x"));
+        asserter.push_failure(send_error);
+        if landed {
+            asserter.push_success(&receipt());
         } else {
             asserter.push_success(&serde_json::Value::Null);
         }
@@ -1077,11 +1345,11 @@ impl SponsoredServerMemoCharge {
                 None,
             )
             .await;
-        assert!(
-            asserter.read_q().is_empty(),
-            "all mocked RPC calls consumed"
-        );
-        (tx_hash, result)
+        // Either every mocked RPC call was consumed, or nothing after the
+        // receipt lookup before the broadcast: no simulation and no send.
+        let left = asserter.read_q().len();
+        assert!(left == 0 || left == 3, "{left} mocked RPC calls left");
+        (tx_hash, result, left == 0)
     }
 }
 
@@ -1630,8 +1898,9 @@ async fn broadcast_unsponsored(
             "feeToken": currency,
         });
 
-        // The simulation, then the send and, after a duplicate send, the
-        // receipt lookup.
+        // The receipt lookup before the broadcast, the simulation, then the
+        // send and, after a duplicate send, the receipt lookup.
+        asserter.push_success(&serde_json::Value::Null);
         asserter.push_success(&Bytes::new());
         if duplicate {
             asserter.push_failure(already_known());

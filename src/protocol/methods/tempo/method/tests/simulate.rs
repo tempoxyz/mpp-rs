@@ -576,14 +576,15 @@ fn recording_method(
 }
 
 /// A local fee payer signs only after the sender's calls pass simulation:
-/// the sender simulation, then the broadcast co-signature, then the
-/// simulation copy's signature, then the final simulation.
+/// the sender simulation, then the broadcast co-signature, then the receipt
+/// lookup, then the simulation copy's signature, then the final simulation.
 #[tokio::test]
 async fn test_local_fee_payer_signs_after_sender_simulation() {
     let client_signer = alloy::signers::local::PrivateKeySigner::random();
     let (envelope, request) = sponsored_charge_envelope(&client_signer);
     let (method, asserter, remaining) = recording_method(vec![
         Ok(serde_json::json!("0x")),
+        Ok(serde_json::Value::Null),
         Err(revert("execution reverted: stop before broadcast")),
     ]);
 
@@ -601,9 +602,11 @@ async fn test_local_fee_payer_signs_after_sender_simulation() {
         .await
         .expect_err("the final simulation reverts");
     assert!(err.to_string().contains("stop before broadcast"), "{err}");
-    // Both signatures come after the sender simulation (1 response left) and
-    // before the final simulation, which consumed the last response.
-    assert_eq!(*remaining.lock().unwrap(), vec![1, 1]);
+    // Both signatures come after the sender simulation: the co-signature
+    // before the receipt lookup (2 responses left), the simulation copy's
+    // after it (1 left) and before the final simulation, which consumed the
+    // last response.
+    assert_eq!(*remaining.lock().unwrap(), vec![2, 1]);
     assert!(asserter.read_q().is_empty());
 }
 

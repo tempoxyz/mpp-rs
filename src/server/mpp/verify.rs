@@ -29,6 +29,21 @@ fn same_amount(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether two currency or recipient values name the same thing: EVM
+/// addresses (`0x` and 40 hex digits) compare case-insensitively, as mppx
+/// does, so a checksummed and a lowercase address match. Any other value
+/// compares as given.
+fn same_address(a: &str, b: &str) -> bool {
+    let is_address = |s: &str| {
+        s.len() == 42 && s.starts_with("0x") && s.bytes().skip(2).all(|b| b.is_ascii_hexdigit())
+    };
+    if is_address(a) && is_address(b) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 /// An `opaque` in the form it is matched in: a JSON object without the
 /// per-challenge nonces and the expiry grace marker (an object left empty counts as absent), any other
 /// JSON value as is, and a value that is not JSON as its raw text.
@@ -153,7 +168,11 @@ where
         }
 
         if let Some(ref expected_recipient) = self.config.recipient {
-            if request.recipient.as_deref() != Some(expected_recipient.as_str()) {
+            if !request
+                .recipient
+                .as_deref()
+                .is_some_and(|recipient| same_address(recipient, expected_recipient))
+            {
                 return Err(VerificationError::with_code(
                     "credential recipient does not match this route's requirements",
                     crate::protocol::traits::ErrorCode::InvalidChallenge,
@@ -591,7 +610,7 @@ where
 
         // A route built from this handler's bound currencies accepts any of
         // them, since each was offered as an equivalent challenge.
-        if request.currency != expected.currency
+        if !same_address(&request.currency, &expected.currency)
             && !(self.offers_currency(&expected.currency)
                 && self.offers_currency(&request.currency))
         {
@@ -604,7 +623,11 @@ where
             ));
         }
 
-        if request.recipient != expected.recipient {
+        let same_recipient = match (&request.recipient, &expected.recipient) {
+            (Some(actual), Some(expected)) => same_address(actual, expected),
+            (actual, expected) => actual == expected,
+        };
+        if !same_recipient {
             return Err(VerificationError::with_code(
                 "Recipient mismatch: credential was issued for a different recipient",
                 crate::protocol::traits::ErrorCode::InvalidChallenge,
@@ -949,7 +972,7 @@ where
         self.config
             .currencies
             .iter()
-            .any(|offered| offered == currency)
+            .any(|offered| same_address(offered, currency))
     }
 }
 

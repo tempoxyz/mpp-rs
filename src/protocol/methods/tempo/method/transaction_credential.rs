@@ -909,6 +909,45 @@ where
             },
         )?;
 
+        // A transaction already included onchain may have been counted by
+        // another server or an earlier settlement, which an empty store can't
+        // rule out: it settles only as this server's own earlier broadcast for
+        // this Challenge, as mppx checks it. Only a receipt that is not found
+        // allows a fresh broadcast; any other lookup or store failure aborts
+        // before anything is prepared, claimed or sent.
+        let final_hash = keccak256(&final_tx_bytes);
+        let included = self
+            .provider
+            .get_transaction_receipt(final_hash)
+            .await
+            .map_err(|e| {
+                VerificationError::network_error(format!(
+                    "Failed to look up transaction receipt: {e}"
+                ))
+            })?;
+        if let Some(included) = included {
+            if included.transaction_hash() != final_hash {
+                return Err(VerificationError::new(
+                    "Receipt transaction hash does not match the signed transaction",
+                ));
+            }
+            // A reverted transaction can never settle, whoever broadcast it.
+            if !included.status() {
+                return Err(
+                    VerificationError::transaction_failed("transaction reverted").with_source(
+                        RevertedTransactionError {
+                            reverted_transaction: final_hash,
+                        },
+                    ),
+                );
+            }
+            if !self.is_own_broadcast(final_hash, challenge_id).await? {
+                return Err(VerificationError::credential_replayed(
+                    "Transaction was already included onchain before this server broadcast it",
+                ));
+            }
+        }
+
         // Unsponsored, the sender pays: simulate the transaction as sent, as
         // mppx does before broadcasting it.
         //
@@ -989,11 +1028,18 @@ where
             None => None,
         };
 
+        // Whether this attempt sent the transaction without the node refusing
+        // it outright or already holding someone else's copy: only then does a
+        // failed settlement leave an own-broadcast record for the retry.
+        let mut broadcast_attempted = false;
+        let mut send_rejected = false;
+        let mut duplicate_elsewhere = false;
+        let mut reverted = false;
+        let mut valid_before = None;
         let result: Result<B256, VerificationError> = async {
             // Simulation and the dedup claim took round trips since co-signing:
             // right before broadcasting, make sure the sponsored transaction
             // still has time to land before paying for it.
-            let mut valid_before = None;
             if charge.fee_payer() {
                 let signed =
                     tempo_alloy::primitives::AASigned::decode_2718(&mut &final_tx_bytes[..])
@@ -1026,14 +1072,15 @@ where
             // is mined/pre-confirmed and returns the full receipt, avoiding the
             // client-side polling loop of send_raw_transaction + get_receipt.
             let raw_hex = alloy::hex::encode_prefixed(&final_tx_bytes);
+            broadcast_attempted = true;
             let broadcast: Result<<TempoNetwork as alloy::network::Network>::ReceiptResponse, _> =
                 self.provider
                     .raw_request("eth_sendRawTransactionSync".into(), [raw_hex])
                     .await;
-            let final_hash = keccak256(&final_tx_bytes);
             // Only a sponsored transfer that may omit attribution needs to
-            // know whether this server sent it (see below), so only that one
-            // keeps an own-broadcast record.
+            // know right away whether this server sent it (see below), so only
+            // that one keeps an own-broadcast record here. A failed settlement
+            // records any other send below.
             let track_own = bound_memo_optional(charge, digest);
             let (receipt, submitted_elsewhere) = match broadcast {
                 Ok(receipt) => {
@@ -1063,6 +1110,18 @@ where
                         None => None,
                     };
                     let failure = classify_send_failure(&broadcast_error);
+                    match failure {
+                        SendFailure::Refused => send_rejected = true,
+                        // A duplicate of this server's own earlier broadcast
+                        // for this Challenge is not someone else's.
+                        SendFailure::Duplicate => {
+                            duplicate_elsewhere = !self
+                                .is_own_broadcast(final_hash, challenge_id)
+                                .await
+                                .unwrap_or(false);
+                        }
+                        SendFailure::Unknown => {}
+                    }
                     // Whether this Challenge holds the own-broadcast record.
                     let mut holds_record = None;
                     if track_own && failure == SendFailure::Unknown {
@@ -1114,6 +1173,7 @@ where
             };
 
             if !receipt.status() {
+                reverted = true;
                 // A reverted transaction never settles: drop its record.
                 if let (true, Some(store)) = (track_own, &self.store) {
                     let _ = store.delete(&own_broadcast_key(final_hash)).await;
@@ -1206,6 +1266,18 @@ where
         // transaction can be mined at most once, and a mined one is still
         // caught by its transaction hash claim.
         if result.is_err() {
+            // Remember a broadcast of this server's own that did not settle,
+            // for this Challenge only, so a retry that finds it already
+            // included or held by the node recovers it as this server's own,
+            // as mppx does. It is written before the submission claim is
+            // released, so a concurrent retry that takes the released claim
+            // already sees it. A send the node refused, a duplicate of
+            // someone else's submission or a reverted transaction leaves none.
+            if broadcast_attempted && !send_rejected && !duplicate_elsewhere && !reverted {
+                let _ = self
+                    .record_own_broadcast(final_hash, challenge_id, expires, valid_before)
+                    .await;
+            }
             if let (Some(store), Some(key)) = (&self.store, &submission_key) {
                 let _ = crate::store::release_claim(store.as_ref(), key, &submission_owner).await;
             }
@@ -1214,9 +1286,7 @@ where
             if let Some(key) = &hosted_record {
                 let _ = store.delete(key).await;
             }
-            let _ = store
-                .delete(&own_broadcast_key(keccak256(&final_tx_bytes)))
-                .await;
+            let _ = store.delete(&own_broadcast_key(final_hash)).await;
         }
         result
     }
