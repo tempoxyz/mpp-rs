@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use reqwest::header::{
     HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, WWW_AUTHENTICATE,
@@ -1617,16 +1619,20 @@ pub(crate) const PAYMENT_EXPIRED_PROBLEM: &str = "https://paymentauth.org/proble
 /// retry's error body (`maxErrorBodyBytes` in `bufferErrorBody`).
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+/// How long reading that document may take, as in mppx (`errorBodyTimeoutMs`).
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// What a 402's body says about the Credential it answers.
 enum Problem {
     /// Read whole: its problem type, if it is a problem document with one.
     Read(Option<String>),
-    /// Larger than [`MAX_ERROR_BODY_BYTES`], or cut off by a read error.
+    /// Larger than [`MAX_ERROR_BODY_BYTES`], still arriving after
+    /// [`ERROR_BODY_TIMEOUT`], or cut off by a read error.
     Unread,
 }
 
 /// The problem type of a response that is an `application/problem+json`
-/// document, read within mppx's size bound. The response is rebuilt
+/// document, read within mppx's size and time bound. The response is rebuilt
 /// so the caller still gets its whole body: the bytes read, then the rest of
 /// the stream, or the error that cut it off. Any other response is returned
 /// untouched.
@@ -1655,18 +1661,30 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
     if let Some(slot) = builder.headers_mut() {
         *slot = resp.headers().clone();
     }
+    let deadline = Deadline::after(ERROR_BODY_TIMEOUT);
     let mut read = Vec::new();
     // `None` once the body ended; otherwise what follows the bytes read.
     let rest = loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
+        let next = {
+            let mut chunk = std::pin::pin!(resp.chunk());
+            std::future::poll_fn(|cx| match chunk.as_mut().poll(cx) {
+                Poll::Ready(next) => Poll::Ready(Some(next)),
+                Poll::Pending if deadline.poll_elapsed(cx) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            })
+            .await
+        };
+        match next {
+            Some(Ok(Some(chunk))) => {
                 read.extend_from_slice(&chunk);
                 if read.len() > MAX_ERROR_BODY_BYTES {
                     break Some(Ok(()));
                 }
             }
-            Ok(None) => break None,
-            Err(error) => break Some(Err(error)),
+            Some(Ok(None)) => break None,
+            Some(Err(error)) => break Some(Err(error)),
+            // Still arriving after the deadline.
+            None => break Some(Ok(())),
         }
     };
     let (body, problem) = match rest {
@@ -1693,6 +1711,44 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
         Err(_) => Response::from(http_types::Response::new(reqwest::Body::from(Vec::new()))),
     };
     (resp, problem)
+}
+
+/// A deadline timed on a thread of its own rather than a Tokio timer, so a
+/// runtime built without one does not panic. It has passed at once if the
+/// thread cannot start.
+struct Deadline(Arc<Mutex<(bool, Option<Waker>)>>);
+
+impl Deadline {
+    fn after(timeout: Duration) -> Self {
+        let state = Arc::new(Mutex::new((false, None::<Waker>)));
+        let timer = Arc::clone(&state);
+        let started = std::thread::Builder::new()
+            .name("mpp-error-body-deadline".to_owned())
+            .spawn(move || {
+                std::thread::sleep(timeout);
+                let waker = {
+                    let mut state = timer.lock().unwrap_or_else(|e| e.into_inner());
+                    state.0 = true;
+                    state.1.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        if started.is_err() {
+            state.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
+        }
+        Self(state)
+    }
+
+    /// Whether the deadline has passed; if not, `cx` is woken when it does.
+    fn poll_elapsed(&self, cx: &mut std::task::Context<'_>) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.0 {
+            state.1 = Some(cx.waker().clone());
+        }
+        state.0
+    }
 }
 
 /// A response body read in part: the bytes read, then the rest of the body,

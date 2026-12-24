@@ -3595,6 +3595,64 @@ mod new_challenge_rounds {
             assert_eq!(provider.settled(), (0, 1), "{via:?}");
         }
     }
+
+    fn stalled_problem_body() -> Body {
+        use futures_util::StreamExt;
+
+        Body::from_stream(
+            futures_util::stream::iter([Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                b"{",
+            ))])
+            .chain(futures_util::stream::pending()),
+        )
+    }
+
+    #[tokio::test]
+    async fn problem_still_arriving_after_the_deadline_does_not_pay_a_fresh_challenge() {
+        let (url, seen) = spawn_unread_problem_server(stalled_problem_body).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let mut response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            // The bytes read come first, then the rest of the stream.
+            assert_eq!(
+                response.chunk().await.unwrap().as_deref(),
+                Some(&b"{"[..]),
+                "{via:?}"
+            );
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    // Multi-threaded, so the server keeps running while this thread joins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn problem_deadline_needs_no_tokio_timer() {
+        let (url, _seen) = spawn_unread_problem_server(stalled_problem_body).await;
+
+        // A runtime built without a time driver panics on a Tokio timer.
+        let status = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let provider = CreditProvider::new();
+                    let response = get(Via::Fetch, &url, &provider).await.unwrap();
+                    assert_eq!(provider.paid(), ["charge-1"]);
+                    response.status()
+                })
+        })
+        .join()
+        .expect("no panic without a time driver");
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    }
 }
 
 /// Sends every request to `target`, so the flow sees a non-loopback URL
