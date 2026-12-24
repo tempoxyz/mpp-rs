@@ -6,7 +6,6 @@ use std::fmt::Display;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use reqwest::header::{
     HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, WWW_AUTHENTICATE,
@@ -1618,20 +1617,16 @@ pub(crate) const PAYMENT_EXPIRED_PROBLEM: &str = "https://paymentauth.org/proble
 /// retry's error body (`maxErrorBodyBytes` in `bufferErrorBody`).
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-/// How long reading that document may take, as in mppx (`errorBodyTimeoutMs`).
-const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// What a 402's body says about the Credential it answers.
 enum Problem {
     /// Read whole: its problem type, if it is a problem document with one.
     Read(Option<String>),
-    /// Larger than [`MAX_ERROR_BODY_BYTES`], still arriving after
-    /// [`ERROR_BODY_TIMEOUT`], or cut off by a read error.
+    /// Larger than [`MAX_ERROR_BODY_BYTES`], or cut off by a read error.
     Unread,
 }
 
 /// The problem type of a response that is an `application/problem+json`
-/// document, read within mppx's size and time bound. The response is rebuilt
+/// document, read within mppx's size bound. The response is rebuilt
 /// so the caller still gets its whole body: the bytes read, then the rest of
 /// the stream, or the error that cut it off. Any other response is returned
 /// untouched.
@@ -1660,21 +1655,18 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
     if let Some(slot) = builder.headers_mut() {
         *slot = resp.headers().clone();
     }
-    let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
     let mut read = Vec::new();
     // `None` once the body ended; otherwise what follows the bytes read.
     let rest = loop {
-        match tokio::time::timeout_at(deadline, resp.chunk()).await {
-            Ok(Ok(Some(chunk))) => {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
                 read.extend_from_slice(&chunk);
                 if read.len() > MAX_ERROR_BODY_BYTES {
                     break Some(Ok(()));
                 }
             }
-            Ok(Ok(None)) => break None,
-            Ok(Err(error)) => break Some(Err(error)),
-            // Still arriving after the deadline.
-            Err(_) => break Some(Ok(())),
+            Ok(None) => break None,
+            Err(error) => break Some(Err(error)),
         }
     };
     let (body, problem) = match rest {

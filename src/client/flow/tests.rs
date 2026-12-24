@@ -3595,40 +3595,6 @@ mod new_challenge_rounds {
             assert_eq!(provider.settled(), (0, 1), "{via:?}");
         }
     }
-
-    #[tokio::test]
-    async fn problem_still_arriving_after_the_deadline_does_not_pay_a_fresh_challenge() {
-        use futures_util::StreamExt;
-
-        let (url, seen) = spawn_unread_problem_server(|| {
-            Body::from_stream(
-                futures_util::stream::iter([Ok::<_, std::io::Error>(
-                    axum::body::Bytes::from_static(b"{"),
-                )])
-                .chain(futures_util::stream::pending()),
-            )
-        })
-        .await;
-
-        for via in BOTH {
-            seen.lock().unwrap().clear();
-            let provider = CreditProvider::new();
-            let mut response = get(via, &url, &provider)
-                .await
-                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
-
-            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
-            // The bytes read come first, then the rest of the stream.
-            assert_eq!(
-                response.chunk().await.unwrap().as_deref(),
-                Some(&b"{"[..]),
-                "{via:?}"
-            );
-            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
-            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
-            assert_eq!(provider.settled(), (0, 1), "{via:?}");
-        }
-    }
 }
 
 /// Sends every request to `target`, so the flow sees a non-loopback URL
