@@ -732,12 +732,17 @@ async fn broadcast_after_send_error(
 /// As [`broadcast_after_send_error`], with the receipt lookup before the
 /// broadcast answering per `before` (`Missing`: not yet included). Also
 /// returns how many mocked RPC answers were left unread: 3 when nothing was
-/// simulated or sent.
-async fn broadcast_after_lookups(
+/// simulated or sent (4 when `before` is `Included`), 2 when the transaction
+/// was simulated but not sent.
+///
+/// When `before` is `Included`, the simulation fails, as a node fails it for
+/// a transaction it already mined, and the receipt lookup that follows a
+/// failed simulation finds it.
+async fn broadcast_after_lookups<S: crate::store::AtomicStore + 'static>(
     tx_bytes: &[u8],
     before: RecoveryLookup,
     lookup: RecoveryLookup,
-    store: Option<Arc<crate::store::MemoryStore>>,
+    store: Option<Arc<S>>,
     send_error: alloy_json_rpc::ErrorPayload,
 ) -> (B256, Result<B256, VerificationError>, usize) {
     use alloy::providers::mock::Asserter;
@@ -795,7 +800,12 @@ async fn broadcast_after_lookups(
     // The receipt lookup before the broadcast, the simulation, the failed
     // send, then the receipt lookup after it.
     push_lookup(before);
-    asserter.push_success(&Bytes::new());
+    if before == RecoveryLookup::Included {
+        asserter.push_failure_msg("nonce too low");
+        push_lookup(RecoveryLookup::Included);
+    } else {
+        asserter.push_success(&Bytes::new());
+    }
     asserter.push_failure(send_error);
     push_lookup(lookup);
     let provider =
@@ -963,8 +973,9 @@ async fn test_resend_after_unknown_outcome_recovers_receipt() {
     );
 
     // The first attempt left its own-broadcast record, so the resend that
-    // finds the transaction already mined settles it.
-    let (_, result, _) = broadcast_after_lookups(
+    // finds the transaction already mined settles it from that receipt,
+    // although simulating the mined transaction fails.
+    let (_, result, left) = broadcast_after_lookups(
         &tx_bytes,
         RecoveryLookup::Included,
         RecoveryLookup::Included,
@@ -973,6 +984,7 @@ async fn test_resend_after_unknown_outcome_recovers_receipt() {
     )
     .await;
     assert_eq!(result.expect("the resend settles"), tx_hash);
+    assert_eq!(left, 4, "nothing was simulated or sent");
 }
 
 // ==================== Transactions included before the broadcast ====================
@@ -1009,7 +1021,7 @@ async fn test_transaction_mined_before_broadcast_is_replayed() {
         Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
         "{error}"
     );
-    assert_eq!(left, 3, "nothing was simulated or sent");
+    assert_eq!(left, 4, "nothing was simulated or sent");
     assert!(store
         .get(&format!("mpp:charge:{tx_hash:#x}"))
         .await
@@ -1021,7 +1033,7 @@ async fn test_transaction_mined_before_broadcast_is_replayed() {
         &recovery_tx(),
         RecoveryLookup::Included,
         RecoveryLookup::Included,
-        None,
+        None::<Arc<crate::store::MemoryStore>>,
         already_known(),
     )
     .await;
@@ -1029,7 +1041,7 @@ async fn test_transaction_mined_before_broadcast_is_replayed() {
         result.expect_err("no own broadcast without a store").code,
         Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
     );
-    assert_eq!(left, 3, "nothing was simulated or sent");
+    assert_eq!(left, 4, "nothing was simulated or sent");
 }
 
 #[tokio::test]
@@ -1046,6 +1058,30 @@ async fn test_sponsored_transaction_mined_before_broadcast_is_replayed() {
         "{error}"
     );
     assert!(!sent, "nothing was simulated or sent");
+}
+
+/// A sponsored transaction this server sent for the same Challenge, mined
+/// before the retry, settles from the receipt found before the broadcast:
+/// its sponsored simulation, which a node fails for a mined transaction, and
+/// the send are skipped.
+#[tokio::test]
+async fn test_sponsored_own_transaction_mined_before_retry_settles() {
+    let charge = SponsoredServerMemoCharge::new();
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = charge
+        .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
+        .await;
+    assert_eq!(
+        result.expect_err("nothing landed yet").code,
+        Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown)
+    );
+
+    let (_, result, sent) = charge
+        .broadcast_after_lookups(&store, "challenge-123", already_known(), true, true)
+        .await;
+    assert_eq!(result.expect("own mined transaction settles"), tx_hash);
+    assert!(!sent, "nothing was simulated or sent");
+    assert!(own_broadcast_record(&store, tx_hash).await.is_none());
 }
 
 /// A transaction that reverted before its broadcast can never settle: it
@@ -1117,7 +1153,9 @@ async fn test_broadcast_record_read_failure_for_mined_transaction_is_not_replaye
 }
 
 /// A transaction already mined after this server's own broadcast for the same
-/// Challenge settles on retry; another Challenge's record does not count.
+/// Challenge settles on retry from the receipt found before the broadcast,
+/// with nothing simulated or sent: a node fails the simulation of a
+/// transaction it already mined. Another Challenge's record does not count.
 #[tokio::test]
 async fn test_transaction_mined_after_own_broadcast_settles() {
     let tx_bytes = recovery_tx();
@@ -1136,16 +1174,23 @@ async fn test_transaction_mined_after_own_broadcast_settles() {
             )
             .await
             .unwrap();
-        let (_, result, _) = broadcast_after_lookups(
+        let (_, result, left) = broadcast_after_lookups(
             &tx_bytes,
             RecoveryLookup::Included,
             RecoveryLookup::Included,
-            Some(store),
+            Some(store.clone()),
             already_known(),
         )
         .await;
+        assert_eq!(left, 4, "{challenge_id}: nothing was simulated or sent");
         if settles {
             assert_eq!(result.expect("own broadcast settles"), tx_hash);
+            assert!(own_broadcast_record(&store, tx_hash).await.is_none());
+            assert!(store
+                .get(&format!("mpp:charge:{tx_hash:#x}"))
+                .await
+                .unwrap()
+                .is_some());
         } else {
             assert_eq!(
                 result.expect_err("another Challenge's broadcast").code,
@@ -1181,6 +1226,152 @@ async fn test_failed_settlement_records_only_own_sends() {
             assert_eq!(record["challengeId"], "challenge-123", "{label}");
         }
     }
+
+    // A reverted transaction never settles: it leaves no record either.
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let (tx_hash, result) = broadcast_after_send_error(
+        &recovery_tx(),
+        RecoveryLookup::Reverted,
+        Some(store.clone()),
+        gateway_error(),
+    )
+    .await;
+    result.expect_err("the transaction reverted");
+    assert!(own_broadcast_record(&store, tx_hash).await.is_none());
+}
+
+/// A send the node refuses, or reports as a duplicate, after an earlier
+/// attempt for the same Challenge got no answer keeps that attempt's record:
+/// the earlier send may still land.
+#[tokio::test]
+async fn test_refused_resend_keeps_earlier_own_broadcast_record() {
+    for (label, send_error) in [
+        ("refused", refused_send()),
+        ("already known", already_known()),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        let tx_bytes = recovery_tx();
+        let (tx_hash, result) = broadcast_after_send_error(
+            &tx_bytes,
+            RecoveryLookup::Missing,
+            Some(store.clone()),
+            gateway_error(),
+        )
+        .await;
+        result.expect_err("nothing landed yet");
+        assert!(own_broadcast_record(&store, tx_hash).await.is_some());
+
+        let (_, result) = broadcast_after_send_error(
+            &tx_bytes,
+            RecoveryLookup::Missing,
+            Some(store.clone()),
+            send_error,
+        )
+        .await;
+        result.expect_err("nothing landed yet");
+        let record = own_broadcast_record(&store, tx_hash).await;
+        assert_eq!(
+            record.map(|record| record["challengeId"].clone()),
+            Some(serde_json::json!("challenge-123")),
+            "{label}"
+        );
+    }
+}
+
+/// A store whose writes of own-broadcast records fail, as a transient
+/// storage outage would.
+struct FailBroadcastWriteStore {
+    inner: crate::store::MemoryStore,
+}
+
+impl crate::store::Store for FailBroadcastWriteStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<serde_json::Value>, crate::store::StoreError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.inner.get(key)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        options: crate::store::PutOptions,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        if key.starts_with("mpp:charge:own-broadcast:") {
+            return Box::pin(async {
+                Err(crate::store::StoreError::Internal("unavailable".into()))
+            });
+        }
+        self.inner.put(key, value, options)
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.delete(key)
+    }
+}
+
+impl crate::store::AtomicStore for FailBroadcastWriteStore {
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut crate::store::UpdateFn<'a>,
+    ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+        if key.starts_with("mpp:charge:own-broadcast:") {
+            return Box::pin(async {
+                Err(crate::store::StoreError::Internal("unavailable".into()))
+            });
+        }
+        self.inner.update_raw(key, f)
+    }
+}
+
+/// The own-broadcast record is written before the send: when it cannot be
+/// written, nothing is sent, so a later resend can never find this server's
+/// own landed transaction unrecorded and refuse it as replayed. The
+/// submission claim is released for the retry.
+#[tokio::test]
+async fn test_unwritable_broadcast_record_sends_nothing() {
+    use crate::store::Store;
+
+    let store = Arc::new(FailBroadcastWriteStore {
+        inner: crate::store::MemoryStore::new(),
+    });
+    let tx_bytes = recovery_tx();
+    let (tx_hash, result, left) = broadcast_after_lookups(
+        &tx_bytes,
+        RecoveryLookup::Missing,
+        RecoveryLookup::Included,
+        Some(store.clone()),
+        gateway_error(),
+    )
+    .await;
+    let error = result.expect_err("the broadcast record could not be written");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Internal),
+        "{error}"
+    );
+    assert_eq!(left, 2, "simulated but not sent");
+    assert!(store
+        .get(&format!("mpp:charge:submission:{tx_hash:#x}"))
+        .await
+        .unwrap()
+        .is_none());
 }
 
 // ==================== Sponsored transfers without attribution ====================
@@ -1255,7 +1446,8 @@ impl SponsoredServerMemoCharge {
     /// As [`Self::broadcast_after_failed_send`], with the receipt lookup
     /// before the broadcast finding the co-signed transaction already mined
     /// when `mined_before`. Also returns whether it was simulated and sent:
-    /// otherwise nothing after that lookup was.
+    /// otherwise either nothing after that lookup was, or nothing after the
+    /// simulation.
     async fn broadcast_after_lookups<S: crate::store::AtomicStore + 'static>(
         &self,
         store: &Arc<S>,
@@ -1319,13 +1511,15 @@ impl SponsoredServerMemoCharge {
                 "feeToken": fee_token,
             })
         };
+        // A node fails the simulation of a transaction it already mined.
         asserter.push_success(&serde_json::json!("0x"));
         if mined_before {
             asserter.push_success(&receipt());
+            asserter.push_failure_msg("nonce too low");
         } else {
             asserter.push_success(&serde_json::Value::Null);
+            asserter.push_success(&serde_json::json!("0x"));
         }
-        asserter.push_success(&serde_json::json!("0x"));
         asserter.push_failure(send_error);
         if landed {
             asserter.push_success(&receipt());
@@ -1346,9 +1540,13 @@ impl SponsoredServerMemoCharge {
             )
             .await;
         // Either every mocked RPC call was consumed, or nothing after the
-        // receipt lookup before the broadcast: no simulation and no send.
+        // receipt lookup before the broadcast (no simulation and no send), or
+        // everything but the send and the receipt lookup after it.
         let left = asserter.read_q().len();
-        assert!(left == 0 || left == 3, "{left} mocked RPC calls left");
+        assert!(
+            left == 0 || left == 2 || left == 3,
+            "{left} mocked RPC calls left"
+        );
         (tx_hash, result, left == 0)
     }
 }
@@ -1815,15 +2013,16 @@ impl crate::store::AtomicStore for FailBroadcastReadStore {
 }
 
 /// A store fault while checking whether this server sent the transaction is
-/// a retryable error, not a replay that would ask the payer to pay again.
+/// a retryable error, not a replay that would ask the payer to pay again. It
+/// is read before the send, so nothing is sent.
 #[tokio::test]
 async fn test_sponsored_unbound_broadcast_read_fault_is_retryable() {
     let charge = SponsoredServerMemoCharge::new();
     let store = Arc::new(FailBroadcastReadStore {
         inner: crate::store::MemoryStore::new(),
     });
-    let (_, result) = charge
-        .broadcast_after_failed_send(&store, "challenge-123", already_known(), true)
+    let (_, result, sent) = charge
+        .broadcast_after_lookups(&store, "challenge-123", already_known(), false, true)
         .await;
     let error = result.expect_err("the broadcast record could not be read");
     assert_eq!(
@@ -1831,6 +2030,7 @@ async fn test_sponsored_unbound_broadcast_read_fault_is_retryable() {
         Some(crate::protocol::traits::ErrorCode::Internal),
         "got: {error}"
     );
+    assert!(!sent, "nothing was sent");
 }
 
 // ==================== Unsponsored transactions paying several challenges ====================
