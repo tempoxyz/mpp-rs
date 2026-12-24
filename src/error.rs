@@ -29,6 +29,22 @@ pub(crate) const INTERNAL_PROBLEM_TYPE_SUFFIX: &str = "internal-payment-error";
 /// error can carry RPC URLs or store paths, so it is never sent to clients.
 const INTERNAL_PROBLEM_DETAIL: &str = "An internal payment error occurred.";
 
+/// Problem type suffix for a payment whose outcome is unknown, as mppx's
+/// `PaymentOutcomeUnknownError`.
+pub(crate) const PAYMENT_OUTCOME_UNKNOWN_SUFFIX: &str = "payment-outcome-unknown";
+
+/// The detail of a `payment-outcome-unknown` problem, as mppx's message,
+/// naming the challenge the Credential paid when it is known.
+fn payment_outcome_unknown_detail(challenge_id: Option<&str>) -> String {
+    match challenge_id {
+        Some(id) => format!(
+            "Payment outcome is unknown after sending a credential for challenge \"{id}\". Do not blindly retry."
+        ),
+        None => "Payment outcome is unknown after sending a credential. Do not blindly retry."
+            .to_string(),
+    }
+}
+
 /// Default hint for payment-required errors.
 pub const HINT_PAYMENT_REQUIRED: &str = "Use a supported wallet to pay for this resource using one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md";
 
@@ -516,6 +532,11 @@ pub enum MppError {
     InvalidConfig(String),
 
     /// A signed payment may have been accepted. Reconcile its hash before paying again.
+    ///
+    /// Servers answer it with a 402 `payment-outcome-unknown` problem and no
+    /// challenge, as mppx's `PaymentOutcomeUnknownError`: the payment may
+    /// still settle, so a client sends the same Credential again rather than
+    /// paying twice.
     #[error("push payment outcome unknown (tx {transaction_hash}); reconcile before retrying")]
     PaymentOutcomeUnknown {
         /// Locally computed hash of the transaction whose broadcast was ambiguous.
@@ -1103,6 +1124,7 @@ impl MppError {
             Self::DeltaTooSmall(_) => Some("session/delta-too-small"),
             Self::ChannelNotFound(_) => Some("session/channel-not-found"),
             Self::ChannelClosed(_) => Some("session/channel-finalized"),
+            Self::PaymentOutcomeUnknown { .. } => Some(PAYMENT_OUTCOME_UNKNOWN_SUFFIX),
             _ => None,
         }
     }
@@ -1112,11 +1134,15 @@ impl MppError {
     /// problem type (`verification_failed`, `session.insufficient_balance`),
     /// except `credential_replayed` and `multiple_credentials`, which narrow
     /// the `invalid-challenge` and `bad-request` problems they answer with.
+    /// `PaymentOutcomeUnknown` keeps `broadcast_outcome_unknown`, the code of
+    /// mppx's `BroadcastOutcomeUnknownError` a client reports for its own
+    /// broadcast, while its problem details carry `payment_outcome_unknown`,
+    /// as mppx's `PaymentOutcomeUnknownError`.
     /// Errors that are not payment problems have a code when mppx gives
-    /// their counterpart one (`broadcast_outcome_unknown`,
-    /// `tempo.zone_settlement_pending`, `tempo.spending_limit_exceeded`,
-    /// `legacy_unicode_escaped_challenge`), and `None` otherwise; servers
-    /// answer them as `internal_payment_error` whatever their code.
+    /// their counterpart one (`tempo.zone_settlement_pending`,
+    /// `tempo.spending_limit_exceeded`, `legacy_unicode_escaped_challenge`),
+    /// and `None` otherwise; servers answer them as `internal_payment_error`
+    /// whatever their code.
     ///
     /// Match on it, never on the message, which may change in any release.
     pub fn code(&self) -> Option<&'static str> {
@@ -1146,8 +1172,8 @@ impl MppError {
             Self::DeltaTooSmall(_) => "session.delta_too_small",
             Self::ChannelNotFound(_) => "session.channel_not_found",
             Self::ChannelClosed(_) => "session.channel_finalized",
-            // Operator errors, which are not payment problems.
             Self::PaymentOutcomeUnknown { .. } => "broadcast_outcome_unknown",
+            // Operator errors, which are not payment problems.
             Self::ZoneSettlementPending { .. } => "tempo.zone_settlement_pending",
             #[cfg(all(feature = "client", feature = "tempo"))]
             Self::Tempo(error) => return error.code(),
@@ -1283,23 +1309,35 @@ impl PaymentError for MppError {
             Self::ChannelClosed(_) => PaymentErrorDetails::session("channel-finalized")
                 .with_title("Channel Finalized")
                 .with_status(410),
+            Self::PaymentOutcomeUnknown { .. } => {
+                PaymentErrorDetails::core(PAYMENT_OUTCOME_UNKNOWN_SUFFIX)
+                    .with_title("Payment Outcome Unknown")
+                    .with_status(402)
+            }
             // Errors that are not payment problems are the server's own
             // failures, reported as the spec's internal-payment-error.
             _ => PaymentErrorDetails::core(INTERNAL_PROBLEM_TYPE_SUFFIX)
                 .with_title("Internal Payment Error")
                 .with_status(500),
         }
-        .with_detail(if self.is_payment_problem() {
-            self.to_string()
-        } else {
-            INTERNAL_PROBLEM_DETAIL.to_string()
+        .with_detail(match self {
+            // mppx's message, which names the challenge the Credential paid
+            // when there is one; the Display text is for the client's caller.
+            Self::PaymentOutcomeUnknown { .. } => payment_outcome_unknown_detail(challenge_id),
+            _ if self.is_payment_problem() => self.to_string(),
+            _ => INTERNAL_PROBLEM_DETAIL.to_string(),
         });
         // A replay or a second credential answers with its parent's problem
         // type; its code tells it apart. A legacy-escaped challenge's code is
         // for the client's operator, so its problem keeps the type's code.
-        if let Some(code) = self
-            .code()
-            .filter(|_| self.is_payment_problem() && !self.is_legacy_unicode_escape())
+        // An unknown outcome's code names a client's own broadcast; its
+        // problem carries mppx's, derived from the type.
+        let code = match self {
+            Self::PaymentOutcomeUnknown { .. } => None,
+            _ => self.code(),
+        };
+        if let Some(code) =
+            code.filter(|_| self.is_payment_problem() && !self.is_legacy_unicode_escape())
         {
             problem = problem.with_code(code);
         }
@@ -1535,15 +1573,57 @@ mod tests {
         );
     }
 
+    /// Its code names a client's own broadcast, as mppx's
+    /// `BroadcastOutcomeUnknownError`; servers answer it as mppx's
+    /// `PaymentOutcomeUnknownError`.
     #[test]
-    fn test_operator_errors_have_codes_but_answer_as_internal() {
+    fn test_payment_outcome_unknown_answers_as_payment_outcome_unknown() {
         let broadcast = MppError::PaymentOutcomeUnknown {
             transaction_hash: "0xabc".into(),
         };
         assert_eq!(broadcast.code(), Some("broadcast_outcome_unknown"));
         assert_eq!(code(&broadcast), Some("broadcast_outcome_unknown"));
-        // Servers answer an operator error as internal-payment-error.
+        assert!(broadcast.is_payment_problem());
         let problem = broadcast.to_problem_details(None);
+        assert_eq!(
+            problem.problem_type,
+            format!("{CORE_PROBLEM_TYPE_BASE}/payment-outcome-unknown")
+        );
+        assert_eq!(problem.title, "Payment Outcome Unknown");
+        assert_eq!(problem.status, 402);
+        assert_eq!(problem.code.as_deref(), Some("payment_outcome_unknown"));
+        assert_eq!(
+            problem.detail,
+            "Payment outcome is unknown after sending a credential. Do not blindly retry."
+        );
+        assert!(problem.challenge_id.is_none());
+        assert_eq!(
+            broadcast
+                .to_problem_details(Some("challenge-123"))
+                .challenge_id
+                .as_deref(),
+            Some("challenge-123")
+        );
+    }
+
+    #[test]
+    fn test_operator_errors_have_codes_but_answer_as_internal() {
+        let zone = MppError::ZoneSettlementPending {
+            challenge: Box::new(crate::protocol::core::PaymentChallenge::new(
+                "challenge-123",
+                "api.example.com",
+                "tempo",
+                "charge",
+                crate::protocol::core::Base64UrlJson::from_value(&serde_json::json!({})).unwrap(),
+            )),
+            challenge_id: "challenge-123".into(),
+            sender_tag: String::new(),
+            sender_tags: Vec::new(),
+            zone_id: 1,
+        };
+        assert_eq!(zone.code(), Some("tempo.zone_settlement_pending"));
+        // Servers answer an operator error as internal-payment-error.
+        let problem = zone.to_problem_details(None);
         assert_eq!(problem.status, 500);
         assert_eq!(problem.code.as_deref(), Some("internal_payment_error"));
 

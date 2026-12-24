@@ -170,14 +170,16 @@ impl IntoResponse for PaymentOffers {
 ///
 /// Payment problems (expired, invalid challenge, failed verification, …) are
 /// answered with the problem's status and one fresh `WWW-Authenticate`
-/// challenge per offer. A server-side failure (`5xx`), a final `403` or a
-/// `bad-request` (more than one credential) is answered without a
-/// challenge, so that clients do not pay again when paying would not help.
+/// challenge per offer. A server-side failure (`5xx`), a final `403`, a
+/// `bad-request` (more than one credential) or a `payment-outcome-unknown`
+/// is answered without a challenge, so that clients do not pay again when
+/// paying would not help.
 #[derive(Debug)]
 pub struct PaymentProblem {
     /// Problem details sent as the `application/problem+json` body.
     pub problem: PaymentErrorDetails,
-    /// Fresh challenges for retry. Not sent with a `5xx`, `403` or `bad-request` problem.
+    /// Fresh challenges for retry. Not sent with a `5xx`, `403`, `bad-request`
+    /// or `payment-outcome-unknown` problem.
     pub offers: Vec<PaymentChallenge>,
 }
 
@@ -185,8 +187,8 @@ impl PaymentProblem {
     /// Build the response for `error`, retryable with `offers`.
     ///
     /// The problem references the first offer's challenge id. A problem
-    /// answered without a challenge (`5xx`, `403` or `bad-request`) drops the offers and
-    /// references none.
+    /// answered without a challenge (`5xx`, `403`, `bad-request` or
+    /// `payment-outcome-unknown`) drops the offers and references none.
     pub fn new(error: &impl PaymentError, offers: Vec<PaymentChallenge>) -> Self {
         let problem = error.to_problem_details(None);
         if !sends_challenges(&problem) {
@@ -203,13 +205,16 @@ impl PaymentProblem {
 }
 
 /// Whether a problem with `status` is answered with fresh challenges: a
-/// server-side failure, a final `403` or a `bad-request` (more than one
-/// credential, which the core spec answers without a challenge) is not.
+/// server-side failure, a final `403`, a `bad-request` (more than one
+/// credential, which the core spec answers without a challenge) or a
+/// `payment-outcome-unknown` (the payment may still settle, so a client may
+/// only send the same Credential again, as in mppx) is not.
 fn sends_challenges(problem: &PaymentErrorDetails) -> bool {
     let status = StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     !(status.is_server_error()
         || status == StatusCode::FORBIDDEN
-        || problem.problem_type.ends_with("/bad-request"))
+        || problem.problem_type.ends_with("/bad-request")
+        || problem.problem_type.ends_with("/payment-outcome-unknown"))
 }
 
 impl IntoResponse for PaymentProblem {
@@ -444,7 +449,8 @@ impl MppChargeRejection {
     ///
     /// `offers` generates the fresh challenges; it is only called for payment
     /// problems a new payment can resolve, since a server-side failure, a
-    /// `403` or a `bad-request` is not answered with a challenge.
+    /// `403`, a `bad-request` or a `payment-outcome-unknown` is not
+    /// answered with a challenge.
     fn from_error(
         error: MppError,
         offers: impl FnOnce() -> Result<Vec<PaymentChallenge>, String>,

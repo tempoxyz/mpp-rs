@@ -260,6 +260,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // A Payment credential the caller attached whose funds already moved:
         // a 402 answering it is not paid again.
         let mut attached_broadcast = attached_broadcast_credential(request.headers());
+        // A charge Credential the caller attached, reported if payment-outcome-unknown
+        // answers it, as mppx's `initialCharge`.
+        let attached_charge = attached_charge_credential(request.headers());
         // A Payment credential the caller attached that can't be read (over
         // the size limit, or not decodable) may carry a payment already made:
         // as mppx does, the server's 402 answering it is final.
@@ -270,9 +273,14 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // Set while the last request sent is such a HEAD.
         let head = *request.method() == Method::HEAD;
         let mut head_credential_sent = head && carries_payment_credential(request.headers());
-        // Set once payment-expired answers a Credential this flow sent: from
-        // then on only that Credential may be sent again.
+        // Set once payment-expired or payment-outcome-unknown answers a
+        // Credential this flow sent: from then on only that Credential may be
+        // sent again.
         let mut resend_only = false;
+        // Set once payment-outcome-unknown answers a Credential this flow sent,
+        // as mppx's lifecycle `unknown`: its payment may still settle, so a
+        // request that stops without a settled payment reports it.
+        let mut unknown = false;
 
         let retry = request.try_clone();
         // The provider sees the request as the caller built it.
@@ -389,6 +397,28 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 })
         };
 
+        // As mppx does, payment-outcome-unknown answering a Credential the
+        // caller attached ends the request: it is not sent again, and its
+        // payment may still settle, so it is reported to reconcile. One whose
+        // payment already moved funds raises its transaction hash, as below for
+        // a 402 that offers a Challenge, while a paid round is allowed.
+        if attached_charge.is_some() || attached_broadcast.is_some() {
+            let problem;
+            (resp, problem) = read_problem_type(resp).await;
+            if outcome_unknown_problem(&problem) {
+                if self.max_payment_retries > 0 {
+                    if let Some((header, credential)) = attached_broadcast.take() {
+                        return Err(self
+                            .attached_outcome_unknown(header, credential, resp.status())
+                            .await);
+                    }
+                }
+                if let Some(attached) = attached_charge {
+                    return Ok(self.report_attached(attached, resp).await);
+                }
+            }
+        }
+
         let mut paid_challenge_ids = HashSet::new();
         // Challenges whose Credential was sent and not voided (committed, or
         // left unsettled because the payment may have settled): never paid
@@ -436,17 +466,28 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // paying another could pay twice. That holds for the rest of the
             // request: a later answer without the problem doesn't say the
             // Credential failed either.
-            if previous.is_some() && !resend_only {
+            // So does payment-outcome-unknown, which offers no Challenge: the
+            // payment may still settle. It is read for every answer to a
+            // Credential this flow sent, as mppx does.
+            let mut resend_unknown = false;
+            if previous.is_some() {
                 let problem;
                 (resp, problem) = read_problem_type(resp).await;
+                resend_unknown = outcome_unknown_problem(&problem);
+                unknown |= resend_unknown;
                 // A problem document not read whole within mppx's bound may
                 // be payment-expired too, so it is answered as one.
-                resend_only = match problem {
-                    Problem::Read(problem) => problem.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM),
-                    Problem::Unread => true,
-                };
+                resend_only |= resend_unknown
+                    || match problem {
+                        Problem::Read(problem) => {
+                            problem.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM)
+                        }
+                        Problem::Unread => true,
+                    };
             }
             let expired = resend_only;
+            // Whether an end of the request reports the Credential sent last.
+            let report = unknown || head_credential_sent;
 
             let www_auth_values: Vec<&[u8]> = resp
                 .headers()
@@ -455,28 +496,34 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 .map(|v| v.as_bytes())
                 .collect();
 
-            if www_auth_values.is_empty() {
-                reject(previous.take()).await?;
+            if www_auth_values.is_empty() && !resend_unknown {
                 if !paid_challenge_ids.is_empty() {
-                    return Ok(resp);
+                    return self.stop(previous.take(), report, resp).await;
                 }
+                reject(previous.take()).await?;
                 return Err(self.fail(None, HttpError::MissingChallenge).await);
             }
 
             // A challenge escaped by an older server is skipped like an
             // unusable offer, before anything is signed.
             let mut legacy_escape = None;
-            let challenges: Vec<_> = parse_payable_challenges(www_auth_values)
-                .into_iter()
-                .filter_map(|result| match result {
-                    Ok(challenge) => Some(challenge),
-                    Err(error) if error.is_legacy_unicode_escape() => {
-                        legacy_escape.get_or_insert(error);
-                        None
-                    }
-                    Err(_) => None,
-                })
-                .collect();
+            // As mppx does, payment-outcome-unknown is answered as if it offered
+            // again the Challenge of the Credential sent last, whatever it
+            // offers: that Credential goes again as it is (below).
+            let challenges: Vec<_> = match previous.as_ref().filter(|_| resend_unknown) {
+                Some((_, pending)) => vec![pending.challenge().clone()],
+                None => parse_payable_challenges(www_auth_values)
+                    .into_iter()
+                    .filter_map(|result| match result {
+                        Ok(challenge) => Some(challenge),
+                        Err(error) if error.is_legacy_unicode_escape() => {
+                            legacy_escape.get_or_insert(error);
+                            None
+                        }
+                        Err(_) => None,
+                    })
+                    .collect(),
+            };
 
             let safe_supported = challenges.iter().any(|challenge| {
                 exchange.check_challenge(challenge).is_ok()
@@ -571,10 +618,10 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         pending.commit().await.map_err(HttpError::Payment)?;
                         return Ok(resp);
                     }
-                    reject(previous.take()).await?;
                     if !paid_challenge_ids.is_empty() {
-                        return Ok(resp);
+                        return self.stop(previous.take(), report, resp).await;
                     }
+                    reject(previous.take()).await?;
                     if digest_refused {
                         return Err(self
                             .fail(
@@ -636,34 +683,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // withdrawal) is not paid: paying the new Challenge would pay
             // twice, so hand back its transaction hash to reconcile instead.
             if let Some((header, credential)) = attached_broadcast.take() {
-                let transaction_hash = broadcast_hash(&credential).unwrap_or_default();
-                let error = HttpError::Payment(MppError::PaymentOutcomeUnknown {
-                    transaction_hash: transaction_hash.clone(),
-                });
-                let echo = &credential.challenge;
-                let mut attached = PaymentChallenge::new(
-                    echo.id.clone(),
-                    echo.realm.clone(),
-                    echo.method.clone(),
-                    echo.intent.clone(),
-                    echo.request.clone(),
-                );
-                attached.expires = echo.expires.clone();
-                attached.description = echo.description.clone();
-                attached.digest = echo.digest.clone();
-                attached.opaque = echo.opaque.clone();
-                self.events
-                    .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
-                        challenge: Some(attached),
-                        error: error.to_string(),
-                        reason: Some(PaymentFailureReason::OutcomeUnknown {
-                            status: Some(resp.status().as_u16()),
-                            credential: header,
-                            transaction_hash: Some(transaction_hash),
-                        }),
-                    }))
-                    .await;
-                return Err(error.into());
+                return Err(self
+                    .attached_outcome_unknown(header, credential, resp.status())
+                    .await);
             }
             if std::mem::take(&mut attached_unreadable) {
                 return Ok(resp);
@@ -672,14 +694,19 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // As mppx does, a 402 answering a HEAD that carried a Credential is
             // final unless it offers again the Challenge of the Credential this
             // flow sent, which is resent below: it may answer a replay, so
-            // paying a new Challenge could pay twice.
+            // paying a new Challenge could pay twice. The Credential, which
+            // may still settle, is reported (mppx's `finishSent`).
             if head_credential_sent
                 && previous
                     .as_ref()
                     .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
             {
-                reject(previous.take()).await?;
-                return Ok(resp);
+                if previous.is_none() {
+                    if let Some(attached) = attached_charge {
+                        return Ok(self.report_attached(attached, resp).await);
+                    }
+                }
+                return self.stop(previous.take(), true, resp).await;
             }
 
             // A 402 answering a session Credential is final unless it offers
@@ -712,8 +739,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     .as_ref()
                     .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
             {
-                reject(previous.take()).await?;
-                return Ok(resp);
+                return self.stop(previous.take(), report, resp).await;
             }
 
             // As mppx does, the Challenge just answered, offered again, gets the
@@ -741,9 +767,14 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         pending.rollback().await.map_err(HttpError::Payment)?;
                         return Err(self.fail(Some(challenge), HttpError::CrossRealmProof).await);
                     }
-                    if let Err(error) = exchange.prepare_challenge(&resp, &challenge).await {
-                        pending.rollback().await.map_err(HttpError::Payment)?;
-                        return Err(self.fail(Some(challenge), error).await);
+                    // payment-outcome-unknown offers no Challenge to prepare
+                    // proofs for: the Credential goes again as it is, proved
+                    // for the Challenge it pays as on the paid request (mppx).
+                    if !resend_unknown {
+                        if let Err(error) = exchange.prepare_challenge(&resp, &challenge).await {
+                            pending.rollback().await.map_err(HttpError::Payment)?;
+                            return Err(self.fail(Some(challenge), error).await);
+                        }
                     }
                     payment_attempt += 1;
                     let open_acknowledged = opens_session(pending.credential())
@@ -1127,20 +1158,45 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 previous = Some((challenge.id.clone(), pending));
                 continue;
             } else {
+                // As mppx does, the answer to the last round is read within a
+                // bound: payment-outcome-unknown there leaves the payment to
+                // reconcile, as does any 402 or error once it answered.
+                if status == StatusCode::PAYMENT_REQUIRED
+                    && !unknown
+                    && payment_attempt >= self.max_payment_retries
+                {
+                    let problem;
+                    (resp, problem) = read_problem_type(resp).await;
+                    unknown = outcome_unknown_problem(&problem);
+                }
                 pending.rollback().await.map_err(HttpError::Payment)?;
                 unvoided_challenge_ids.remove(&challenge.id);
+                if unknown && status.is_client_error() {
+                    let challenge = paid_challenge(&challenge, &credential);
+                    let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
+                    return Ok(self.report_unknown(challenge, reason, resp).await);
+                }
             }
 
             if settled {
                 // As mppx does, a 402 offering a Challenge this client could
                 // pay in another round is not paid: the push payment already
                 // moved funds, so hand back its transaction hash to reconcile
-                // instead. A 402 without one, or after the last round, is the
+                // instead. So does payment-outcome-unknown, which offers none.
+                // Any other 402 without one, or after the last round, is the
                 // server's final answer.
+                let mut refused = false;
                 if status == StatusCode::PAYMENT_REQUIRED
                     && payment_attempt < self.max_payment_retries
-                    && self.offers_payable_challenge(&resp)
                 {
+                    refused = self.offers_payable_challenge(&resp);
+                    if !refused {
+                        let problem;
+                        (resp, problem) = read_problem_type(resp).await;
+                        refused = outcome_unknown_problem(&problem);
+                    }
+                }
+                if refused {
                     let error = HttpError::Payment(MppError::PaymentOutcomeUnknown {
                         transaction_hash: credential
                             .payload
@@ -1187,6 +1243,92 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         .any(|challenge| {
             self.provider
                 .supports(challenge.method.as_str(), challenge.intent.as_str())
+        })
+    }
+
+    /// Reports a Credential the caller attached whose payment already moved
+    /// funds, answered by a 402 with `status`, and returns the error carrying
+    /// its transaction hash.
+    async fn attached_outcome_unknown<E>(
+        &self,
+        header: String,
+        credential: PaymentCredential,
+        status: StatusCode,
+    ) -> FlowError<E> {
+        let transaction_hash = broadcast_hash(&credential).unwrap_or_default();
+        let error = HttpError::Payment(MppError::PaymentOutcomeUnknown {
+            transaction_hash: transaction_hash.clone(),
+        });
+        self.events
+            .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
+                challenge: Some(echoed_challenge(&credential)),
+                error: error.to_string(),
+                reason: Some(PaymentFailureReason::OutcomeUnknown {
+                    status: Some(status.as_u16()),
+                    credential: header,
+                    transaction_hash: Some(transaction_hash),
+                }),
+            }))
+            .await;
+        error.into()
+    }
+
+    /// Reports a Credential whose payment may still settle, answered by
+    /// `resp`, as mppx's `finishSent`, and returns `resp`.
+    async fn report_unknown(
+        &self,
+        challenge: PaymentChallenge,
+        reason: Option<PaymentFailureReason>,
+        resp: Response,
+    ) -> Response {
+        self.events
+            .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
+                challenge: Some(challenge),
+                error: MppError::UnknownPaymentOutcome { reference: None }.to_string(),
+                reason,
+            }))
+            .await;
+        resp
+    }
+
+    /// Reports a charge Credential the caller attached, answered by `resp`,
+    /// whose payment may still settle, and returns `resp`.
+    async fn report_attached(
+        &self,
+        (header, credential): (String, PaymentCredential),
+        resp: Response,
+    ) -> Response {
+        let reason = PaymentFailureReason::OutcomeUnknown {
+            status: Some(resp.status().as_u16()),
+            credential: header,
+            transaction_hash: broadcast_hash(&credential),
+        };
+        self.report_unknown(echoed_challenge(&credential), Some(reason), resp)
+            .await
+    }
+
+    /// Ends the request with `resp` once it answered the Credential
+    /// `previous` sent, as mppx's `stop`: that Credential is refused, and
+    /// reported when its payment may still settle (`report`): once
+    /// payment-outcome-unknown answered it, or for a paid HEAD, whose 402 has
+    /// no body to say why.
+    async fn stop<E>(
+        &self,
+        previous: Option<(String, PendingPayment<P>)>,
+        report: bool,
+        resp: Response,
+    ) -> Result<Response, FlowError<E>> {
+        let sent = previous.as_ref().filter(|_| report).map(|(_, pending)| {
+            let credential = pending.credential().clone();
+            (paid_challenge(pending.challenge(), &credential), credential)
+        });
+        reject(previous).await?;
+        Ok(match sent {
+            Some((challenge, credential)) => {
+                let reason = outcome_unknown(Some(resp.status().as_u16()), &challenge, &credential);
+                self.report_unknown(challenge, reason, resp).await
+            }
+            None => resp,
         })
     }
 
@@ -1567,6 +1709,23 @@ fn broadcast_hash(credential: &PaymentCredential) -> Option<String> {
 /// charge's push hash or Zone withdrawal), with its `Payment` header value,
 /// as mppx's `getInitialBroadcastPayment`.
 fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, PaymentCredential)> {
+    attached_credential(headers, |credential| broadcast_hash(credential).is_some())
+}
+
+/// The first charge Credential the caller attached, with its `Payment`
+/// header value, as mppx's `initialCharge`.
+fn attached_charge_credential(headers: &HeaderMap) -> Option<(String, PaymentCredential)> {
+    attached_credential(headers, |credential| {
+        credential.challenge.intent.as_str() == "charge"
+    })
+}
+
+/// The first readable Payment credential in `Authorization` or
+/// `Payment-Authorization` that `matches`, with its `Payment` header value.
+fn attached_credential(
+    headers: &HeaderMap,
+    matches: impl Fn(&PaymentCredential) -> bool,
+) -> Option<(String, PaymentCredential)> {
     [AUTHORIZATION.as_str(), PAYMENT_AUTHORIZATION_HEADER]
         .into_iter()
         .flat_map(|name| headers.get_all(name))
@@ -1574,8 +1733,7 @@ fn attached_broadcast_credential(headers: &HeaderMap) -> Option<(String, Payment
         .filter_map(extract_payment_scheme)
         .find_map(|value| {
             let credential = parse_received_authorization(value).ok()?;
-            broadcast_hash(&credential)?;
-            Some((value.to_owned(), credential))
+            matches(&credential).then(|| (value.to_owned(), credential))
         })
 }
 
@@ -1711,8 +1869,45 @@ pub(crate) fn acknowledges_open(challenges: &[PaymentChallenge], open: &PaymentC
     })
 }
 
+/// The Challenge a Credential echoes.
+fn echoed_challenge(credential: &PaymentCredential) -> PaymentChallenge {
+    let echo = &credential.challenge;
+    let mut challenge = PaymentChallenge::new(
+        echo.id.clone(),
+        echo.realm.clone(),
+        echo.method.clone(),
+        echo.intent.clone(),
+        echo.request.clone(),
+    );
+    challenge.expires = echo.expires.clone();
+    challenge.description = echo.description.clone();
+    challenge.digest = echo.digest.clone();
+    challenge.opaque = echo.opaque.clone();
+    challenge
+}
+
+/// The Challenge `credential` pays: `selected`, unless a handler's
+/// Credential pays another offer (mppx's `credentialChallenge`).
+fn paid_challenge(selected: &PaymentChallenge, credential: &PaymentCredential) -> PaymentChallenge {
+    if constant_time_eq(&credential.challenge.id, &selected.id) {
+        selected.clone()
+    } else {
+        echoed_challenge(credential)
+    }
+}
+
 /// Problem type of a Credential whose Challenge expired before it was paid.
 pub(crate) const PAYMENT_EXPIRED_PROBLEM: &str = "https://paymentauth.org/problems/payment-expired";
+
+/// Problem type of a paid request whose payment may or may not have settled.
+/// It offers no Challenge.
+const PAYMENT_OUTCOME_UNKNOWN_PROBLEM: &str =
+    "https://paymentauth.org/problems/payment-outcome-unknown";
+
+/// Whether `problem`, read whole, is payment-outcome-unknown.
+fn outcome_unknown_problem(problem: &Problem) -> bool {
+    matches!(problem, Problem::Read(Some(problem)) if problem == PAYMENT_OUTCOME_UNKNOWN_PROBLEM)
+}
 
 /// Bytes of a problem document read to find its type, as mppx bounds a paid
 /// retry's error body (`maxErrorBodyBytes` in `bufferErrorBody`).

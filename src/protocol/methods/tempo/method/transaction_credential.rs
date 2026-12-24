@@ -1083,9 +1083,19 @@ where
                         );
                     }
                     let Some(receipt) = recovered else {
-                        return Err(VerificationError::network_error(format!(
-                            "Failed to broadcast: {broadcast_error}"
-                        )));
+                        let message = format!("Failed to broadcast: {broadcast_error}");
+                        // The node may hold the transaction, which may still
+                        // land: the client may only send the same Credential
+                        // again (mppx's `BroadcastOutcomeUnknownError`). A
+                        // refused send stays a server-side failure.
+                        return Err(if failure == SendFailure::Refused {
+                            VerificationError::network_error(message)
+                        } else {
+                            VerificationError::payment_outcome_unknown(
+                                message,
+                                format!("{final_hash:#x}"),
+                            )
+                        });
                     };
                     // A receipt this send cannot claim belongs to someone
                     // else's submission, unless this server sent it for this

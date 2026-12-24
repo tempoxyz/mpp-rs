@@ -308,6 +308,16 @@ fn test_rejection_problem_challenges_only_when_paying_again_helps() {
             false,
             "bad-request",
         ),
+        // The payment may still settle: a client may only send the same
+        // Credential again, as in mppx.
+        (
+            MppError::PaymentOutcomeUnknown {
+                transaction_hash: "0xabc".into(),
+            },
+            StatusCode::PAYMENT_REQUIRED,
+            false,
+            "payment-outcome-unknown",
+        ),
     ];
     for (error, status, challenged, suffix) in cases {
         let label = format!("{error:?}");

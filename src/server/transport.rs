@@ -165,10 +165,15 @@ impl Transport for HttpTransport {
         let mut problem = error.to_problem_details(None);
         let status = http_types::StatusCode::from_u16(problem.status)
             .unwrap_or(http_types::StatusCode::INTERNAL_SERVER_ERROR);
-        // More than one credential is a bad request, answered without a challenge.
+        // More than one credential is a bad request, answered without a
+        // challenge. So is an unknown payment outcome: the payment may still
+        // settle, so a client may only send the same Credential again (mppx).
         let retryable = !status.is_server_error()
             && status != http_types::StatusCode::FORBIDDEN
-            && !matches!(error.without_retry_after(), MppError::BadRequest(_));
+            && !matches!(
+                error.without_retry_after(),
+                MppError::BadRequest(_) | MppError::PaymentOutcomeUnknown { .. }
+            );
         // Name the challenge only when it is sent in `WWW-Authenticate`.
         if www_auth.is_some() && retryable {
             problem = problem.with_challenge_id(ctx.challenge.id.as_str());
@@ -530,6 +535,61 @@ mod tests {
             .contains_key(http_types::header::WWW_AUTHENTICATE));
         let body: serde_json::Value = serde_json::from_str(resp.body()).unwrap();
         assert!(body.get("challengeId").is_none());
+    }
+
+    /// As mppx's `answers an unknown payment outcome with a 402 problem and no
+    /// challenge`.
+    #[test]
+    fn test_http_respond_challenge_payment_outcome_unknown_has_no_challenge() {
+        let challenge = PaymentChallenge::new(
+            "test-id",
+            "test.example.com",
+            "tempo",
+            "charge",
+            crate::protocol::core::Base64UrlJson::from_value(
+                &serde_json::json!({"amount": "1000"}),
+            )
+            .unwrap(),
+        );
+        let req = http_types::Request::builder()
+            .uri("/test")
+            .header("Accept", "text/html")
+            .body(())
+            .unwrap();
+        let error = MppError::PaymentOutcomeUnknown {
+            transaction_hash: "0xabc".into(),
+        };
+
+        let resp = http().respond_challenge(ChallengeContext {
+            challenge: &challenge,
+            input: &req,
+            error: Some(&error),
+        });
+
+        assert_eq!(resp.status(), http_types::StatusCode::PAYMENT_REQUIRED);
+        assert!(!resp
+            .headers()
+            .contains_key(http_types::header::WWW_AUTHENTICATE));
+        assert!(!resp.headers().contains_key(http_types::header::RETRY_AFTER));
+        assert_eq!(
+            resp.headers()[http_types::header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        assert_eq!(
+            resp.headers()[http_types::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let body: serde_json::Value = serde_json::from_str(resp.body()).unwrap();
+        assert_eq!(
+            body["type"],
+            "https://paymentauth.org/problems/payment-outcome-unknown"
+        );
+        assert_eq!(body["title"], "Payment Outcome Unknown");
+        assert_eq!(body["status"], 402);
+        assert_eq!(body["code"], "payment_outcome_unknown");
+        // Nothing to pay: no challenge is named or quoted.
+        assert!(body.get("challengeId").is_none());
+        assert!(body.get("hint").is_none());
     }
 
     #[test]
