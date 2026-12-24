@@ -1200,6 +1200,260 @@ async fn test_transaction_mined_after_own_broadcast_settles() {
     }
 }
 
+/// A store whose first read of an own-broadcast record returns it and then
+/// deletes it, as a concurrent attempt that found the send was someone
+/// else's would before this attempt takes the submission claim.
+struct VanishingBroadcastStore {
+    inner: crate::store::MemoryStore,
+    reads: AtomicUsize,
+}
+
+impl crate::store::Store for VanishingBroadcastStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<serde_json::Value>, crate::store::StoreError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let value = self.inner.get(&key).await;
+            if key.starts_with("mpp:charge:own-broadcast:")
+                && self.reads.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                self.inner.delete(&key).await?;
+            }
+            value
+        })
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        options: crate::store::PutOptions,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.put(key, value, options)
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.delete(key)
+    }
+}
+
+impl crate::store::AtomicStore for VanishingBroadcastStore {
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut crate::store::UpdateFn<'a>,
+    ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+        self.inner.update_raw(key, f)
+    }
+}
+
+/// The own-broadcast record of a transaction found already mined is read
+/// again once the submission claim is held: a record deleted in between, by
+/// an attempt that found the send was someone else's, no longer lets the
+/// receipt settle, and the attempt is refused as a replay.
+#[tokio::test]
+async fn test_mined_own_broadcast_record_deleted_before_claim_is_replayed() {
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    let store = Arc::new(VanishingBroadcastStore {
+        inner: crate::store::MemoryStore::new(),
+        reads: AtomicUsize::new(0),
+    });
+    store
+        .put(
+            &format!("mpp:charge:own-broadcast:{tx_hash:#x}"),
+            serde_json::json!({
+                "challengeId": "challenge-123",
+                // 2100-01-01, in milliseconds.
+                "expires": 4_102_444_800_000u64,
+            }),
+            crate::store::PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (_, result, left) = broadcast_after_lookups(
+        &tx_bytes,
+        RecoveryLookup::Included,
+        RecoveryLookup::Included,
+        Some(store.clone()),
+        already_known(),
+    )
+    .await;
+    let error = result.expect_err("a record deleted before the claim must not settle");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        "{error}"
+    );
+    assert_eq!(left, 4, "nothing was simulated or sent");
+    assert_eq!(
+        store.reads.load(Ordering::SeqCst),
+        2,
+        "read again after the claim"
+    );
+    assert!(store
+        .get(&format!("mpp:charge:{tx_hash:#x}"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        store
+            .get(&format!("mpp:charge:submission:{tx_hash:#x}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the submission claim is released"
+    );
+}
+
+/// A store that records the TTL of each own-broadcast record written.
+struct RecordingTtlStore {
+    inner: crate::store::MemoryStore,
+    writes: std::sync::Mutex<Vec<(serde_json::Value, Option<std::time::Duration>)>>,
+}
+
+impl crate::store::Store for RecordingTtlStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<serde_json::Value>, crate::store::StoreError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.inner.get(key)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        options: crate::store::PutOptions,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        if key.starts_with("mpp:charge:own-broadcast:") {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((value.clone(), options.ttl));
+        }
+        self.inner.put(key, value, options)
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::store::StoreError>> + Send + '_>,
+    > {
+        self.inner.delete(key)
+    }
+}
+
+impl crate::store::AtomicStore for RecordingTtlStore {
+    fn update_raw<'a>(
+        &'a self,
+        key: &'a str,
+        f: &'a mut crate::store::UpdateFn<'a>,
+    ) -> crate::store::BoxFuture<'a, Result<(), crate::store::StoreError>> {
+        self.inner.update_raw(key, f)
+    }
+}
+
+/// The own-broadcast record a send with no answer leaves is written with a
+/// store TTL that ends at its `expires`, so a store drops it when nobody
+/// retries the send.
+#[tokio::test]
+async fn test_own_broadcast_record_expires_from_the_store_with_its_expires() {
+    let store = Arc::new(RecordingTtlStore {
+        inner: crate::store::MemoryStore::new(),
+        writes: std::sync::Mutex::new(Vec::new()),
+    });
+    let (tx_hash, result, _) = broadcast_after_lookups(
+        &recovery_tx(),
+        RecoveryLookup::Missing,
+        RecoveryLookup::Missing,
+        Some(store.clone()),
+        gateway_error(),
+    )
+    .await;
+    assert_eq!(
+        result.expect_err("nothing landed yet").code,
+        Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown)
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let writes = store.writes.lock().unwrap().clone();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let (record, ttl) = &writes[0];
+    let expires = record["expires"].as_u64().expect("logical expiry");
+    let ttl = ttl.expect("written with a store TTL").as_millis() as u64;
+    let remaining = expires - now;
+    assert!(
+        ttl >= remaining && ttl <= remaining + 5_000,
+        "ttl {ttl} ms, expires in {remaining} ms"
+    );
+    assert!(store
+        .get(&format!("mpp:charge:own-broadcast:{tx_hash:#x}"))
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// A lapsed own-broadcast record a store kept past its expiry is deleted
+/// when it is read.
+#[tokio::test]
+async fn test_lapsed_own_broadcast_record_is_deleted_when_read() {
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    let store = Arc::new(crate::store::MemoryStore::new());
+    store
+        .put(
+            &own_broadcast,
+            serde_json::json!({ "challengeId": "challenge-123", "expires": 1 }),
+            crate::store::PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (_, result, left) = broadcast_after_lookups(
+        &tx_bytes,
+        RecoveryLookup::Included,
+        RecoveryLookup::Included,
+        Some(store.clone()),
+        already_known(),
+    )
+    .await;
+    assert_eq!(
+        result.expect_err("a lapsed record is not own").code,
+        Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
+    );
+    assert_eq!(left, 4, "nothing was simulated or sent");
+    assert!(store.get(&own_broadcast).await.unwrap().is_none());
+}
+
 /// A broadcast of this server's own that does not settle leaves its record
 /// for the retry, whatever kind of charge it pays. A send the node refused,
 /// or a duplicate of someone else's submission, leaves none.
@@ -1240,14 +1494,17 @@ async fn test_failed_settlement_records_only_own_sends() {
     assert!(own_broadcast_record(&store, tx_hash).await.is_none());
 }
 
-/// A send the node refuses, or reports as a duplicate, after an earlier
-/// attempt for the same Challenge got no answer keeps that attempt's record:
-/// the earlier send may still land.
+/// A send the node refuses, reports as a duplicate, or whose receipt
+/// reverted, after an earlier attempt for the same Challenge got no answer
+/// keeps that attempt's record: the earlier send may still land. A later
+/// retry that finds it included then settles from its receipt without
+/// simulating or sending it again.
 #[tokio::test]
 async fn test_refused_resend_keeps_earlier_own_broadcast_record() {
-    for (label, send_error) in [
-        ("refused", refused_send()),
-        ("already known", already_known()),
+    for (label, send_error, lookup) in [
+        ("refused", refused_send(), RecoveryLookup::Missing),
+        ("already known", already_known(), RecoveryLookup::Missing),
+        ("reverted", gateway_error(), RecoveryLookup::Reverted),
     ] {
         let store = Arc::new(crate::store::MemoryStore::new());
         let tx_bytes = recovery_tx();
@@ -1258,21 +1515,35 @@ async fn test_refused_resend_keeps_earlier_own_broadcast_record() {
             gateway_error(),
         )
         .await;
-        result.expect_err("nothing landed yet");
+        assert_eq!(
+            result.expect_err("nothing landed yet").code,
+            Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown),
+            "{label}"
+        );
         assert!(own_broadcast_record(&store, tx_hash).await.is_some());
 
-        let (_, result) = broadcast_after_send_error(
-            &tx_bytes,
-            RecoveryLookup::Missing,
-            Some(store.clone()),
-            send_error,
-        )
-        .await;
-        result.expect_err("nothing landed yet");
+        let (_, result) =
+            broadcast_after_send_error(&tx_bytes, lookup, Some(store.clone()), send_error).await;
+        result.expect_err("the retry's send was rejected");
         let record = own_broadcast_record(&store, tx_hash).await;
         assert_eq!(
             record.map(|record| record["challengeId"].clone()),
             Some(serde_json::json!("challenge-123")),
+            "{label}"
+        );
+
+        let (_, result, left) = broadcast_after_lookups(
+            &tx_bytes,
+            RecoveryLookup::Included,
+            RecoveryLookup::Included,
+            Some(store.clone()),
+            already_known(),
+        )
+        .await;
+        assert_eq!(result.expect("{label}: own included send settles"), tx_hash);
+        assert_eq!(left, 4, "{label}: nothing was simulated or sent");
+        assert!(
+            own_broadcast_record(&store, tx_hash).await.is_none(),
             "{label}"
         );
     }
@@ -1840,10 +2111,10 @@ async fn test_sponsored_unbound_unanswered_send_of_other_challenge_is_not_own() 
     assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
 }
 
-/// The own-broadcast record carries its own expiry, so it is written outside
-/// a store's capped live reservations and never takes one of their slots.
+/// The own-broadcast record is written with a store TTL, so it takes one of
+/// a capped store's live expiring slots until it expires or is deleted.
 #[tokio::test]
-async fn test_sponsored_unbound_broadcast_record_skips_capped_reservations() {
+async fn test_sponsored_unbound_broadcast_record_takes_an_expiring_slot() {
     use crate::store::Store;
 
     let charge = SponsoredServerMemoCharge::new();
@@ -1856,12 +2127,15 @@ async fn test_sponsored_unbound_broadcast_record_skips_capped_reservations() {
     let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
     let record = store.get(&own_broadcast).await.unwrap().unwrap();
     assert_eq!(record["challengeId"], "challenge-123");
+    let ttl = crate::store::PutOptions::with_ttl(std::time::Duration::from_secs(60));
     store
-        .put(
-            "other-reservation",
-            serde_json::json!(true),
-            crate::store::PutOptions::with_ttl(std::time::Duration::from_secs(60)),
-        )
+        .put("other-reservation", serde_json::json!(true), ttl)
+        .await
+        .expect_err("the record holds the only expiring slot");
+
+    store.delete(&own_broadcast).await.unwrap();
+    store
+        .put("other-reservation", serde_json::json!(true), ttl)
         .await
         .unwrap();
 }

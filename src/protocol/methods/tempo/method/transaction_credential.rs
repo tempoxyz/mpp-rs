@@ -715,6 +715,11 @@ where
     /// Whether this server sent `tx_hash` for `challenge_id` on an earlier
     /// attempt (mppx's `isOwnBroadcast`). A store fault is a retryable error,
     /// never a sign that the send came from elsewhere.
+    ///
+    /// A record read after its `expires` proves nothing and is deleted, best
+    /// effort, for stores that keep it past its TTL. The delete is conditional
+    /// on the record still being lapsed, so it never removes a fresh record
+    /// written in between.
     async fn is_own_broadcast(
         &self,
         tx_hash: B256,
@@ -723,13 +728,27 @@ where
         let Some(store) = &self.store else {
             return Ok(false);
         };
+        let key = own_broadcast_key(tx_hash);
         let record = store
-            .get(&own_broadcast_key(tx_hash))
+            .get(&key)
             .await
             .map_err(|e| VerificationError::internal(format!("Failed to read broadcast: {e}")))?;
-        Ok(record
-            .as_ref()
-            .is_some_and(|record| broadcast_record_holds(record, challenge_id, unix_now_ms())))
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let now = unix_now_ms();
+        if !broadcast_record_live(&record, now) {
+            let _ = store
+                .update(&key, |current| match current {
+                    Some(current) if !broadcast_record_live(&current, unix_now_ms()) => {
+                        Change::delete(())
+                    }
+                    _ => Change::noop(()),
+                })
+                .await;
+            return Ok(false);
+        }
+        Ok(broadcast_record_holds(&record, challenge_id, now))
     }
 
     /// Record that this server sent `tx_hash` for `challenge_id` (mppx's
@@ -740,10 +759,15 @@ where
     /// Challenge sent the transaction first, so this one cannot claim it.
     /// Returns whether the record now names this Challenge.
     ///
-    /// The record's `expires` bounds it, not a store TTL, as mppx writes it:
-    /// a TTL write would take a slot of the store's live reservations, which
-    /// it shares with proof replay protection
-    /// ([`MemoryStore::with_expiring_capacity`](crate::store::MemoryStore::with_expiring_capacity)).
+    /// The record is written with a store TTL that ends at its `expires`, so a
+    /// store drops a record nobody retries, such as one left by an abandoned
+    /// send. It takes one of the store's live expiring slots until then
+    /// ([`MemoryStore::with_expiring_capacity`](crate::store::MemoryStore::with_expiring_capacity)):
+    /// a full store fails the write, and nothing is sent.
+    ///
+    /// It is read and then written, not updated atomically: it is only
+    /// written or deleted while the submission claim for `tx_hash` is held,
+    /// so no other attempt writes it in between.
     async fn record_own_broadcast(
         &self,
         tx_hash: B256,
@@ -770,18 +794,22 @@ where
             .max(valid_before.unwrap_or(0).saturating_mul(1_000))
             .saturating_add(60_000);
         let key = own_broadcast_key(tx_hash);
+        match store.get(&key).await.map_err(failed)? {
+            Some(existing) if broadcast_record_holds(&existing, challenge_id, now) => {
+                return Ok(true)
+            }
+            Some(existing) if broadcast_record_live(&existing, now) => return Ok(false),
+            // Missing, or a lapsed record, which proves nothing: write it.
+            _ => {}
+        }
         let record = serde_json::json!({ "challengeId": challenge_id, "expires": record_expiry });
+        // The store keeps it exactly as long as its `expires`, at least 1 ms.
+        let ttl = std::time::Duration::from_millis(record_expiry.saturating_sub(now).max(1));
         store
-            .update(&key, |existing| match existing {
-                Some(existing) if broadcast_record_holds(&existing, challenge_id, now) => {
-                    Change::noop(true)
-                }
-                Some(existing) if broadcast_record_live(&existing, now) => Change::noop(false),
-                // Missing, or a lapsed record, which proves nothing: write it.
-                _ => Change::set(record.clone(), true),
-            })
+            .put(&key, record, crate::store::PutOptions::with_ttl(ttl))
             .await
-            .map_err(failed)
+            .map_err(failed)?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1050,6 +1078,16 @@ where
             let (receipt, submitted_elsewhere) = if let Some(receipt) = own_included {
                 // This server's own earlier broadcast for this Challenge is
                 // already included: settle from its receipt, sending nothing.
+                // The record was read before the submission claim was taken:
+                // read it again now that the claim is held, as a concurrent
+                // attempt that found the send was someone else's may have
+                // deleted it and released the claim in between. A failed
+                // read aborts.
+                if !self.is_own_broadcast(final_hash, challenge_id).await? {
+                    return Err(VerificationError::credential_replayed(
+                        "Transaction was already included onchain before this server broadcast it",
+                    ));
+                }
                 (receipt, false)
             } else {
                 // Simulation and the dedup claim took round trips since co-signing:
@@ -1266,14 +1304,15 @@ where
         // caught by its transaction hash claim.
         if result.is_err() {
             // The own-broadcast record written before the send stays for the
-            // retry. A reverted transaction drops it, and a send the node
-            // refused or a duplicate of someone else's submission drops the
-            // one this attempt wrote: this server has no evidence it sent the
-            // transaction. It is removed before the submission claim is
-            // released, so a concurrent retry that takes the released claim
-            // never leans on it.
+            // retry. A reverted transaction, a send the node refused or a
+            // duplicate of someone else's submission drops the record only
+            // when this attempt created it: a record an earlier attempt left
+            // after an unknown outcome stays, as that send may still land,
+            // and expires on its own. It is removed before the submission
+            // claim is released, so a concurrent retry that takes the
+            // released claim never leans on it.
             if let Some(store) = &self.store {
-                if reverted || (record_written && (send_rejected || duplicate_elsewhere)) {
+                if record_written && (reverted || send_rejected || duplicate_elsewhere) {
                     let _ = store.delete(&own_broadcast_key(final_hash)).await;
                 }
             }
