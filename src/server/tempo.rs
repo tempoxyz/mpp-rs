@@ -30,8 +30,6 @@ pub struct TempoConfig<'a> {
 ///
 /// Has smart defaults for everything; use builder methods to override.
 pub struct TempoBuilder {
-    pub(crate) currency: String,
-    pub(crate) currency_explicit: bool,
     pub(crate) currencies: Option<Vec<String>>,
     pub(crate) recipient: String,
     pub(crate) rpc_url: String,
@@ -56,7 +54,6 @@ pub struct TempoBuilder {
     pub(crate) requires_auth: bool,
     pub(crate) zones: Option<crate::protocol::methods::tempo::zone::Zones>,
     pub(crate) credential_grace: Option<std::time::Duration>,
-    pub(crate) zone_credential_grace: std::time::Duration,
 }
 
 impl TempoBuilder {
@@ -76,21 +73,11 @@ impl TempoBuilder {
         self
     }
 
-    /// Accept exactly one token currency.
-    ///
-    /// **Deprecated:** use [`currencies`](Self::currencies) with a one-element
-    /// list instead. Setting both `currency` and `currencies` is rejected by
-    /// [`Mpp::create()`](super::Mpp::create).
-    pub fn currency(mut self, addr: &str) -> Self {
-        self.currency = addr.to_string();
-        self.currency_explicit = true;
-        self
-    }
-
     /// Set the ordered list of accepted token currencies.
     ///
     /// The server issues one charge challenge per currency, in this order.
-    /// An explicit list replaces the defaults (see [`tempo()`]). Addresses
+    /// An explicit list replaces the defaults (see [`tempo()`]); a
+    /// one-element list accepts a single token. Addresses
     /// must be valid; duplicates are removed case-insensitively, keeping the
     /// first occurrence. An empty list is rejected by
     /// [`Mpp::create()`](super::Mpp::create).
@@ -326,21 +313,10 @@ impl TempoBuilder {
         self
     }
 
-    /// Deprecated alias of [`credential_grace`](Self::credential_grace), which
-    /// now covers `hash` Credentials too, as mppx's deprecated
-    /// `zoneCredentialGraceMs`. [`credential_grace`](Self::credential_grace)
-    /// wins when both are set.
-    #[deprecated(note = "use `credential_grace`, which also covers `hash` Credentials")]
-    pub fn zone_credential_grace(mut self, grace: std::time::Duration) -> Self {
-        self.zone_credential_grace = grace;
-        self
-    }
-
     /// The configured grace: [`credential_grace`](Self::credential_grace) when
-    /// set, else the deprecated
-    /// [`zone_credential_grace`](Self::zone_credential_grace).
+    /// set, else zero.
     pub(crate) fn resolved_credential_grace(&self) -> std::time::Duration {
-        self.credential_grace.unwrap_or(self.zone_credential_grace)
+        self.credential_grace.unwrap_or_default()
     }
 }
 
@@ -406,8 +382,6 @@ impl TempoBuilder {
 /// ```
 pub fn tempo(config: TempoConfig<'_>) -> TempoBuilder {
     TempoBuilder {
-        currency: crate::protocol::methods::tempo::DEFAULT_CURRENCY_MAINNET.to_string(),
-        currency_explicit: false,
         currencies: None,
         recipient: config.recipient.to_string(),
         rpc_url: crate::protocol::methods::tempo::DEFAULT_RPC_URL.to_string(),
@@ -432,7 +406,6 @@ pub fn tempo(config: TempoConfig<'_>) -> TempoBuilder {
         requires_auth: false,
         zones: None,
         credential_grace: None,
-        zone_credential_grace: std::time::Duration::ZERO,
     }
 }
 
@@ -477,20 +450,13 @@ pub type TempoProvider = alloy::providers::fillers::FillProvider<
 
 /// Resolve the ordered, deduplicated currencies a builder accepts.
 ///
-/// An explicit `currencies` list replaces the defaults, and the legacy
-/// `currency` option restricts acceptance to that one token. Otherwise the
+/// An explicit `currencies` list replaces the defaults. Otherwise the
 /// chain's defaults apply (OUSD first on known Tempo networks, pathUSD on
 /// unknown chains).
 pub(crate) fn resolve_currencies(builder: &TempoBuilder) -> crate::error::Result<Vec<String>> {
-    let candidates = match (&builder.currencies, builder.currency_explicit) {
-        (Some(_), true) => {
-            return Err(MppError::InvalidConfig(
-                "Specify either `currency` or `currencies`, not both.".into(),
-            ));
-        }
-        (Some(currencies), false) => currencies.clone(),
-        (None, true) => vec![builder.currency.clone()],
-        (None, false) => builder
+    let candidates = match &builder.currencies {
+        Some(currencies) => currencies.clone(),
+        None => builder
             .chain_id
             .and_then(KnownTempoNetwork::from_chain_id)
             .map_or(&[PATH_USD][..], KnownTempoNetwork::default_currencies)

@@ -99,7 +99,7 @@ impl ChargeValidation {
 ///         "stripe"
 ///     }
 ///
-///     fn verify(
+///     fn broadcast(
 ///         &self,
 ///         credential: &PaymentCredential,
 ///         request: &ChargeRequest,
@@ -107,7 +107,7 @@ impl ChargeValidation {
 ///         let credential = credential.clone();
 ///         let request = request.clone();
 ///         async move {
-///             // Verify with Stripe API using request.amount, request.currency, etc.
+///             // Charge with Stripe API using request.amount, request.currency, etc.
 ///             Ok(Receipt::success("stripe", "pi_xxx"))
 ///         }
 ///     }
@@ -125,7 +125,12 @@ impl ChargeValidation {
 ///     credential: PaymentCredential,
 ///     request: ChargeRequest,
 /// ) -> impl IntoResponse {
-///     match method.verify(&credential, &request).await {
+///     if method.supports_validation() {
+///         if let Err(e) = method.validate_for_broadcast(&credential, &request).await {
+///             return (StatusCode::PAYMENT_REQUIRED, e.to_string());
+///         }
+///     }
+///     match method.broadcast(&credential, &request).await {
 ///         Ok(receipt) => (StatusCode::OK, receipt.to_header()),
 ///         Err(e) => (StatusCode::PAYMENT_REQUIRED, e.to_string()),
 ///     }
@@ -229,7 +234,7 @@ pub trait ChargeMethod: Clone + Send + Sync {
     ///     }
     ///     Ok(())
     /// }
-    /// # async fn verify(&self, _: &PaymentCredential, _: &ChargeRequest)
+    /// # async fn broadcast(&self, _: &PaymentCredential, _: &ChargeRequest)
     /// #     -> Result<Receipt, VerificationError> { unimplemented!() }
     /// # }
     /// # let method = InvoiceMethod;
@@ -264,9 +269,9 @@ pub trait ChargeMethod: Clone + Send + Sync {
 
     /// Whether this method supports non-mutating validation.
     ///
-    /// Existing implementations default to the legacy combined verification
-    /// lifecycle. Methods overriding [`Self::validate`] must return `true` so
-    /// server acceptance paths validate before broadcasting.
+    /// Defaults to `false`: the server calls only [`Self::broadcast`].
+    /// Methods overriding [`Self::validate`] must return `true` so server
+    /// acceptance paths validate before broadcasting.
     fn supports_validation(&self) -> bool {
         false
     }
@@ -276,18 +281,8 @@ pub trait ChargeMethod: Clone + Send + Sync {
     ///
     /// [`crate::server::Mpp`] issues charge Challenges with the expiry grace
     /// marker while this is nonzero and lets such a Credential for an expired
-    /// Challenge reach the method within it. The default is
-    /// [`zone_credential_grace`](Self::zone_credential_grace), itself zero: no
-    /// grace.
+    /// Challenge reach the method within it. The default is zero: no grace.
     fn credential_grace(&self) -> std::time::Duration {
-        #[allow(deprecated)]
-        self.zone_credential_grace()
-    }
-
-    /// Deprecated: implement [`credential_grace`](Self::credential_grace),
-    /// which also covers `hash` Credentials. Read only by its default.
-    #[deprecated(note = "implement `credential_grace`, which also covers `hash` Credentials")]
-    fn zone_credential_grace(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
 
@@ -334,18 +329,20 @@ pub trait ChargeMethod: Clone + Send + Sync {
         self.validate(credential, request)
     }
 
-    /// Perform the terminal payment operation.
+    /// Perform the terminal payment operation and return its Receipt.
     ///
-    /// [`crate::server::Mpp`] calls [`Self::validate_for_broadcast`] first for split-lifecycle
-    /// methods. New methods should override this hook. The compatibility default
-    /// invokes the legacy combined [`Self::verify`] hook.
+    /// [`crate::server::Mpp`] calls [`Self::validate_for_broadcast`] first
+    /// for methods that [support validation](Self::supports_validation).
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Receipt)` - Payment was completed successfully
+    /// * `Err(VerificationError)` - Payment failed
     fn broadcast(
         &self,
         credential: &PaymentCredential,
         request: &ChargeRequest,
-    ) -> impl Future<Output = Result<Receipt, VerificationError>> + Send {
-        self.verify(credential, request)
-    }
+    ) -> impl Future<Output = Result<Receipt, VerificationError>> + Send;
 
     /// Perform the terminal operation after the server has authenticated the
     /// challenge HMAC and expiry. Direct callers must use `broadcast` unless
@@ -357,27 +354,6 @@ pub trait ChargeMethod: Clone + Send + Sync {
     ) -> impl Future<Output = Result<Receipt, VerificationError>> + Send {
         self.broadcast(credential, request)
     }
-
-    /// Legacy combined verification hook.
-    ///
-    /// Existing methods may implement only this hook. Split-lifecycle methods
-    /// should preserve it for direct consumers by calling validation followed
-    /// by broadcast, while server acceptance paths use those hooks directly.
-    ///
-    /// # Arguments
-    ///
-    /// * `credential` - The payment credential from the client
-    /// * `request` - The typed charge request (parsed from challenge)
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(Receipt)` - Payment was verified successfully
-    /// * `Err(VerificationError)` - Verification failed
-    fn verify(
-        &self,
-        credential: &PaymentCredential,
-        request: &ChargeRequest,
-    ) -> impl Future<Output = Result<Receipt, VerificationError>> + Send;
 }
 
 #[cfg(test)]
@@ -394,7 +370,7 @@ mod tests {
             "test"
         }
 
-        fn verify(
+        fn broadcast(
             &self,
             _credential: &PaymentCredential,
             _request: &ChargeRequest,
@@ -425,7 +401,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_charge_method_verify() {
+    async fn test_charge_method_broadcast() {
         let method = TestChargeMethod;
         let echo = ChallengeEcho {
             id: "test".into(),
@@ -446,34 +422,9 @@ mod tests {
             ..Default::default()
         };
 
-        let result = method.verify(&credential, &request).await;
+        let result = method.broadcast(&credential, &request).await;
         assert!(result.is_ok());
         let receipt = result.unwrap();
-        assert_eq!(receipt.reference, "test_ref");
-    }
-
-    #[tokio::test]
-    async fn test_charge_method_broadcast_falls_back_to_legacy_verify() {
-        let method = TestChargeMethod;
-        let echo = ChallengeEcho {
-            id: "test".into(),
-            realm: "test.com".into(),
-            method: "test".into(),
-            intent: "charge".into(),
-            request: crate::protocol::core::Base64UrlJson::from_raw("e30"),
-            expires: None,
-            description: None,
-            digest: None,
-            opaque: None,
-            header: None,
-        };
-        let credential = PaymentCredential::new(echo, PaymentPayload::hash("0x123"));
-
-        let receipt = method
-            .broadcast(&credential, &ChargeRequest::default())
-            .await
-            .unwrap();
-
         assert_eq!(receipt.reference, "test_ref");
     }
 

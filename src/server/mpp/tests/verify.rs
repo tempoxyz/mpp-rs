@@ -94,9 +94,10 @@ async fn test_payment_success_event_fires_after_verify() {
     let credential = test_credential("test-secret-key-at-least-32-bytes");
     let request = test_request();
     let seen = Arc::new(Mutex::new(None));
-    let _sub = payment.on_payment_success({
+    let _sub = payment.on(ServerEventKind::PaymentSuccess, {
         let seen = seen.clone();
-        move |ctx| {
+        move |event| {
+            let ServerEvent::PaymentSuccess(ctx) = event;
             *seen.lock().unwrap() = Some(ctx);
             async {}
         }
@@ -122,7 +123,7 @@ async fn test_payment_success_event_panic_does_not_fail_verify() {
     );
     let credential = test_credential("test-secret-key-at-least-32-bytes");
     let request = test_request();
-    let _sub = payment.on_payment_success(|_| async move {
+    let _sub = payment.on(ServerEventKind::PaymentSuccess, |_| async move {
         panic!("hook panic should be isolated");
         #[allow(unreachable_code)]
         ()
@@ -135,7 +136,7 @@ async fn test_payment_success_event_panic_does_not_fail_verify() {
 }
 
 #[tokio::test]
-async fn test_verify_credential_decodes_request() {
+async fn test_broadcast_credential_decodes_request() {
     let request = ChargeRequest {
         amount: "500000".into(),
         currency: "0x20c0000000000000000000000000000000000000".into(),
@@ -181,7 +182,7 @@ async fn test_verify_credential_decodes_request() {
         secret,
     );
 
-    let receipt = payment.verify_credential(&credential).await.unwrap();
+    let receipt = payment.broadcast_credential(&credential).await.unwrap();
 
     assert!(receipt.is_success());
     assert_eq!(receipt.reference, "0xabc123");
@@ -192,7 +193,7 @@ async fn test_verify_credential_decodes_request() {
 }
 
 #[tokio::test]
-async fn test_verify_credential_with_body_digest_accepts_matching_body() {
+async fn test_broadcast_credential_with_body_digest_accepts_matching_body() {
     let payment = Mpp::new(
         MockMethod,
         "api.example.com",
@@ -202,7 +203,7 @@ async fn test_verify_credential_with_body_digest_accepts_matching_body() {
     let credential = test_credential_with_body_digest("test-secret-key-at-least-32-bytes", body);
 
     let receipt = payment
-        .verify_credential_with_body(&credential, body)
+        .broadcast_credential_with_body(&credential, body)
         .await
         .unwrap();
 
@@ -210,7 +211,7 @@ async fn test_verify_credential_with_body_digest_accepts_matching_body() {
 }
 
 #[tokio::test]
-async fn test_verify_credential_with_body_digest_rejects_mismatch() {
+async fn test_broadcast_credential_with_body_digest_rejects_mismatch() {
     let payment = Mpp::new(
         MockMethod,
         "api.example.com",
@@ -222,7 +223,7 @@ async fn test_verify_credential_with_body_digest_rejects_mismatch() {
     );
 
     let err = payment
-        .verify_credential_with_body(&credential, br#"{"query":"tampered"}"#)
+        .broadcast_credential_with_body(&credential, br#"{"query":"tampered"}"#)
         .await
         .unwrap_err();
 
@@ -230,7 +231,7 @@ async fn test_verify_credential_with_body_digest_rejects_mismatch() {
 }
 
 #[tokio::test]
-async fn test_verify_credential_rejects_digest_without_body() {
+async fn test_broadcast_credential_rejects_digest_without_body() {
     let payment = Mpp::new(
         MockMethod,
         "api.example.com",
@@ -241,13 +242,13 @@ async fn test_verify_credential_rejects_digest_without_body() {
         br#"{"query":"paid"}"#,
     );
 
-    let err = payment.verify_credential(&credential).await.unwrap_err();
+    let err = payment.broadcast_credential(&credential).await.unwrap_err();
 
     assert!(err.message.contains("request body was not provided"));
 }
 
 #[tokio::test]
-async fn test_verify_credential_with_body_rejects_missing_digest() {
+async fn test_broadcast_credential_with_body_rejects_missing_digest() {
     let payment = Mpp::new(
         MockMethod,
         "api.example.com",
@@ -270,7 +271,7 @@ async fn test_verify_credential_with_body_rejects_missing_digest() {
     );
 
     let err = payment
-        .verify_credential_with_body(&credential, br#"{"query":"paid"}"#)
+        .broadcast_credential_with_body(&credential, br#"{"query":"paid"}"#)
         .await
         .unwrap_err();
 

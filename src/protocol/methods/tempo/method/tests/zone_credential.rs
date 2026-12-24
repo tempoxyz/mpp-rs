@@ -250,7 +250,7 @@ async fn test_zone_accepts_settled_withdrawal_bound_to_challenge() {
         true,
     );
     let receipt = method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap();
     assert_eq!(receipt.method.as_str(), "tempo");
@@ -269,7 +269,7 @@ async fn test_zone_validate_reports_push_mode_without_claiming() {
     assert_eq!(validation.details, serde_json::json!({ "mode": "push" }));
     // Validation claims nothing: the credential still verifies once.
     push_settlement(&asserter, &fixture);
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
 }
 
 #[tokio::test]
@@ -279,9 +279,9 @@ async fn test_zone_rejects_replayed_withdrawal() {
     let fixture = [WithdrawalFixture::new(tag_a(), challenge_memo(&challenge))];
     let (method, asserter) = zone_method(&fixture, true);
     let credential = zone_credential(&challenge, tag_a(), ZONE_ID);
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
     push_settlement(&asserter, &fixture);
-    let error = method.verify(&credential, &request).await.unwrap_err();
+    let error = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::CredentialReplayed));
     assert!(
         error
@@ -302,12 +302,12 @@ async fn test_zone_accepts_two_payments_settled_in_one_transaction() {
     ];
     let (method, asserter) = zone_method(&fixture, true);
     method
-        .verify(&zone_credential(&a, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&a, tag_a(), ZONE_ID), &request)
         .await
         .unwrap();
     push_settlement(&asserter, &fixture);
     method
-        .verify(&zone_credential(&b, tag_b(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&b, tag_b(), ZONE_ID), &request)
         .await
         .unwrap();
 }
@@ -319,7 +319,7 @@ async fn test_zone_rejects_withdrawal_bound_to_another_challenge() {
     let b = zone_challenge("challenge-b", &request);
     let (method, _) = zone_method(&[WithdrawalFixture::new(tag_a(), challenge_memo(&a))], true);
     let error = method
-        .verify(&zone_credential(&b, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&b, tag_a(), ZONE_ID), &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::CredentialReplayed));
@@ -337,7 +337,7 @@ async fn test_zone_rejects_withdrawal_without_mpp_memo() {
     let challenge = zone_challenge("challenge-a", &request);
     let (method, _) = zone_method(&[WithdrawalFixture::new(tag_a(), [0; 32])], true);
     let error = method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap_err();
     assert!(
@@ -417,7 +417,7 @@ async fn test_zone_rejects_mismatched_withdrawals() {
     for (name, fixture, expected) in cases {
         let (method, _) = zone_method(&[fixture], true);
         let error = method
-            .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+            .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
             .await
             .unwrap_err();
         assert!(error.message.contains(expected), "{name}: {error}");
@@ -433,7 +433,7 @@ async fn test_zone_rejects_reverted_settlement() {
         false,
     );
     let error = method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::TransactionFailed));
@@ -450,7 +450,7 @@ async fn assert_rejected_before_rpc(
     expected: &str,
 ) {
     let (method, asserter) = zone_method(&[], true);
-    let error = method.verify(&credential, request).await.unwrap_err();
+    let error = method.broadcast(&credential, request).await.unwrap_err();
     assert!(error.message.contains(expected), "{error}");
     assert_eq!(asserter.read_q().len(), 2);
 }
@@ -499,7 +499,7 @@ async fn test_zone_accepts_any_zone_when_zones_is_true() {
         true,
     );
     method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap();
 }
@@ -514,7 +514,7 @@ async fn test_zone_checks_portal_of_named_zone_when_zones_is_true() {
         true,
     );
     let error = method
-        .verify(&zone_credential(&challenge, tag_a(), 4), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), 4), &request)
         .await
         .unwrap_err();
     assert!(
@@ -546,7 +546,7 @@ async fn test_zone_rejects_invalid_zone_ids() {
             }),
         );
         let (method, asserter) = zone_method(&[], true);
-        let error = method.verify(&credential, &request).await.unwrap_err();
+        let error = method.broadcast(&credential, &request).await.unwrap_err();
         assert_eq!(
             error.code,
             Some(ErrorCode::InvalidCredential),
@@ -569,7 +569,7 @@ async fn test_zone_rejects_credential_without_settlement_hash() {
         }),
     );
     let (method, asserter) = zone_method(&[], true);
-    let error = method.verify(&credential, &request).await.unwrap_err();
+    let error = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::InvalidCredential), "{error}");
     assert_eq!(asserter.read_q().len(), 2);
 }
@@ -666,9 +666,6 @@ async fn test_zone_rejects_credential_in_relay_mode() {
         ChargeMethodTrait::broadcast(&method, &credential, &request)
             .await
             .unwrap_err(),
-        ChargeMethodTrait::verify(&method, &credential, &request)
-            .await
-            .unwrap_err(),
     ] {
         assert!(
             error.message.contains("not supported with a relay"),
@@ -705,7 +702,9 @@ async fn test_hash_credential_rejects_zone_settlement() {
     let fixture = [withdrawal];
     let (method, asserter) = zone_method(&fixture, true);
     let credential = settlement_hash_credential(&challenge);
-    assert_zone_settlement_hash_rejected(method.verify(&credential, &request).await.unwrap_err());
+    assert_zone_settlement_hash_rejected(
+        method.broadcast(&credential, &request).await.unwrap_err(),
+    );
     asserter.write_q().clear();
     push_settlement(&asserter, &fixture);
     assert_zone_settlement_hash_rejected(
@@ -727,14 +726,14 @@ async fn test_zone_batch_still_verifies_after_hash_credential_attempts() {
     ];
     let (method, asserter) = zone_method(&fixture, true);
     method
-        .verify(&zone_credential(&a, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&a, tag_a(), ZONE_ID), &request)
         .await
         .unwrap();
     // Someone tries to redeem the batch's settlement as a hash credential.
     push_settlement(&asserter, &fixture);
     assert_zone_settlement_hash_rejected(
         method
-            .verify(&settlement_hash_credential(&b), &request)
+            .broadcast(&settlement_hash_credential(&b), &request)
             .await
             .unwrap_err(),
     );
@@ -742,7 +741,7 @@ async fn test_zone_batch_still_verifies_after_hash_credential_attempts() {
     asserter.write_q().clear();
     push_settlement(&asserter, &fixture);
     method
-        .verify(&zone_credential(&b, tag_b(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&b, tag_b(), ZONE_ID), &request)
         .await
         .unwrap();
 }
@@ -809,12 +808,12 @@ async fn test_zone_settlement_redeemed_by_zone_credential_is_refused_as_hash_cre
     asserter.push_success(&portal_transfer_receipt(&fixture, true));
     asserter.push_success(&settlement_transaction(&fixture));
     method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap();
     asserter.push_success(&portal_transfer_receipt(&fixture, true));
     let error = method
-        .verify(&settlement_hash_credential(&challenge), &request)
+        .broadcast(&settlement_hash_credential(&challenge), &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::InvalidCredential), "{error}");
@@ -836,7 +835,7 @@ async fn test_hash_credential_refuses_portal_transfer() {
         asserter.push_success(&portal_transfer_receipt(&fixture, false));
         assert_no_matching_transfer(
             method
-                .verify(
+                .broadcast(
                     &settlement_hash_credential_from(&challenge, source),
                     &request,
                 )
@@ -847,9 +846,9 @@ async fn test_hash_credential_refuses_portal_transfer() {
     // The zone credential still redeems the settlement, once.
     push_settlement(&asserter, &fixture);
     let credential = zone_credential(&challenge, tag_a(), ZONE_ID);
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
     push_settlement(&asserter, &fixture);
-    let error = method.verify(&credential, &request).await.unwrap_err();
+    let error = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::CredentialReplayed), "{error}");
 }
 
@@ -864,7 +863,7 @@ async fn test_hash_credential_refuses_portal_transfer_whatever_validate_sender_s
     asserter.push_success(&portal_transfer_receipt(&fixture, false));
     assert_no_matching_transfer(
         method
-            .verify(&settlement_hash_credential(&challenge), &request)
+            .broadcast(&settlement_hash_credential(&challenge), &request)
             .await
             .unwrap_err(),
     );
@@ -938,11 +937,11 @@ async fn test_zone_credential_grace_accepts_settlement_before_expiry_once() {
     let credential = zone_credential(&challenge, tag_a(), ZONE_ID);
     push_settlement(&asserter, &fixture);
     asserter.push_success(&block_at(settled));
-    method.verify(&credential, &request).await.unwrap();
+    method.broadcast(&credential, &request).await.unwrap();
 
     push_settlement(&asserter, &fixture);
     asserter.push_success(&block_at(settled));
-    let error = method.verify(&credential, &request).await.unwrap_err();
+    let error = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::CredentialReplayed), "{error}");
 }
 
@@ -955,7 +954,7 @@ async fn test_zone_credential_grace_rejects_settlement_after_expiry() {
     push_settlement(&asserter, &fixture);
     asserter.push_success(&block_at(u64::try_from(expires).unwrap()));
     let error = method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
@@ -975,7 +974,7 @@ async fn test_zone_credential_grace_rejects_after_window_without_rpc() {
         // No RPC answers are queued: fetching the receipt would fail differently.
         let (method, _) = grace_method(&fixture, grace);
         let error = method
-            .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+            .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
             .await
             .unwrap_err();
         assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
@@ -992,7 +991,7 @@ async fn test_zone_credential_grace_needs_the_issuance_marker() {
     // No RPC answers are queued: fetching the receipt would fail differently.
     let (method, _) = grace_method(&fixture, std::time::Duration::from_secs(60));
     let error = method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
@@ -1020,7 +1019,7 @@ async fn test_zone_credential_grace_compares_block_milliseconds() {
         900,
     ));
     let error = method
-        .verify(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
+        .broadcast(&zone_credential(&challenge, tag_a(), ZONE_ID), &request)
         .await
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::Expired), "{error}");
@@ -1055,18 +1054,6 @@ fn test_credential_grace_is_at_most_five_minutes() {
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
     let error = ChargeMethod::new(provider.clone())
         .with_credential_grace(std::time::Duration::from_millis(300_001))
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("credential_grace must be at most"),
-        "{error}"
-    );
-    // The deprecated alias keeps the same bounds.
-    #[allow(deprecated)]
-    let error = ChargeMethod::new(provider.clone())
-        .with_zone_credential_grace(std::time::Duration::from_millis(300_001))
         .err()
         .unwrap();
     assert!(

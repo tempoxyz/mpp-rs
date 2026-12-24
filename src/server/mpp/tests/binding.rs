@@ -24,7 +24,7 @@ async fn test_hmac_verify_happy_path() {
     let echo = challenge.to_echo();
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
 
-    let receipt = mpp.verify_credential(&credential).await.unwrap();
+    let receipt = mpp.broadcast_credential(&credential).await.unwrap();
     assert!(receipt.is_success());
     assert_eq!(receipt.reference, "0xtxhash");
 }
@@ -46,7 +46,7 @@ async fn test_requires_auth_advertises_payment_authorization_header() {
 
     let credential =
         PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
-    let receipt = mpp.verify_credential(&credential).await.unwrap();
+    let receipt = mpp.broadcast_credential(&credential).await.unwrap();
     assert!(receipt.is_success());
 
     let implicit = create_hmac_test_mpp().charge("0.10").unwrap().remove(0);
@@ -101,7 +101,7 @@ async fn test_hmac_tampered_request_rejected() {
     echo.request = encoded;
 
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(
         result.unwrap_err().message.contains("mismatch"),
@@ -121,7 +121,7 @@ async fn test_hmac_tampered_realm_rejected() {
     echo.realm = "evil.example.com".into();
 
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(
         result.unwrap_err().message.contains("realm"),
@@ -139,7 +139,7 @@ async fn test_hmac_tampered_method_rejected() {
     echo.method = "evil-method".into();
 
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(
         result.unwrap_err().message.contains("mismatch"),
@@ -157,7 +157,7 @@ async fn test_hmac_tampered_intent_rejected() {
     echo.intent = "session".into();
 
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(
         result.unwrap_err().message.contains("mismatch"),
@@ -191,7 +191,7 @@ async fn test_pinned_currency_mismatch_rejected() {
     );
     echo.id = id;
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("currency"));
 }
@@ -219,7 +219,7 @@ async fn test_pinned_recipient_mismatch_rejected() {
     );
     echo.id = id;
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("recipient"));
 }
@@ -251,7 +251,7 @@ async fn test_pinned_chain_id_mismatch_rejected() {
     );
     echo.id = id;
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("chainId"));
 }
@@ -285,7 +285,7 @@ async fn test_pinned_chain_id_missing_rejected() {
     );
     echo.id = id;
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("chainId"));
 }
@@ -314,7 +314,7 @@ async fn test_charge_challenge_pins_chain_id() {
     for challenge in &challenges {
         let credential =
             PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
-        mpp.verify_credential(&credential)
+        mpp.broadcast_credential(&credential)
             .await
             .expect("a challenge issued by this handler must verify");
     }
@@ -354,7 +354,7 @@ async fn test_pinned_opaque_mismatch_rejected() {
     );
 
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
 
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("opaque"));
@@ -389,7 +389,7 @@ async fn test_pinned_opaque_configured_match_accepted() {
     let mpp = create_hmac_test_mpp().with_opaque(route_opaque());
     let credential = opaque_credential(Some(route_opaque()));
 
-    assert!(mpp.verify_credential(&credential).await.is_ok());
+    assert!(mpp.broadcast_credential(&credential).await.is_ok());
 }
 
 #[cfg(feature = "tempo")]
@@ -399,7 +399,7 @@ async fn test_pinned_opaque_configured_mismatch_rejected() {
     let other = Base64UrlJson::from_value(&serde_json::json!({"route": "b"})).unwrap();
     let credential = opaque_credential(Some(other));
 
-    let err = mpp.verify_credential(&credential).await.unwrap_err();
+    let err = mpp.broadcast_credential(&credential).await.unwrap_err();
     assert!(err.message.contains("opaque"));
 }
 
@@ -409,7 +409,7 @@ async fn test_pinned_opaque_configured_but_absent_rejected() {
     let mpp = create_hmac_test_mpp().with_opaque(route_opaque());
     let credential = opaque_credential(None);
 
-    let err = mpp.verify_credential(&credential).await.unwrap_err();
+    let err = mpp.broadcast_credential(&credential).await.unwrap_err();
     assert!(err.message.contains("opaque"));
 }
 
@@ -425,7 +425,7 @@ async fn test_pinned_opaque_charge_helper_roundtrips() {
     assert!(opaque["_mpp_nonce"].is_string());
 
     let credential = PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xbeef"));
-    assert!(mpp.verify_credential(&credential).await.is_ok());
+    assert!(mpp.broadcast_credential(&credential).await.is_ok());
 }
 
 #[cfg(feature = "tempo")]
@@ -449,7 +449,7 @@ async fn test_pinned_intent_mismatch_rejected() {
     );
     echo.id = id;
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("intent"));
 }
@@ -475,7 +475,7 @@ async fn test_pinned_method_mismatch_rejected() {
     );
     echo.id = id;
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("method"));
 }
@@ -489,7 +489,7 @@ async fn test_pinned_fields_pass_when_matching() {
     let challenge = mpp.charge("0.10").unwrap().remove(0);
     let echo = challenge.to_echo();
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let receipt = mpp.verify_credential(&credential).await.unwrap();
+    let receipt = mpp.broadcast_credential(&credential).await.unwrap();
     assert!(receipt.is_success());
 }
 
@@ -519,7 +519,7 @@ async fn test_hmac_charge_with_options_roundtrip() {
     // Roundtrip: credential built from this challenge verifies
     let echo = challenge.to_echo();
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
-    let receipt = mpp.verify_credential(&credential).await.unwrap();
+    let receipt = mpp.broadcast_credential(&credential).await.unwrap();
     assert!(receipt.is_success());
 }
 
@@ -546,7 +546,7 @@ async fn test_expired_challenge_rejected() {
     let echo = challenge.to_echo();
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
 
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code, Some(ErrorCode::Expired));
@@ -571,7 +571,7 @@ async fn test_non_expired_challenge_accepted() {
     let echo = challenge.to_echo();
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
 
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_ok(), "non-expired challenge should be accepted");
 }
 
@@ -607,7 +607,7 @@ async fn test_malformed_expires_rejected() {
     );
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
 
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     assert!(
         result.unwrap_err().message.contains("Invalid expires"),
@@ -653,7 +653,7 @@ async fn test_missing_expires_rejected() {
     };
     let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
 
-    let result = mpp.verify_credential(&credential).await;
+    let result = mpp.broadcast_credential(&credential).await;
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
@@ -989,7 +989,10 @@ async fn test_previous_secret_keys_verify_challenges_issued_before_rotation() {
     for challenge in [before, issued] {
         let credential =
             PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
-        let receipt = after_rotation.verify_credential(&credential).await.unwrap();
+        let receipt = after_rotation
+            .broadcast_credential(&credential)
+            .await
+            .unwrap();
         assert!(receipt.is_success());
     }
 
@@ -1000,7 +1003,7 @@ async fn test_previous_secret_keys_verify_challenges_issued_before_rotation() {
     let old = create_hmac_test_mpp().charge("0.10").unwrap().remove(0);
     let credential = PaymentCredential::new(old.to_echo(), PaymentPayload::hash("0xdeadbeef"));
     assert!(without_previous
-        .verify_credential(&credential)
+        .broadcast_credential(&credential)
         .await
         .is_err());
 }

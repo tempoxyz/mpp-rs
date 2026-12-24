@@ -1300,7 +1300,7 @@ mod route_replay {
         fn method(&self) -> &str {
             "tempo"
         }
-        fn verify(
+        fn broadcast(
             &self,
             _credential: &PaymentCredential,
             _request: &ChargeRequest,
@@ -1531,7 +1531,7 @@ mod currency_offers {
         fn method(&self) -> &str {
             "tempo"
         }
-        fn verify(
+        fn broadcast(
             &self,
             _credential: &PaymentCredential,
             _request: &ChargeRequest,

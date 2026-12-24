@@ -796,7 +796,7 @@ mod tests {
         assert!(!matches_channel("not json", "0xab"));
     }
 
-    use crate::client::PaymentEventFuture;
+    use crate::client::{ClientEventKind, PaymentEventFuture};
     use crate::protocol::core::{PaymentChallenge, PaymentCredential};
     use futures_util::{poll, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1070,7 +1070,7 @@ mod tests {
         proxy.event_deadline = Duration::from_millis(50);
         let failures = Arc::new(AtomicUsize::new(0));
         let count = failures.clone();
-        let _subscription = proxy.events.on_payment_failed(move |_| {
+        let _subscription = proxy.events.on(ClientEventKind::PaymentFailed, move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             async {}
         });
@@ -1174,7 +1174,7 @@ mod tests {
         let proxy = proxy(provider.clone());
         let failures = Arc::new(AtomicUsize::new(0));
         let count = failures.clone();
-        let _subscription = proxy.events.on_payment_failed(move |_| {
+        let _subscription = proxy.events.on(ClientEventKind::PaymentFailed, move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             async {}
         });
@@ -1207,7 +1207,7 @@ mod tests {
         let proxy = proxy(provider.clone());
         let failures = Arc::new(AtomicUsize::new(0));
         let count = failures.clone();
-        let _subscription = proxy.events.on_payment_failed(move |_| {
+        let _subscription = proxy.events.on(ClientEventKind::PaymentFailed, move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             async {}
         });

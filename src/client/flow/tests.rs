@@ -15,8 +15,8 @@ use tokio::net::TcpListener;
 
 use crate::client::flow::{send_with_exchange, Exchange};
 use crate::client::{
-    AcceptPaymentPolicy, ClientEvents, Fetch, HttpError, PaymentContext, PaymentFailureReason,
-    PaymentMiddleware, PaymentProvider,
+    AcceptPaymentPolicy, ClientEvent, ClientEventKind, ClientEvents, Fetch, HttpError,
+    PaymentContext, PaymentFailureReason, PaymentMiddleware, PaymentProvider,
 };
 use crate::error::MppError;
 use crate::protocol::core::{
@@ -951,7 +951,7 @@ async fn request_that_cannot_be_cloned_fails_only_when_challenged() {
 
         let events = ClientEvents::default();
         let failed = Arc::new(AtomicU32::new(0));
-        let _subscription = events.on_payment_failed({
+        let _subscription = events.on(ClientEventKind::PaymentFailed, {
             let failed = failed.clone();
             move |_| {
                 failed.fetch_add(1, Ordering::SeqCst);
@@ -1187,9 +1187,12 @@ async fn session_open_answered_with_a_new_challenge_is_not_dropped() {
             };
             let events = ClientEvents::default();
             let failed = Arc::new(Mutex::new(Vec::new()));
-            let _subscription = events.on_payment_failed({
+            let _subscription = events.on(ClientEventKind::PaymentFailed, {
                 let failed = failed.clone();
-                move |ctx| {
+                move |event| {
+                    let ClientEvent::PaymentFailed(ctx) = event else {
+                        unreachable!()
+                    };
                     failed.lock().unwrap().push(ctx);
                     async {}
                 }
@@ -1541,9 +1544,12 @@ async fn paid_server_error_reports_unknown_outcome() {
             let provider = TestProvider::default();
             let events = ClientEvents::default();
             let failed = Arc::new(Mutex::new(Vec::new()));
-            let _subscription = events.on_payment_failed({
+            let _subscription = events.on(ClientEventKind::PaymentFailed, {
                 let failed = failed.clone();
-                move |ctx| {
+                move |event| {
+                    let ClientEvent::PaymentFailed(ctx) = event else {
+                        unreachable!()
+                    };
                     failed.lock().unwrap().push(ctx);
                     async {}
                 }
@@ -1606,9 +1612,12 @@ async fn prepaid_server_error_reports_unknown_outcome() {
         };
         let events = ClientEvents::default();
         let failed = Arc::new(Mutex::new(Vec::new()));
-        let _subscription = events.on_payment_failed({
+        let _subscription = events.on(ClientEventKind::PaymentFailed, {
             let failed = failed.clone();
-            move |ctx| {
+            move |event| {
+                let ClientEvent::PaymentFailed(ctx) = event else {
+                    unreachable!()
+                };
                 failed.lock().unwrap().push(ctx);
                 async {}
             }
@@ -1823,9 +1832,12 @@ async fn refused_hash_credential_is_not_paid_again() {
 
         let events = ClientEvents::default();
         let failed = Arc::new(Mutex::new(Vec::new()));
-        let _subscription = events.on_payment_failed({
+        let _subscription = events.on(ClientEventKind::PaymentFailed, {
             let failed = failed.clone();
-            move |ctx| {
+            move |event| {
+                let ClientEvent::PaymentFailed(ctx) = event else {
+                    unreachable!()
+                };
                 failed.lock().unwrap().push(ctx);
                 async {}
             }
@@ -2153,9 +2165,12 @@ async fn unsent_paid_attempt_releases_only_unsettled_credentials() {
         let provider = TestProvider::default();
         let events = ClientEvents::default();
         let failed = Arc::new(Mutex::new(Vec::new()));
-        let _subscription = events.on_payment_failed({
+        let _subscription = events.on(ClientEventKind::PaymentFailed, {
             let failed = failed.clone();
-            move |ctx| {
+            move |event| {
+                let ClientEvent::PaymentFailed(ctx) = event else {
+                    unreachable!()
+                };
                 failed.lock().unwrap().push(ctx);
                 async {}
             }
@@ -2215,9 +2230,12 @@ async fn unsent_zone_credential_is_not_released() {
     };
     let events = ClientEvents::default();
     let failed = Arc::new(Mutex::new(Vec::new()));
-    let _subscription = events.on_payment_failed({
+    let _subscription = events.on(ClientEventKind::PaymentFailed, {
         let failed = failed.clone();
-        move |ctx| {
+        move |event| {
+            let ClientEvent::PaymentFailed(ctx) = event else {
+                unreachable!()
+            };
             failed.lock().unwrap().push(ctx);
             async {}
         }

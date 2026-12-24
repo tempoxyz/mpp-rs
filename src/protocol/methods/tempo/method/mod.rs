@@ -23,7 +23,7 @@
 //! let method = TempoChargeMethod::new(provider).with_store(Arc::new(MemoryStore::new()));
 //!
 //! // In your server handler:
-//! let receipt = method.verify(&credential, &request).await?;
+//! let receipt = method.broadcast(&credential, &request).await?;
 //! assert!(receipt.is_success());
 //! ```
 
@@ -221,7 +221,7 @@ fn ensure_submission_mode_allowed(
 /// let method = TempoChargeMethod::new(provider).with_store(Arc::new(MemoryStore::new()));
 ///
 /// // Verify a payment
-/// let receipt = method.verify(&credential, &request).await?;
+/// let receipt = method.broadcast(&credential, &request).await?;
 /// if receipt.is_success() {
 ///     println!("Payment verified: {}", receipt.reference);
 /// }
@@ -267,7 +267,7 @@ where
     /// Zero-amount proof credentials verified through [`Mpp`](crate::server::Mpp)
     /// are single-use by default too, in a separate in-memory store whose
     /// reservations expire with their Challenge. Proofs verified directly with
-    /// [`ChargeMethod::verify`](ChargeMethodTrait::verify) need
+    /// [`ChargeMethod::broadcast`](ChargeMethodTrait::broadcast) need
     /// [`with_store`](Self::with_store) to be single-use: their reservations
     /// never expire and are keyed by the client's Challenge ID, so a default store
     /// would grow with every proof.
@@ -335,21 +335,6 @@ where
         }
         self.credential_grace = grace;
         Ok(self)
-    }
-
-    /// Deprecated alias of [`with_credential_grace`](Self::with_credential_grace),
-    /// which now covers `hash` Credentials too, as mppx's deprecated
-    /// `zoneCredentialGraceMs`.
-    ///
-    /// # Errors
-    ///
-    /// As [`with_credential_grace`](Self::with_credential_grace).
-    #[deprecated(note = "use `with_credential_grace`, which also covers `hash` Credentials")]
-    pub fn with_zone_credential_grace(
-        self,
-        grace: std::time::Duration,
-    ) -> crate::error::Result<Self> {
-        self.with_credential_grace(grace)
     }
 
     /// Delegate credential validation and finalization to a Tempo API relay.
@@ -746,13 +731,6 @@ where
         self.credential_grace
     }
 
-    /// The same grace as [`credential_grace`](Self::credential_grace), so
-    /// wrappers that still forward the deprecated accessor keep it.
-    #[allow(deprecated)]
-    fn zone_credential_grace(&self) -> std::time::Duration {
-        self.credential_grace
-    }
-
     fn verifies_zone_credentials(&self) -> bool {
         self.relay.is_none()
     }
@@ -817,7 +795,7 @@ where
                 reject_relayed_zone_credential(&credential)?;
                 relay.broadcast(&credential, METHOD_NAME).await
             } else {
-                ChargeMethodTrait::verify(&this, &credential, &request).await
+                this.broadcast_local(&credential, &request).await
             }
         }
     }
@@ -833,24 +811,24 @@ where
         let request = request.clone();
         async move { ChargeMethodTrait::broadcast(&this, &credential, &request).await }
     }
+}
 
-    fn verify(
+impl<P> ChargeMethod<P>
+where
+    P: Provider<TempoNetwork> + Clone + Send + Sync + 'static,
+{
+    /// Verify a Credential and complete its payment on chain, without a relay:
+    /// [`broadcast`](ChargeMethodTrait::broadcast) for a method without one.
+    fn broadcast_local(
         &self,
         credential: &PaymentCredential,
         request: &ChargeRequest,
     ) -> impl Future<Output = Result<Receipt, VerificationError>> + Send {
         let credential = credential.clone();
         let request = request.clone();
-        let mut this = self.clone();
-        let relay = this.relay.take();
+        let this = self.clone();
 
         async move {
-            if let Some(relay) = relay {
-                reject_relayed_zone_credential(&credential)?;
-                relay.validate(&credential, &request).await?;
-                return relay.broadcast(&credential, METHOD_NAME).await;
-            }
-
             if credential.challenge.method.as_str() != METHOD_NAME {
                 return Err(VerificationError::credential_mismatch(format!(
                     "Method mismatch: expected {}, got {}",

@@ -349,63 +349,6 @@ impl ClientEvents {
         })
     }
 
-    /// Register a `credential.created` observer.
-    pub fn on_credential_created<F, Fut>(&self, handler: F) -> ClientEventSubscription
-    where
-        F: Fn(CredentialCreatedContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        self.on(ClientEventKind::CredentialCreated, move |event| {
-            let fut = match event {
-                ClientEvent::CredentialCreated(ctx) => Some(handler(ctx)),
-                _ => None,
-            };
-            async move {
-                if let Some(fut) = fut {
-                    fut.await;
-                }
-            }
-        })
-    }
-
-    /// Register a `payment.response` observer.
-    pub fn on_payment_response<F, Fut>(&self, handler: F) -> ClientEventSubscription
-    where
-        F: Fn(PaymentResponseContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        self.on(ClientEventKind::PaymentResponse, move |event| {
-            let fut = match event {
-                ClientEvent::PaymentResponse(ctx) => Some(handler(ctx)),
-                _ => None,
-            };
-            async move {
-                if let Some(fut) = fut {
-                    fut.await;
-                }
-            }
-        })
-    }
-
-    /// Register a `payment.failed` observer.
-    pub fn on_payment_failed<F, Fut>(&self, handler: F) -> ClientEventSubscription
-    where
-        F: Fn(PaymentFailedContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        self.on(ClientEventKind::PaymentFailed, move |event| {
-            let fut = match event {
-                ClientEvent::PaymentFailed(ctx) => Some(handler(ctx)),
-                _ => None,
-            };
-            async move {
-                if let Some(fut) = fut {
-                    fut.await;
-                }
-            }
-        })
-    }
-
     /// Register a `channel.deposit` observer.
     pub fn on_deposit<F, Fut>(&self, handler: F) -> ClientEventSubscription
     where

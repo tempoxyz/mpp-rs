@@ -54,18 +54,6 @@ impl ChargeMethod for LifecycleMethod {
             Ok(Receipt::success("mock", "broadcast_ref"))
         }
     }
-
-    fn verify(
-        &self,
-        _credential: &PaymentCredential,
-        _request: &ChargeRequest,
-    ) -> impl Future<Output = std::result::Result<Receipt, VerificationError>> + Send {
-        let calls = Arc::clone(&self.calls);
-        async move {
-            calls.lock().unwrap().push("verify");
-            Err(VerificationError::new("legacy verify must stay inert"))
-        }
-    }
 }
 
 fn lifecycle_payment(
@@ -106,24 +94,24 @@ fn lifecycle_payment_rejecting_broadcast() -> (Mpp<LifecycleMethod>, Arc<Mutex<V
 }
 
 #[derive(Clone)]
-struct LegacyLifecycleMethod {
+struct BroadcastOnlyMethod {
     calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
-impl ChargeMethod for LegacyLifecycleMethod {
+impl ChargeMethod for BroadcastOnlyMethod {
     fn method(&self) -> &str {
         "mock"
     }
 
-    fn verify(
+    fn broadcast(
         &self,
         _credential: &PaymentCredential,
         _request: &ChargeRequest,
     ) -> impl Future<Output = std::result::Result<Receipt, VerificationError>> + Send {
         let calls = Arc::clone(&self.calls);
         async move {
-            calls.lock().unwrap().push("verify");
-            Ok(Receipt::success("mock", "legacy_ref"))
+            calls.lock().unwrap().push("broadcast");
+            Ok(Receipt::success("mock", "broadcast_only_ref"))
         }
     }
 }
@@ -207,26 +195,12 @@ async fn every_validation_entry_point_only_validates() {
 }
 
 #[tokio::test]
-async fn broadcast_credential_validates_then_broadcasts_without_legacy_verify() {
+async fn broadcast_credential_validates_then_broadcasts() {
     let (payment, calls) = lifecycle_payment(false);
     let credential = test_credential_with_body_digest(TEST_SECRET, b"body");
 
     let receipt = payment
         .broadcast_credential_with_body(&credential, b"body")
-        .await
-        .unwrap();
-
-    assert_eq!(receipt.reference, "broadcast_ref");
-    assert_eq!(*calls.lock().unwrap(), ["validate", "broadcast"]);
-}
-
-#[tokio::test]
-async fn verify_credential_is_broadcast_compatibility_alias() {
-    let (payment, calls) = lifecycle_payment(false);
-    let credential = test_credential_with_body_digest(TEST_SECRET, b"body");
-
-    let receipt = payment
-        .verify_credential_with_body(&credential, b"body")
         .await
         .unwrap();
 
@@ -256,8 +230,6 @@ async fn every_broadcast_and_verify_entry_point_validates_before_broadcast() {
         BroadcastCredentialWithBody,
         BroadcastCredentialWithExpectedRequest,
         BroadcastCredentialWithExpectedRequestAndBody,
-        VerifyCredential,
-        VerifyCredentialWithBody,
         VerifyCredentialWithExpectedRequest,
         VerifyCredentialWithExpectedRequestAndBody,
         Broadcast,
@@ -269,8 +241,6 @@ async fn every_broadcast_and_verify_entry_point_validates_before_broadcast() {
         EntryPoint::BroadcastCredentialWithBody,
         EntryPoint::BroadcastCredentialWithExpectedRequest,
         EntryPoint::BroadcastCredentialWithExpectedRequestAndBody,
-        EntryPoint::VerifyCredential,
-        EntryPoint::VerifyCredentialWithBody,
         EntryPoint::VerifyCredentialWithExpectedRequest,
         EntryPoint::VerifyCredentialWithExpectedRequestAndBody,
         EntryPoint::Broadcast,
@@ -283,7 +253,6 @@ async fn every_broadcast_and_verify_entry_point_validates_before_broadcast() {
             entry_point,
             EntryPoint::BroadcastCredentialWithBody
                 | EntryPoint::BroadcastCredentialWithExpectedRequestAndBody
-                | EntryPoint::VerifyCredentialWithBody
                 | EntryPoint::VerifyCredentialWithExpectedRequestAndBody
         );
         let credential =
@@ -309,12 +278,6 @@ async fn every_broadcast_and_verify_entry_point_validates_before_broadcast() {
                         &expected,
                         b"body",
                     )
-                    .await
-            }
-            EntryPoint::VerifyCredential => payment.verify_credential(&credential).await,
-            EntryPoint::VerifyCredentialWithBody => {
-                payment
-                    .verify_credential_with_body(&credential, b"body")
                     .await
             }
             EntryPoint::VerifyCredentialWithExpectedRequest => {
@@ -365,7 +328,7 @@ async fn failed_validation_or_broadcast_never_emits_payment_success() {
             lifecycle_payment_rejecting_broadcast()
         };
         let success_count = Arc::new(AtomicUsize::new(0));
-        let _subscription = payment.on_payment_success({
+        let _subscription = payment.on(ServerEventKind::PaymentSuccess, {
             let success_count = Arc::clone(&success_count);
             move |_| {
                 let success_count = Arc::clone(&success_count);
@@ -420,10 +383,10 @@ async fn broadcast_prechecks_run_before_method_validation() {
 }
 
 #[tokio::test]
-async fn legacy_broadcast_falls_back_to_verify_without_validation() {
+async fn broadcast_only_method_broadcasts_without_validation() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let payment = Mpp::new(
-        LegacyLifecycleMethod {
+        BroadcastOnlyMethod {
             calls: Arc::clone(&calls),
         },
         "api.example.com",
@@ -433,15 +396,15 @@ async fn legacy_broadcast_falls_back_to_verify_without_validation() {
 
     let receipt = payment.broadcast_credential(&credential).await.unwrap();
 
-    assert_eq!(receipt.reference, "legacy_ref");
-    assert_eq!(*calls.lock().unwrap(), ["verify"]);
+    assert_eq!(receipt.reference, "broadcast_only_ref");
+    assert_eq!(*calls.lock().unwrap(), ["broadcast"]);
 }
 
 #[tokio::test]
-async fn validation_only_api_rejects_legacy_method_without_verifying() {
+async fn validation_only_api_rejects_broadcast_only_method() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let payment = Mpp::new(
-        LegacyLifecycleMethod {
+        BroadcastOnlyMethod {
             calls: Arc::clone(&calls),
         },
         "api.example.com",
@@ -469,9 +432,10 @@ async fn payment_success_exposes_the_validated_payer() {
             TEST_SECRET,
         );
         let payers = Arc::new(Mutex::new(Vec::new()));
-        let _subscription = payment.on_payment_success({
+        let _subscription = payment.on(ServerEventKind::PaymentSuccess, {
             let payers = Arc::clone(&payers);
-            move |context| {
+            move |event| {
+                let ServerEvent::PaymentSuccess(context) = event;
                 let payers = Arc::clone(&payers);
                 async move { payers.lock().unwrap().push(context.payer) }
             }
@@ -485,18 +449,19 @@ async fn payment_success_exposes_the_validated_payer() {
 }
 
 #[tokio::test]
-async fn legacy_payment_success_has_no_payer() {
+async fn broadcast_only_payment_success_has_no_payer() {
     let payment = Mpp::new(
-        LegacyLifecycleMethod {
+        BroadcastOnlyMethod {
             calls: Arc::new(Mutex::new(Vec::new())),
         },
         "api.example.com",
         TEST_SECRET,
     );
     let payers = Arc::new(Mutex::new(Vec::new()));
-    let _subscription = payment.on_payment_success({
+    let _subscription = payment.on(ServerEventKind::PaymentSuccess, {
         let payers = Arc::clone(&payers);
-        move |context| {
+        move |event| {
+            let ServerEvent::PaymentSuccess(context) = event;
             let payers = Arc::clone(&payers);
             async move { payers.lock().unwrap().push(context.payer) }
         }

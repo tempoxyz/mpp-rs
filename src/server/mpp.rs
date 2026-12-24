@@ -21,9 +21,7 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::protocol::core::Base64UrlJson;
 use crate::protocol::traits::ChargeMethod;
-use crate::server::events::{
-    PaymentSuccessContext, ServerEvent, ServerEventKind, ServerEventSubscription, ServerEvents,
-};
+use crate::server::events::{ServerEvent, ServerEventKind, ServerEventSubscription, ServerEvents};
 
 #[cfg(any(feature = "tempo", feature = "stripe"))]
 mod issue;
@@ -520,15 +518,6 @@ where
         self.events.on_any(handler)
     }
 
-    /// Register a `payment.success` observer.
-    pub fn on_payment_success<F, Fut>(&self, handler: F) -> ServerEventSubscription
-    where
-        F: Fn(PaymentSuccessContext) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.events.on_payment_success(handler)
-    }
-
     /// Get the realm.
     pub fn realm(&self) -> &str {
         &self.config.realm
@@ -723,8 +712,8 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
                 "zones(...) cannot be combined with relay(...): the relay does not verify Zone credentials".into(),
             ));
         }
-        // Resolve accepted currencies (explicit list, legacy single currency,
-        // or chain defaults) before moving fields out of the builder.
+        // Resolve accepted currencies (explicit list or chain defaults)
+        // before moving fields out of the builder.
         let currencies = super::tempo::resolve_currencies(&builder)?;
         let secret_key = builder
             .secret_key

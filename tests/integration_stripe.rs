@@ -1184,10 +1184,10 @@ async fn test_stripe_external_id_binding_rejects_replayed_payment_intent() {
     stripe_handle.abort();
 }
 
-/// The PaymentIntent is created from the request passed to `verify`, not from
+/// The PaymentIntent is created from the request passed to `broadcast`, not from
 /// the request the credential echoes.
 #[tokio::test]
-async fn test_stripe_charges_the_request_passed_to_verify() {
+async fn test_stripe_charges_the_request_passed_to_broadcast() {
     use mpp::protocol::traits::ChargeMethod as _;
 
     let (stripe_url, captured, stripe_handle) = start_mock_stripe_capturing().await;
@@ -1215,7 +1215,7 @@ async fn test_stripe_charges_the_request_passed_to_verify() {
         ..Default::default()
     };
     method
-        .verify(&credential, &request)
+        .broadcast(&credential, &request)
         .await
         .expect("verification failed");
     {
@@ -1228,7 +1228,7 @@ async fn test_stripe_charges_the_request_passed_to_verify() {
     captured.lock().unwrap().clear();
     request.external_id = Some("server-order-123".to_string());
     let err = method
-        .verify(&credential, &request)
+        .broadcast(&credential, &request)
         .await
         .expect_err("the credential does not echo the request's externalId");
     assert_eq!(

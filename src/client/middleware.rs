@@ -7,10 +7,7 @@ use reqwest::{Request, Response};
 use reqwest_middleware::{Middleware, Next};
 
 use crate::client::accept_payment_policy::AcceptPaymentPolicy;
-use crate::client::events::{
-    ChallengeReceivedContext, ClientEventSubscription, ClientEvents, CredentialCreatedContext,
-    PaymentFailedContext, PaymentResponseContext,
-};
+use crate::client::events::{ChallengeReceivedContext, ClientEventSubscription, ClientEvents};
 use crate::client::flow::{same_resource, Exchange, FlowError, PaymentFlow};
 use crate::client::provider::PaymentProvider;
 use crate::client::DEFAULT_MAX_PAYMENT_RETRIES;
@@ -147,33 +144,6 @@ impl<P> PaymentMiddleware<P> {
             + 'static,
     {
         self.events.on_challenge_received(handler)
-    }
-
-    /// Register a `credential.created` observer.
-    pub fn on_credential_created<F, Fut>(&self, handler: F) -> ClientEventSubscription
-    where
-        F: Fn(CredentialCreatedContext) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.events.on_credential_created(handler)
-    }
-
-    /// Register a `payment.response` observer.
-    pub fn on_payment_response<F, Fut>(&self, handler: F) -> ClientEventSubscription
-    where
-        F: Fn(PaymentResponseContext) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.events.on_payment_response(handler)
-    }
-
-    /// Register a `payment.failed` observer.
-    pub fn on_payment_failed<F, Fut>(&self, handler: F) -> ClientEventSubscription
-    where
-        F: Fn(PaymentFailedContext) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.events.on_payment_failed(handler)
     }
 }
 
