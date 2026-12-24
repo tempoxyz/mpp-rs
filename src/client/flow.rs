@@ -499,7 +499,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
             if www_auth_values.is_empty() && !resend_unknown {
                 if !paid_challenge_ids.is_empty() {
-                    return self.stop(previous.take(), unknown, report, resp).await;
+                    return self.stop(previous.take(), report, resp).await;
                 }
                 reject(previous.take()).await?;
                 return Err(self.fail(None, HttpError::MissingChallenge).await);
@@ -620,7 +620,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         return Ok(resp);
                     }
                     if !paid_challenge_ids.is_empty() {
-                        return self.stop(previous.take(), unknown, report, resp).await;
+                        return self.stop(previous.take(), report, resp).await;
                     }
                     reject(previous.take()).await?;
                     if digest_refused {
@@ -707,7 +707,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         return Ok(self.report_attached(attached, resp).await);
                     }
                 }
-                return self.stop(previous.take(), unknown, true, resp).await;
+                return self.stop(previous.take(), true, resp).await;
             }
 
             // A 402 answering a session Credential is final unless it offers
@@ -740,7 +740,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     .as_ref()
                     .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
             {
-                return self.stop(previous.take(), unknown, report, resp).await;
+                return self.stop(previous.take(), report, resp).await;
             }
 
             // As mppx does, the Challenge just answered, offered again, gets the
@@ -1180,9 +1180,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
                     resp = self.report_unknown(challenge, reason, resp).await;
                 }
-                // A payment whose outcome is unknown may still settle: its
-                // provider state is kept, as for a 5xx.
-                if unknown {
+                // A payment whose outcome is unknown, or reported as such, may
+                // still settle: its provider state is kept, as for a 5xx.
+                if unknown || report {
                     drop(pending);
                 } else {
                     pending.rollback().await.map_err(HttpError::Payment)?;
@@ -1338,13 +1338,11 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
     /// Ends the request with `resp` once it answered the Credential
     /// `previous` sent, as mppx's `stop`: that Credential is reported when
     /// its payment may still settle (`report`): once payment-outcome-unknown
-    /// answered it, or for a paid HEAD, whose 402 has no body to say why. It is
-    /// refused, unless payment-outcome-unknown answered it (`unknown`): then
-    /// its provider state is kept, as for a 5xx.
+    /// answered it, or for a paid HEAD, whose 402 has no body to say why. Its
+    /// provider state is then kept, as for a 5xx; otherwise it is refused.
     async fn stop<E>(
         &self,
         previous: Option<(String, PendingPayment<P>)>,
-        unknown: bool,
         report: bool,
         mut resp: Response,
     ) -> Result<Response, FlowError<E>> {
@@ -1354,7 +1352,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             let reason = outcome_unknown(Some(resp.status().as_u16()), &challenge, &credential);
             resp = self.report_unknown(challenge, reason, resp).await;
         }
-        if unknown {
+        if report {
             drop(previous);
         } else {
             reject(previous).await?;

@@ -3096,7 +3096,8 @@ mod new_challenge_rounds {
                     .all(|seen| seen.method == "HEAD"),
                 "{via:?}"
             );
-            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+            // Its payment may still settle: the provider state is kept.
+            assert_eq!(provider.settled(), (0, 0), "{via:?}");
         }
     }
 
@@ -4339,8 +4340,8 @@ mod new_challenge_rounds {
     }
 
     /// A bodiless 402 answering a paid HEAD can't say why: its Credential,
-    /// which may still settle, is reported (mppx's `finishSent`), in the last
-    /// round too.
+    /// which may still settle, is reported (mppx's `finishSent`) and its
+    /// provider state kept, in the last round too.
     #[tokio::test]
     async fn paid_head_retry_reports_its_credential() {
         for offers in [vec![], vec![charge("fresh", "100")]] {
@@ -4363,6 +4364,7 @@ mod new_challenge_rounds {
                 assert_eq!(provider.paid(), ["charge-1"], "{case:?}");
                 assert_eq!(seen.lock().unwrap().len(), 2, "{case:?}");
                 assert_eq!(reported(&failed).0, "charge-1", "{case:?}");
+                assert_eq!(provider.settled(), (0, 0), "{case:?}");
                 seen.lock().unwrap().clear();
             }
         }
