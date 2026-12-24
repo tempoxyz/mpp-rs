@@ -1661,7 +1661,9 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
     if let Some(slot) = builder.headers_mut() {
         *slot = resp.headers().clone();
     }
-    let deadline = Deadline::after(ERROR_BODY_TIMEOUT);
+    let started = std::time::Instant::now();
+    // Timed only once a read has to wait, so a body already here starts no thread.
+    let mut deadline: Option<Deadline> = None;
     let mut read = Vec::new();
     // `None` once the body ended; otherwise what follows the bytes read.
     let rest = loop {
@@ -1669,7 +1671,15 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
             let mut chunk = std::pin::pin!(resp.chunk());
             std::future::poll_fn(|cx| match chunk.as_mut().poll(cx) {
                 Poll::Ready(next) => Poll::Ready(Some(next)),
-                Poll::Pending if deadline.poll_elapsed(cx) => Poll::Ready(None),
+                Poll::Pending
+                    if deadline
+                        .get_or_insert_with(|| {
+                            Deadline::after(ERROR_BODY_TIMEOUT.saturating_sub(started.elapsed()))
+                        })
+                        .poll_elapsed(cx) =>
+                {
+                    Poll::Ready(None)
+                }
                 Poll::Pending => Poll::Pending,
             })
             .await
@@ -1687,6 +1697,8 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
             None => break Some(Ok(())),
         }
     };
+    // Ends the deadline's thread now rather than when it would have passed.
+    drop(deadline);
     let (body, problem) = match rest {
         None => {
             let problem = serde_json::from_slice::<serde_json::Value>(&read)
@@ -1715,17 +1727,27 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
 
 /// A deadline timed on a thread of its own rather than a Tokio timer, so a
 /// runtime built without one does not panic. It has passed at once if the
-/// thread cannot start.
-struct Deadline(Arc<Mutex<(bool, Option<Waker>)>>);
+/// thread cannot start. Dropping it ends the thread early.
+struct Deadline {
+    state: Arc<Mutex<(bool, Option<Waker>)>>,
+    /// Dropped with the deadline, which wakes the thread to exit.
+    _cancel: std::sync::mpsc::Sender<()>,
+}
 
 impl Deadline {
     fn after(timeout: Duration) -> Self {
         let state = Arc::new(Mutex::new((false, None::<Waker>)));
+        let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
         let timer = Arc::clone(&state);
         let started = std::thread::Builder::new()
             .name("mpp-error-body-deadline".to_owned())
             .spawn(move || {
-                std::thread::sleep(timeout);
+                // Disconnected once the read finishes and drops the deadline.
+                if cancelled.recv_timeout(timeout)
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
                 let waker = {
                     let mut state = timer.lock().unwrap_or_else(|e| e.into_inner());
                     state.0 = true;
@@ -1738,12 +1760,15 @@ impl Deadline {
         if started.is_err() {
             state.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
         }
-        Self(state)
+        Self {
+            state,
+            _cancel: cancel,
+        }
     }
 
     /// Whether the deadline has passed; if not, `cx` is woken when it does.
     fn poll_elapsed(&self, cx: &mut std::task::Context<'_>) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.0 {
             state.1 = Some(cx.waker().clone());
         }
