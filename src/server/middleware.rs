@@ -191,9 +191,11 @@ impl PaymentVerifier for FnVerifier {
 ///
 /// A credential that cannot be verified because of a server-side failure
 /// (RPC, store) is answered with `500` and no challenge, so the client does
-/// not pay again. The layer is generic over the response body, so its own
-/// responses have an empty body by default. Use [`Self::with_problem_details`]
-/// to opt into RFC 9457 JSON bodies.
+/// not pay again. So is a payment whose outcome is unknown, which
+/// [`Self::with_problem_details`] answers with its `402`
+/// `payment-outcome-unknown` problem. The layer is generic over the response
+/// body, so its own responses have an empty body by default. Use
+/// [`Self::with_problem_details`] to opt into RFC 9457 JSON bodies.
 pub struct PaymentLayer<V> {
     verifier: Arc<V>,
 }
@@ -639,7 +641,10 @@ fn https_refusal<B: Default>() -> Response<B> {
 /// A payment problem is answered with its status and the fresh challenge
 /// from `challenge` so the client can retry. A server-side failure is
 /// answered with `500`, and a `403` or a `bad-request` (more than one
-/// credential) with its status, all without a challenge.
+/// credential) with its status, all without a challenge. A
+/// `payment-outcome-unknown` has no challenge either: it is a bodiless `500`,
+/// which clients report as a payment that may still settle, until
+/// [`ProblemDetailsService`] writes its `402` problem.
 ///
 /// An error that sets [`MppError::with_retry_after`] also gets a
 /// `Retry-After` header, as mppx's HTTP transport sends.
@@ -665,6 +670,17 @@ fn rejection_without_retry_after<B: Default>(
     }
     let status = StatusCode::from_u16(error.to_problem_details(None).status)
         .unwrap_or(StatusCode::PAYMENT_REQUIRED);
+    // An unknown payment outcome may still settle. Its 402 says so only in
+    // its body, so a response without one stays the 500 clients read as that.
+    if matches!(
+        error.without_retry_after(),
+        MppError::PaymentOutcomeUnknown { .. }
+    ) {
+        let mut resp = internal_error_response();
+        resp.extensions_mut()
+            .insert(ProblemDetails(error.to_problem_details(None)));
+        return resp;
+    }
     // More than one credential is a bad request, answered without a challenge.
     if status == StatusCode::FORBIDDEN
         || matches!(error.without_retry_after(), MppError::BadRequest(_))
@@ -1872,6 +1888,71 @@ mod tests {
             assert!(receipt.is_success());
             assert_eq!(receipt.method.as_str(), "tempo");
             assert_eq!(receipt.reference, "0xabc123");
+        }
+
+        /// A method whose broadcast outcome is unknown, as a Tempo charge
+        /// whose send timed out with no receipt.
+        #[derive(Clone)]
+        struct OutcomeUnknownChargeMethod;
+
+        impl ChargeMethod for OutcomeUnknownChargeMethod {
+            fn method(&self) -> &str {
+                "tempo"
+            }
+
+            async fn broadcast(
+                &self,
+                _credential: &PaymentCredential,
+                _request: &ChargeRequest,
+            ) -> std::result::Result<Receipt, VerificationError> {
+                Err(VerificationError::payment_outcome_unknown(
+                    "Failed to broadcast: timed out",
+                    "0xabc123",
+                ))
+            }
+        }
+
+        /// The payment may still settle, so it answers with no challenge.
+        /// Without a body to carry the 402 problem, it is the 500 clients
+        /// report as a payment that may still settle.
+        #[tokio::test]
+        async fn test_unknown_outcome_returns_500_without_challenge() {
+            let mpp = Mpp::new_with_config(
+                OutcomeUnknownChargeMethod,
+                "test-realm",
+                "test-secret-key-at-least-32-bytes",
+                "0x20c0000000000000000000000000000000000000",
+                "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+            );
+            let layer = PaymentLayer::charge(&mpp, "0.10").unwrap();
+            let mut svc = layer.layer(OkService);
+            let req = Request::builder().uri("/premium").body(()).unwrap();
+            let resp = svc.call(req).await.unwrap();
+            let www_auth = resp.headers()[WWW_AUTHENTICATE_HEADER].to_str().unwrap();
+            let challenge = parse_www_authenticate(www_auth).unwrap();
+            let credential =
+                PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+
+            let req = Request::builder()
+                .uri("/premium")
+                .header(
+                    header::AUTHORIZATION,
+                    format_authorization(&credential).unwrap(),
+                )
+                .body(())
+                .unwrap();
+            let resp = svc.call(req).await.unwrap();
+
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!resp.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+            assert!(!resp.headers().contains_key(header::RETRY_AFTER));
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            let problem = &resp.extensions().get::<ProblemDetails>().unwrap().0;
+            assert_eq!(
+                problem.problem_type,
+                "https://paymentauth.org/problems/payment-outcome-unknown"
+            );
+            assert!(problem.challenge_id.is_none());
         }
 
         #[tokio::test]

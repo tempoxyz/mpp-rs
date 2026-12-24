@@ -11,6 +11,7 @@ enum Failure {
     Gone,
     Unsupported,
     Internal,
+    OutcomeUnknown,
 }
 
 impl Failure {
@@ -21,6 +22,9 @@ impl Failure {
             Self::Gone => MppError::ChannelNotFound(Some("unknown channel".into())),
             Self::Unsupported => MppError::UnsupportedPaymentMethod("test".into()),
             Self::Internal => MppError::Internal("private database connection string".into()),
+            Self::OutcomeUnknown => MppError::PaymentOutcomeUnknown {
+                transaction_hash: "0xabc".into(),
+            },
         }
     }
 }
@@ -258,6 +262,51 @@ async fn typed_rejections_preserve_status_challenge_and_body_binding() {
                     *verifier.challenges.lock().unwrap(),
                     [body_aware.then(|| b"payload".to_vec())]
                 );
+            }
+        }
+    }
+}
+
+/// An unknown payment outcome may still settle: it answers 402 with no
+/// challenge, so a client may only send the same Credential again (mppx).
+/// Without a body to say so, it is a 500, which clients report as such.
+#[tokio::test]
+async fn payment_outcome_unknown_is_402_without_challenge() {
+    for body_aware in [false, true] {
+        for problem_details in [false, true] {
+            let verifier = Verifier {
+                failure: Some(Failure::OutcomeUnknown),
+                ..Verifier::default()
+            };
+            let application = Application::new(StatusCode::OK);
+            let response = respond(
+                body_aware,
+                problem_details,
+                verifier.clone(),
+                true,
+                application.clone(),
+            )
+            .await;
+            let status = if problem_details {
+                StatusCode::PAYMENT_REQUIRED
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key(WWW_AUTHENTICATE_HEADER));
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(verifier.challenges.lock().unwrap().is_empty());
+            assert_eq!(application.calls.load(Ordering::SeqCst), 0);
+            if problem_details {
+                let actual = problem(&response);
+                assert_eq!(
+                    actual.problem_type,
+                    "https://paymentauth.org/problems/payment-outcome-unknown"
+                );
+                assert_eq!(actual.code.as_deref(), Some("payment_outcome_unknown"));
+                assert!(actual.challenge_id.is_none());
+                assert!(actual.hint.is_none());
             }
         }
     }

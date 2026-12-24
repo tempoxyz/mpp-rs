@@ -653,7 +653,7 @@ async fn test_failed_broadcast_releases_submission_claim() {
         // Resending after a failed broadcast retries it, never a final replay.
         assert_eq!(
             error.code,
-            Some(crate::protocol::traits::ErrorCode::NetworkError),
+            Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown),
             "attempt {attempt}: {error}"
         );
         assert!(store.get(&submission_key).await.unwrap().is_none());
@@ -685,6 +685,37 @@ async fn broadcast_with_failed_sync_reply_and_store(
     lookup: RecoveryLookup,
     store: Option<Arc<crate::store::MemoryStore>>,
 ) -> (B256, Result<B256, VerificationError>) {
+    broadcast_after_send_error(
+        &recovery_tx(),
+        lookup,
+        store,
+        alloy_json_rpc::ErrorPayload::internal_error_message("Broadcast reply unavailable".into()),
+    )
+    .await
+}
+
+/// A newly signed challenge-bound transfer of the kind
+/// [`broadcast_after_send_error`] broadcasts.
+fn recovery_tx() -> Vec<u8> {
+    encode_signed_tx(
+        vec![challenge_bound_transfer_call(
+            Address::repeat_byte(0x20),
+            Address::repeat_byte(0x33),
+            U256::from(100u64),
+        )],
+        MAX_FEE_PAYER_GAS_LIMIT,
+    )
+}
+
+/// As [`broadcast_with_failed_sync_reply_and_store`], broadcasting
+/// `tx_bytes` (see [`recovery_tx`]) with the sync send failing with
+/// `send_error`.
+async fn broadcast_after_send_error(
+    tx_bytes: &[u8],
+    lookup: RecoveryLookup,
+    store: Option<Arc<crate::store::MemoryStore>>,
+    send_error: alloy_json_rpc::ErrorPayload,
+) -> (B256, Result<B256, VerificationError>) {
     use alloy::providers::mock::Asserter;
 
     let currency = Address::repeat_byte(0x20);
@@ -692,11 +723,7 @@ async fn broadcast_with_failed_sync_reply_and_store(
     let sender = Address::repeat_byte(0x44);
     let amount = U256::from(100u64);
     let memo = attribution::encode("challenge-123", "api.example.com", None);
-    let tx_bytes = encode_signed_tx(
-        vec![challenge_bound_transfer_call(currency, recipient, amount)],
-        MAX_FEE_PAYER_GAS_LIMIT,
-    );
-    let tx_hash = keccak256(&tx_bytes);
+    let tx_hash = keccak256(tx_bytes);
     let request = ChargeRequest {
         amount: amount.to_string(),
         currency: format!("{currency:#x}"),
@@ -720,7 +747,7 @@ async fn broadcast_with_failed_sync_reply_and_store(
 
     let asserter = Asserter::new();
     asserter.push_success(&Bytes::new());
-    asserter.push_failure_msg("Broadcast reply unavailable");
+    asserter.push_failure(send_error);
     match lookup {
         RecoveryLookup::Missing => asserter.push_success(&serde_json::Value::Null),
         RecoveryLookup::LookupError => asserter.push_failure_msg("Lookup unavailable"),
@@ -828,6 +855,91 @@ async fn test_broadcast_releases_submission_reservation_when_unrecovered() {
         reservation.is_none(),
         "reservation was kept: {reservation:?}"
     );
+}
+
+// ==================== Unknown broadcast outcomes ====================
+
+/// As mppx's `an unknown broadcast outcome answers payment-outcome-unknown
+/// without a Challenge`: a send the node may hold, with no receipt, may
+/// still land, so it answers 402 with no challenge rather than a 500. A
+/// refused send stays a server-side failure.
+#[tokio::test]
+async fn test_unknown_broadcast_outcome_is_payment_outcome_unknown() {
+    use crate::error::PaymentError;
+    use crate::protocol::traits::ErrorCode;
+
+    for (label, send_error, unknown) in [
+        ("lost reply", gateway_error(), true),
+        ("sync send timeout", sync_send_timeout(), true),
+        ("already known", already_known(), true),
+        ("refused", refused_send(), false),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        let (tx_hash, result) = broadcast_after_send_error(
+            &recovery_tx(),
+            RecoveryLookup::Missing,
+            Some(store),
+            send_error,
+        )
+        .await;
+        let error = result.expect_err("nothing landed");
+        let problem = error.to_problem_details(None);
+        if !unknown {
+            assert_eq!(
+                error.code,
+                Some(ErrorCode::NetworkError),
+                "{label}: {error}"
+            );
+            assert_eq!(problem.status, 500, "{label}");
+            continue;
+        }
+        assert_eq!(
+            error.code,
+            Some(ErrorCode::PaymentOutcomeUnknown),
+            "{label}: {error}"
+        );
+        assert_eq!(problem.status, 402, "{label}");
+        assert_eq!(
+            problem.problem_type, "https://paymentauth.org/problems/payment-outcome-unknown",
+            "{label}"
+        );
+        match crate::error::MppError::from(error) {
+            crate::error::MppError::PaymentOutcomeUnknown { transaction_hash } => {
+                assert_eq!(transaction_hash, format!("{tx_hash:#x}"), "{label}")
+            }
+            other => panic!("{label}: {other:?}"),
+        }
+    }
+}
+
+/// The same Credential sent again after an unknown outcome settles the same
+/// payment once it lands: the first attempt released its submission claim,
+/// and the resend recovers the receipt when the node already holds the
+/// transaction.
+#[tokio::test]
+async fn test_resend_after_unknown_outcome_recovers_receipt() {
+    let store = Arc::new(crate::store::MemoryStore::new());
+    let tx_bytes = recovery_tx();
+    let (tx_hash, result) = broadcast_after_send_error(
+        &tx_bytes,
+        RecoveryLookup::Missing,
+        Some(store.clone()),
+        gateway_error(),
+    )
+    .await;
+    assert_eq!(
+        result.expect_err("nothing landed yet").code,
+        Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown)
+    );
+
+    let (_, result) = broadcast_after_send_error(
+        &tx_bytes,
+        RecoveryLookup::Included,
+        Some(store),
+        already_known(),
+    )
+    .await;
+    assert_eq!(result.expect("the resend settles"), tx_hash);
 }
 
 // ==================== Sponsored transfers without attribution ====================
@@ -1043,7 +1155,7 @@ async fn test_sponsored_unbound_retry_recovers_only_own_earlier_send() {
         .await;
     assert_eq!(
         result.expect_err("nothing landed yet").code,
-        Some(crate::protocol::traits::ErrorCode::NetworkError)
+        Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown)
     );
     let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
     assert!(store.get(&own_broadcast).await.unwrap().is_some());

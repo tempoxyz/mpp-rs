@@ -99,8 +99,18 @@ where
                 }
                 // The hint quotes the offers and says how to recover, as mppx's does.
                 problem = crate::server::problem::with_payment_hint(problem, &challenges);
+                // A bodiless payment-outcome-unknown is a 500; with its body
+                // it is the problem's 402.
+                let outcome_unknown = problem.problem_type
+                    == format!(
+                        "{}/payment-outcome-unknown",
+                        crate::error::CORE_PROBLEM_TYPE_BASE
+                    );
                 match serde_json::to_vec(&problem) {
                     Ok(json) => {
+                        if outcome_unknown {
+                            *response.status_mut() = StatusCode::PAYMENT_REQUIRED;
+                        }
                         *response.body_mut() = body(Bytes::from(json));
                         response.headers_mut().insert(
                             header::CONTENT_TYPE,

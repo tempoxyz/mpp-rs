@@ -2137,6 +2137,41 @@ mod tests {
             assert_eq!(provider.abandons.load(Ordering::SeqCst), 1);
         }
 
+        /// payment-outcome-unknown answering a paid call: the payment may
+        /// still settle, so nothing is paid again or rolled back, whether or
+        /// not the answer offers a Challenge.
+        #[tokio::test]
+        async fn outcome_unknown_after_payment_is_returned_without_paying_again() {
+            let outcome_unknown =
+                PaymentErrorDetails::core("payment-outcome-unknown").with_status(402);
+            let built = {
+                let data = crate::mcp::payment_required_error_with_problem(
+                    &charge("charge-1", "10000"),
+                    outcome_unknown.clone(),
+                )
+                .data
+                .unwrap();
+                json!({"_meta": {PAYMENT_REQUIRED_META_KEY: data}, "isError": true})
+            };
+            let offering = problem_result(&[charge("charge-2", "10000")], outcome_unknown);
+            for answer in [built, offering] {
+                let (client, caller, provider) = paying_client([
+                    Err(required(vec![charge("charge-1", "10000")])),
+                    Ok(answer),
+                    Ok(json!({"content": "paid twice"})),
+                ]);
+
+                let result = client.call_tool(params()).await.unwrap();
+
+                assert_eq!(result["isError"], true);
+                assert_eq!(provider.paid(), ["charge-1"]);
+                assert_eq!(sent_credentials(&caller).len(), 1);
+                assert_eq!(caller.calls.lock().unwrap().len(), 2);
+                assert_eq!(provider.commits.load(Ordering::SeqCst), 0);
+                assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 0);
+            }
+        }
+
         #[tokio::test]
         async fn server_error_after_payment_is_raised_without_paying_again() {
             let server_error = TestError {

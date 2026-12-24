@@ -235,10 +235,31 @@ impl Via {
         provider: &TestProvider,
         events: ClientEvents,
     ) -> Result<reqwest::Response, HttpError> {
+        self.send_max_retries(
+            request,
+            provider,
+            events,
+            crate::client::DEFAULT_MAX_PAYMENT_RETRIES,
+        )
+        .await
+    }
+
+    async fn send_max_retries(
+        self,
+        request: reqwest::RequestBuilder,
+        provider: &TestProvider,
+        events: ClientEvents,
+        max_retries: usize,
+    ) -> Result<reqwest::Response, HttpError> {
         match self {
             Self::Fetch => {
                 request
-                    .send_with_payment_options(provider, &AcceptPaymentPolicy::Always, events)
+                    .send_with_payment_options_max_retries(
+                        provider,
+                        &AcceptPaymentPolicy::Always,
+                        events,
+                        max_retries,
+                    )
                     .await
             }
             Self::Middleware => {
@@ -248,7 +269,8 @@ impl Via {
                         PaymentMiddleware::new(provider.clone())
                             .with_accept_payment_policy(AcceptPaymentPolicy::Always)
                             .with_http_client(client)
-                            .with_events(events),
+                            .with_events(events)
+                            .with_max_payment_retries(max_retries),
                     )
                     .build()
                     .execute(request.unwrap())
@@ -1650,6 +1672,55 @@ async fn prepaid_server_error_reports_unknown_outcome() {
     }
 }
 
+/// payment-outcome-unknown answering a prepaid Credential: the payment may
+/// still settle, so the request is not sent again unpaid, which could pay a
+/// fresh Challenge too, and the Credential is reported.
+#[tokio::test]
+async fn prepaid_outcome_unknown_is_final_and_reported() {
+    let requests = Arc::new(AtomicU32::new(0));
+    let app = Router::new().route(
+        "/paid",
+        get({
+            let requests = requests.clone();
+            move |request: Request<Body>| async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                if is_paid(&request) {
+                    outcome_unknown()
+                } else {
+                    payment_required("session-1", "session")
+                }
+            }
+        }),
+    );
+    let url = spawn_server(app).await;
+
+    for via in BOTH {
+        requests.store(0, Ordering::SeqCst);
+        let provider = TestProvider {
+            prepaid: true,
+            ..TestProvider::default()
+        };
+        let events = ClientEvents::default();
+        let (failed, _subscription) = failed_events(&events);
+        let request = reqwest::Client::new().get(format!("{url}/paid"));
+        let response = via
+            .send(request, &provider, events)
+            .await
+            .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+        assert!(provider.paid().is_empty(), "{via:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{via:?}");
+        let failed = failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1, "{via:?}");
+        assert_eq!(failed[0].challenge.as_ref().unwrap().id, "prepaid-1");
+        let Some(PaymentFailureReason::OutcomeUnknown { status, .. }) = &failed[0].reason else {
+            panic!("{via:?}: {:?}", failed[0].reason);
+        };
+        assert_eq!(*status, Some(402), "{via:?}");
+    }
+}
+
 #[tokio::test]
 async fn prepaid_credentials_respect_request_preferences() {
     let app = Router::new().route(
@@ -1940,6 +2011,195 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
                 std::slice::from_ref(&header),
                 "{name} {via:?}"
             );
+        }
+    }
+}
+
+/// A payment-outcome-unknown 402, which offers no Challenge.
+fn outcome_unknown() -> axum::response::Response {
+    (
+        StatusCode::PAYMENT_REQUIRED,
+        [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+        serde_json::json!({
+            "type": "https://paymentauth.org/problems/payment-outcome-unknown",
+            "title": "Payment Outcome Unknown",
+            "status": 402,
+        })
+        .to_string(),
+    )
+        .into_response()
+}
+
+/// The `PaymentFailed` events `events` emits while the subscription lives.
+fn failed_events(
+    events: &ClientEvents,
+) -> (
+    Arc<Mutex<Vec<crate::client::PaymentFailedContext>>>,
+    crate::client::ClientEventSubscription,
+) {
+    let failed = Arc::new(Mutex::new(Vec::new()));
+    let subscription = events.on(ClientEventKind::PaymentFailed, {
+        let failed = failed.clone();
+        move |event| {
+            let ClientEvent::PaymentFailed(ctx) = event else {
+                unreachable!()
+            };
+            failed.lock().unwrap().push(ctx);
+            async {}
+        }
+    });
+    (failed, subscription)
+}
+
+/// As in mppx, payment-outcome-unknown answering a push payment offers no
+/// Challenge, but the payment moved funds: it is not sent again, and the
+/// error carries its transaction hash, as for a 402 that offers one
+/// (`refused_hash_credential_is_not_paid_again`), including in the last
+/// round. A 402 with a Receipt is still returned as is.
+#[tokio::test]
+async fn outcome_unknown_answering_a_push_payment_reports_its_hash() {
+    let zone_hash = format!("0x{}", "ab".repeat(32));
+    for (zone, hash) in [(false, "0xproof"), (true, zone_hash.as_str())] {
+        for receipt in [false, true] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let app = Router::new().route(
+                "/paid",
+                get({
+                    let seen = seen.clone();
+                    move |request: Request<Body>| async move {
+                        let paid = is_paid(&request);
+                        seen.lock().unwrap().push(paid);
+                        match (paid, receipt) {
+                            (false, _) => payment_required("charge-1", "charge"),
+                            (true, false) => outcome_unknown(),
+                            (true, true) => (
+                                StatusCode::PAYMENT_REQUIRED,
+                                [("payment-receipt", "receipt")],
+                                "settled",
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            );
+            let url = spawn_server(app).await;
+            for (via, max_retries) in BOTH
+                .into_iter()
+                .flat_map(|via| [(via, crate::client::DEFAULT_MAX_PAYMENT_RETRIES), (via, 1)])
+            {
+                seen.lock().unwrap().clear();
+                let provider = TestProvider {
+                    zone,
+                    ..TestProvider::default()
+                };
+                let events = ClientEvents::default();
+                let (failed, _subscription) = failed_events(&events);
+                let request = reqwest::Client::new().get(format!("{url}/paid"));
+                let result = via
+                    .send_max_retries(request, &provider, events, max_retries)
+                    .await;
+                let via = (via, max_retries);
+
+                assert_eq!(provider.paid(), ["charge-1"], "{zone} {via:?}");
+                assert_eq!(*seen.lock().unwrap(), [false, true], "{zone} {via:?}");
+                if receipt {
+                    let response = result.unwrap_or_else(|err| panic!("{zone} {via:?}: {err}"));
+                    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+                    assert_eq!(response.text().await.unwrap(), "settled");
+                    continue;
+                }
+                match result {
+                    Err(HttpError::Payment(MppError::PaymentOutcomeUnknown {
+                        transaction_hash,
+                    })) => assert_eq!(transaction_hash, hash, "{zone} {via:?}"),
+                    other => panic!("{zone} {via:?}: {other:?}"),
+                }
+                let failed = failed.lock().unwrap().clone();
+                assert_eq!(failed.len(), 1, "{zone} {via:?}");
+                assert_eq!(
+                    failed[0].challenge.as_ref().map(|c| c.id.as_str()),
+                    Some("charge-1"),
+                    "{zone} {via:?}"
+                );
+                match &failed[0].reason {
+                    Some(PaymentFailureReason::OutcomeUnknown {
+                        status, credential, ..
+                    }) => {
+                        assert_eq!(*status, Some(402), "{zone} {via:?}");
+                        assert!(credential.starts_with("Payment "), "{zone} {via:?}");
+                    }
+                    other => panic!("{zone} {via:?}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// payment-outcome-unknown answering a push payment the caller attached
+/// offers no Challenge either: as in mppx, the error carries the attached
+/// credential's transaction hash
+/// (`caller_attached_hash_credential_is_not_paid_again`).
+#[tokio::test]
+async fn outcome_unknown_answering_a_caller_attached_push_payment_reports_its_hash() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let header = crate::protocol::core::format_authorization(&PaymentCredential {
+        challenge: challenge.to_echo(),
+        payload: serde_json::json!({"type": "hash", "hash": "0xattached"}),
+        source: None,
+    })
+    .unwrap();
+    let requests = Arc::new(AtomicU32::new(0));
+    let app = Router::new().route(
+        "/paid",
+        get({
+            let requests = requests.clone();
+            move || async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                outcome_unknown()
+            }
+        }),
+    );
+    let url = spawn_server(app).await;
+    for via in BOTH {
+        requests.store(0, Ordering::SeqCst);
+        let provider = TestProvider::default();
+        let events = ClientEvents::default();
+        let (failed, _subscription) = failed_events(&events);
+        let request = reqwest::Client::new()
+            .get(format!("{url}/paid"))
+            .header("Authorization", header.as_str());
+        match via.send(request, &provider, events).await {
+            Err(HttpError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash })) => {
+                assert_eq!(transaction_hash, "0xattached", "{via:?}");
+            }
+            other => panic!("{via:?}: {other:?}"),
+        }
+        assert!(provider.paid().is_empty(), "{via:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{via:?}");
+        let failed = failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1, "{via:?}");
+        assert_eq!(
+            failed[0].challenge.as_ref().map(|c| c.id.as_str()),
+            Some("attached"),
+            "{via:?}"
+        );
+        match &failed[0].reason {
+            Some(PaymentFailureReason::OutcomeUnknown {
+                status,
+                credential,
+                transaction_hash,
+            }) => {
+                assert_eq!(*status, Some(402), "{via:?}");
+                assert_eq!(credential, &header, "{via:?}");
+                assert_eq!(transaction_hash.as_deref(), Some("0xattached"), "{via:?}");
+            }
+            other => panic!("{via:?}: {other:?}"),
         }
     }
 }
@@ -2836,7 +3096,8 @@ mod new_challenge_rounds {
                     .all(|seen| seen.method == "HEAD"),
                 "{via:?}"
             );
-            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+            // Its payment may still settle: the provider state is kept.
+            assert_eq!(provider.settled(), (0, 0), "{via:?}");
         }
     }
 
@@ -3748,6 +4009,438 @@ mod new_challenge_rounds {
             assert_eq!(response.status(), StatusCode::OK, "{via:?}");
             assert_eq!(provider.paid(), ["fresh"], "{via:?}");
             assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+        }
+    }
+
+    // payment-outcome-unknown answering a sent Credential, as in mppx: it
+    // offers no Challenge, and the payment may still settle.
+
+    /// A payment-outcome-unknown 402, also offering `offers`.
+    fn outcome_unknown_offering(offers: &[PaymentChallenge]) -> axum::response::Response {
+        challenged(offers, Some("payment-outcome-unknown"))
+    }
+
+    /// Sends `request` with `events` and at most `max_retries` paid rounds.
+    async fn send_with(
+        via: Via,
+        request: reqwest::RequestBuilder,
+        provider: &CreditProvider,
+        events: ClientEvents,
+        max_retries: usize,
+    ) -> Result<reqwest::Response, HttpError> {
+        match via {
+            Via::Fetch => {
+                request
+                    .send_with_payment_options_max_retries(
+                        provider,
+                        &AcceptPaymentPolicy::Always,
+                        events,
+                        max_retries,
+                    )
+                    .await
+            }
+            Via::Middleware => {
+                let (client, request) = request.build_split();
+                ClientBuilder::new(client.clone())
+                    .with(
+                        PaymentMiddleware::new(provider.clone())
+                            .with_accept_payment_policy(AcceptPaymentPolicy::Always)
+                            .with_events(events)
+                            .with_max_payment_retries(max_retries),
+                    )
+                    .build()
+                    .execute(request.unwrap())
+                    .await
+                    .map_err(|err| match err {
+                        reqwest_middleware::Error::Middleware(err) => err.downcast().unwrap(),
+                        reqwest_middleware::Error::Reqwest(err) => HttpError::Request(err),
+                    })
+            }
+        }
+    }
+
+    /// The Challenge ID and status a single `PaymentFailed` event reported
+    /// an unknown outcome with, and the Credential it reported.
+    fn reported(
+        failed: &Mutex<Vec<crate::client::PaymentFailedContext>>,
+    ) -> (String, Option<u16>, PaymentCredential) {
+        let failed = failed.lock().unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let Some(PaymentFailureReason::OutcomeUnknown {
+            status, credential, ..
+        }) = &failed[0].reason
+        else {
+            panic!("{:?}", failed[0].reason);
+        };
+        let id = failed[0].challenge.as_ref().unwrap().id.clone();
+        (id, *status, parse_authorization(credential).unwrap())
+    }
+
+    #[tokio::test]
+    async fn outcome_unknown_resends_the_same_credential_asking_no_handler() {
+        for offers in [vec![], vec![charge("fresh", "100")]] {
+            let answered = Arc::new(AtomicUsize::new(0));
+            let (url, seen) = spawn_credit_server({
+                let answered = answered.clone();
+                move |credential| match credential {
+                    None => challenged(&[charge("charge-1", "100")], None),
+                    Some(_) if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        outcome_unknown_offering(&offers)
+                    }
+                    Some(_) => (StatusCode::OK, "paid").into_response(),
+                }
+            })
+            .await;
+            for via in BOTH {
+                let provider = CreditProvider::new();
+                let events = ClientEvents::default();
+                let (failed, _failures) = failed_events(&events);
+                let asked = Arc::new(AtomicUsize::new(0));
+                let _asked = events.on_challenge_received({
+                    let asked = asked.clone();
+                    move |_| {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        async { None }
+                    }
+                });
+                let request = reqwest::Client::new().get(format!("{url}/paid"));
+                let response = send_with(via, request, &provider, events, 3)
+                    .await
+                    .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+                assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+                // Once, for the first Challenge.
+                assert_eq!(asked.load(Ordering::SeqCst), 1, "{via:?}");
+                let credentials = credentials(&seen);
+                assert_eq!(credentials.len(), 2, "{via:?}");
+                assert_eq!(credentials[0], credentials[1], "{via:?}");
+                assert_eq!(provider.settled(), (1, 0), "{via:?}");
+                assert!(failed.lock().unwrap().is_empty(), "{via:?}");
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// A request that stops without a settled payment after
+    /// payment-outcome-unknown reports the Credential sent, which may still
+    /// settle, and pays nothing more.
+    #[tokio::test]
+    async fn outcome_unknown_reports_the_credential_when_the_request_stops() {
+        /// A later answer's name and maker, the requests sent and its status.
+        type Later = (&'static str, fn() -> axum::response::Response, usize, u16);
+        let later: [Later; 4] = [
+            (
+                "a later fresh Challenge",
+                || challenged(&[charge("fresh", "100")], None),
+                3,
+                402,
+            ),
+            (
+                "a later payment-expired with a fresh Challenge",
+                || challenged(&[charge("fresh", "100")], Some("payment-expired")),
+                3,
+                402,
+            ),
+            (
+                "the resends run out",
+                || outcome_unknown_offering(&[]),
+                4,
+                402,
+            ),
+            (
+                "a later error",
+                || (StatusCode::FORBIDDEN, "forbidden").into_response(),
+                3,
+                403,
+            ),
+        ];
+        for (name, answer, requests, status) in later {
+            let answered = Arc::new(AtomicUsize::new(0));
+            let (url, seen) = spawn_credit_server({
+                let answered = answered.clone();
+                move |credential| match credential {
+                    None => challenged(&[charge("charge-1", "100")], None),
+                    Some(_) if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        outcome_unknown_offering(&[])
+                    }
+                    Some(_) => answer(),
+                }
+            })
+            .await;
+            for via in BOTH {
+                let provider = CreditProvider::new();
+                let events = ClientEvents::default();
+                let (failed, _failures) = failed_events(&events);
+                let request = reqwest::Client::new().get(format!("{url}/paid"));
+                let response = send_with(via, request, &provider, events, 3)
+                    .await
+                    .unwrap_or_else(|err| panic!("{name} {via:?}: {err}"));
+
+                assert_eq!(response.status(), status, "{name} {via:?}");
+                assert_eq!(provider.paid(), ["charge-1"], "{name} {via:?}");
+                assert_eq!(seen.lock().unwrap().len(), requests, "{name} {via:?}");
+                let credentials = credentials(&seen);
+                assert!(
+                    credentials.iter().all(|sent| *sent == credentials[0]),
+                    "{name} {via:?}"
+                );
+                let (id, reported_status, credential) = reported(&failed);
+                assert_eq!(id, "charge-1", "{name} {via:?}");
+                assert_eq!(reported_status, Some(status), "{name} {via:?}");
+                // It may still settle: its provider state is kept.
+                assert_eq!(provider.settled(), (0, 0), "{name} {via:?}");
+                assert_eq!(
+                    serde_json::to_value(&credential).unwrap(),
+                    credentials[0],
+                    "{name} {via:?}"
+                );
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// A Credential a `challenge.received` handler returns for another offer
+    /// than the one selected is the one sent again, and the one reported.
+    #[tokio::test]
+    async fn outcome_unknown_resends_a_handler_credential_for_another_offer() {
+        for (resends_paid, requests) in [(true, 3), (false, 4)] {
+            let answered = Arc::new(AtomicUsize::new(0));
+            let (url, seen) = spawn_credit_server({
+                let answered = answered.clone();
+                move |credential| match credential {
+                    None => challenged(&[charge("first", "100"), charge("second", "100")], None),
+                    Some(_) if answered.fetch_add(1, Ordering::SeqCst) == 0 || !resends_paid => {
+                        outcome_unknown_offering(&[])
+                    }
+                    Some(_) => (StatusCode::OK, "paid").into_response(),
+                }
+            })
+            .await;
+            for via in BOTH {
+                let provider = CreditProvider::new();
+                let events = ClientEvents::default();
+                let (failed, _failures) = failed_events(&events);
+                let selected = Arc::new(Mutex::new(Vec::new()));
+                let _hook = events.on_challenge_received({
+                    let selected = selected.clone();
+                    move |ctx| {
+                        selected.lock().unwrap().push(ctx.challenge.id.clone());
+                        async {
+                            Some(PaymentCredential::new(
+                                charge("second", "100").to_echo(),
+                                PaymentPayload::transaction("0x76hook"),
+                            ))
+                        }
+                    }
+                });
+                let request = reqwest::Client::new().get(format!("{url}/paid"));
+                let response = send_with(via, request, &provider, events, 3)
+                    .await
+                    .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+                assert_eq!(*selected.lock().unwrap(), ["first"], "{via:?}");
+                assert!(provider.paid().is_empty(), "{via:?}");
+                assert_eq!(seen.lock().unwrap().len(), requests, "{via:?}");
+                let credentials = credentials(&seen);
+                assert_eq!(credentials[0]["challenge"]["id"], "second", "{via:?}");
+                assert!(credentials.iter().all(|sent| *sent == credentials[0]));
+                if resends_paid {
+                    assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+                    assert!(failed.lock().unwrap().is_empty(), "{via:?}");
+                } else {
+                    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+                    let (id, _, credential) = reported(&failed);
+                    assert_eq!(id, "second", "{via:?}");
+                    assert_eq!(
+                        serde_json::to_value(&credential).unwrap(),
+                        credentials[0],
+                        "{via:?}"
+                    );
+                }
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The answer to the last round is read too: payment-outcome-unknown there
+    /// reports the Credential, whatever the answer offers.
+    #[tokio::test]
+    async fn outcome_unknown_answering_the_last_round_reports_the_credential() {
+        for offers in [vec![], vec![charge("fresh", "100")]] {
+            let (url, seen) = spawn_credit_server(move |credential| match credential {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some(_) => outcome_unknown_offering(&offers),
+            })
+            .await;
+            for via in BOTH {
+                let provider = CreditProvider::new();
+                let events = ClientEvents::default();
+                let (failed, _failures) = failed_events(&events);
+                let request = reqwest::Client::new().get(format!("{url}/paid"));
+                let response = send_with(via, request, &provider, events, 1)
+                    .await
+                    .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+                assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+                assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+                assert_eq!(reported(&failed).0, "charge-1", "{via:?}");
+                assert_eq!(provider.settled(), (0, 0), "{via:?}");
+                // The caller still gets the problem.
+                let problem: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(
+                    problem["type"], "https://paymentauth.org/problems/payment-outcome-unknown",
+                    "{via:?}"
+                );
+                seen.lock().unwrap().clear();
+            }
+        }
+    }
+
+    /// A Credential the caller attached is not sent again: the 402 is final,
+    /// and the Credential is reported, as in mppx.
+    #[tokio::test]
+    async fn outcome_unknown_answering_a_caller_credential_reports_it() {
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) = spawn_credit_server(|_| outcome_unknown_offering(&[])).await;
+        for max_retries in [3, 0] {
+            for via in BOTH {
+                let provider = CreditProvider::new();
+                let events = ClientEvents::default();
+                let (failed, _failures) = failed_events(&events);
+                let request = reqwest::Client::new()
+                    .get(format!("{url}/paid"))
+                    .header("authorization", &authorization);
+                let response = send_with(via, request, &provider, events, max_retries)
+                    .await
+                    .unwrap_or_else(|err| panic!("{max_retries} {via:?}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+                assert!(provider.paid().is_empty(), "{max_retries} {via:?}");
+                assert_eq!(seen.lock().unwrap().len(), 1, "{max_retries} {via:?}");
+                let (id, status, credential) = reported(&failed);
+                assert_eq!(id, "attached", "{max_retries} {via:?}");
+                assert_eq!(status, Some(402), "{max_retries} {via:?}");
+                assert_eq!(
+                    serde_json::to_value(&credential).unwrap(),
+                    serde_json::to_value(&attached).unwrap(),
+                    "{max_retries} {via:?}"
+                );
+                seen.lock().unwrap().clear();
+            }
+        }
+    }
+
+    /// A bodiless 402 answering a paid HEAD can't say why: its Credential,
+    /// which may still settle, is reported (mppx's `finishSent`) and its
+    /// provider state kept, in the last round too.
+    #[tokio::test]
+    async fn paid_head_retry_reports_its_credential() {
+        for offers in [vec![], vec![charge("fresh", "100")]] {
+            let (url, seen) = spawn_credit_server(move |credential| match credential {
+                None => challenged(&[charge("charge-1", "100")], None),
+                Some(_) => challenged(&offers, None),
+            })
+            .await;
+            for (via, max_retries) in BOTH.into_iter().flat_map(|via| [(via, 3), (via, 1)]) {
+                let provider = CreditProvider::new();
+                let events = ClientEvents::default();
+                let (failed, _failures) = failed_events(&events);
+                let request = reqwest::Client::new().head(format!("{url}/paid"));
+                let response = send_with(via, request, &provider, events, max_retries)
+                    .await
+                    .unwrap_or_else(|err| panic!("{via:?} {max_retries}: {err}"));
+
+                let case = (via, max_retries);
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{case:?}");
+                assert_eq!(provider.paid(), ["charge-1"], "{case:?}");
+                assert_eq!(seen.lock().unwrap().len(), 2, "{case:?}");
+                assert_eq!(reported(&failed).0, "charge-1", "{case:?}");
+                assert_eq!(provider.settled(), (0, 0), "{case:?}");
+                seen.lock().unwrap().clear();
+            }
+        }
+    }
+
+    /// With no paid round allowed, a bodiless 402 answering a HEAD that
+    /// carried the caller's Credential reports it, as mppx's `stop` does.
+    #[tokio::test]
+    async fn head_with_a_caller_credential_reports_it_without_paid_rounds() {
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) =
+            spawn_credit_server(|_| challenged(&[charge("fresh", "100")], None)).await;
+        for via in BOTH {
+            let provider = CreditProvider::new();
+            let events = ClientEvents::default();
+            let (failed, _failures) = failed_events(&events);
+            let request = reqwest::Client::new()
+                .head(format!("{url}/paid"))
+                .header("authorization", &authorization);
+            let response = send_with(via, request, &provider, events, 0)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(provider.paid().is_empty(), "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{via:?}");
+            let (id, status, credential) = reported(&failed);
+            assert_eq!(id, "attached", "{via:?}");
+            assert_eq!(status, Some(402), "{via:?}");
+            assert_eq!(
+                serde_json::to_value(&credential).unwrap(),
+                serde_json::to_value(&attached).unwrap(),
+                "{via:?}"
+            );
+            seen.lock().unwrap().clear();
+        }
+    }
+
+    /// The Credential the caller attached to a request whose body can't be
+    /// sent again is reported too: nothing is sent again to report it.
+    #[tokio::test]
+    async fn outcome_unknown_answering_a_caller_credential_with_a_streaming_body_reports_it() {
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        let (url, seen) = spawn_credit_server(|_| outcome_unknown_offering(&[])).await;
+        for via in BOTH {
+            let provider = CreditProvider::new();
+            let events = ClientEvents::default();
+            let (failed, _failures) = failed_events(&events);
+            let request = reqwest::Client::new()
+                .post(format!("{url}/paid"))
+                .header("authorization", &authorization)
+                .body(streaming_body("payload"));
+            let response = send_with(via, request, &provider, events, 3)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            assert!(provider.paid().is_empty(), "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{via:?}");
+            let (id, status, credential) = reported(&failed);
+            assert_eq!(id, "attached", "{via:?}");
+            assert_eq!(status, Some(402), "{via:?}");
+            assert_eq!(
+                serde_json::to_value(&credential).unwrap(),
+                serde_json::to_value(&attached).unwrap(),
+                "{via:?}"
+            );
+            seen.lock().unwrap().clear();
         }
     }
 

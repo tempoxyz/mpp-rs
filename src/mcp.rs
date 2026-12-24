@@ -165,21 +165,34 @@ pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
 /// `payment-required`, `-32602` for `malformed-credential` and
 /// `invalid-payload`, `-32603` for `internal-payment-error`, and
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] for every other problem. `httpStatus`
-/// is taken from `problem.status`.
+/// is taken from `problem.status`. A `payment-outcome-unknown` problem
+/// offers no challenge, as in mppx: the payment may still settle.
 pub fn payment_required_error_with_problem(
     challenge: &PaymentChallenge,
     mut problem: crate::error::PaymentErrorDetails,
 ) -> McpPaymentError {
     problem.challenge_id = Some(challenge.id.clone());
+    let challenges = if is_outcome_unknown_type(&problem.problem_type) {
+        Vec::new()
+    } else {
+        vec![challenge.clone()]
+    };
     McpPaymentError {
         code: error_code(&problem),
         message: problem.detail.clone(),
         data: Some(McpPaymentErrorData {
             http_status: problem.status,
-            challenges: vec![challenge.clone()],
+            challenges,
             problem: Some(problem),
         }),
     }
+}
+
+/// Whether `problem_type` is the core `payment-outcome-unknown` problem.
+fn is_outcome_unknown_type(problem_type: &str) -> bool {
+    problem_type
+        .strip_prefix(crate::error::CORE_PROBLEM_TYPE_BASE)
+        .is_some_and(|suffix| suffix == "/payment-outcome-unknown")
 }
 
 fn error_code(problem: &crate::error::PaymentErrorDetails) -> i32 {
@@ -261,8 +274,9 @@ pub enum PaymentAnswer {
     /// Payment required (HTTP 402): the client may pay a new Challenge it
     /// offers, or resend the same Credential when it offers the same Challenge.
     PaymentRequired,
-    /// A server failure (HTTP 5xx): the payment may have settled, so the
-    /// answer is final, and the payment is neither rolled back nor made again.
+    /// A server failure (HTTP 5xx) or `payment-outcome-unknown`: the payment
+    /// may have settled, so the answer is final, and the payment is neither
+    /// rolled back nor made again.
     ServerError,
     /// Any other refusal, such as HTTP 410 or another 4xx: the answer is final.
     Rejected,
@@ -270,8 +284,9 @@ pub enum PaymentAnswer {
 
 /// Classifies an MCP JSON-RPC error that answered a paid call.
 ///
-/// An internal error (`-32603`), an `internal-payment-error` problem or an
-/// `httpStatus` of 500 or more is a server error. Otherwise
+/// An internal error (`-32603`), an `internal-payment-error` or
+/// `payment-outcome-unknown` problem or an `httpStatus` of 500 or more is a
+/// server error. Otherwise
 /// [`PAYMENT_REQUIRED_CODE`] is payment required, and so is
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] when its `data.httpStatus` is 402 or
 /// absent. Anything else is a rejection.
@@ -293,7 +308,8 @@ pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
 /// Classifies a tool result's payment requirement like
 /// [`error_payment_answer`]: payment required when its `httpStatus` is 402 or
 /// absent, a server error when it is 500 or more or the problem is
-/// `internal-payment-error`, and a rejection otherwise.
+/// `internal-payment-error` or `payment-outcome-unknown`, and a rejection
+/// otherwise.
 ///
 /// Expects the result `_meta` object (not the complete tool result). Returns
 /// `None` when it carries no payment requirement.
@@ -316,7 +332,8 @@ fn asks_for_payment(data: &serde_json::Value) -> bool {
     }
 }
 
-/// Whether a payment-required payload reports a server failure.
+/// Whether a payment-required payload reports a server failure, or a payment
+/// whose outcome is unknown, which may still settle: neither is paid again.
 fn is_server_failure(data: &serde_json::Value) -> bool {
     let server_status = |value: Option<&serde_json::Value>| {
         value
@@ -324,12 +341,14 @@ fn is_server_failure(data: &serde_json::Value) -> bool {
             .is_some_and(|status| status >= 500)
     };
     let problem = data.get("problem");
-    let internal = problem
+    let problem_type = problem
         .and_then(|problem| problem.get("type"))
-        .and_then(serde_json::Value::as_str)
+        .and_then(serde_json::Value::as_str);
+    let internal = problem_type
         .and_then(|problem_type| problem_type.strip_prefix(crate::error::CORE_PROBLEM_TYPE_BASE))
         .is_some_and(|suffix| suffix == "/internal-payment-error");
     internal
+        || problem_type.is_some_and(is_outcome_unknown_type)
         || server_status(data.get("httpStatus"))
         || server_status(problem.and_then(|problem| problem.get("status")))
 }
@@ -691,6 +710,29 @@ mod tests {
         }
     }
 
+    /// As mppx's `challengeError`: an unknown payment outcome may still
+    /// settle, so it offers no challenge to pay.
+    #[test]
+    fn test_payment_outcome_unknown_offers_no_challenge() {
+        use crate::error::PaymentError as _;
+
+        let problem = MppError::PaymentOutcomeUnknown {
+            transaction_hash: "0xabc".into(),
+        }
+        .to_problem_details(None);
+        let error = payment_required_error_with_problem(&test_challenge(), problem);
+        assert_eq!(error.code, PAYMENT_VERIFICATION_FAILED_CODE);
+        let data = error.data.unwrap();
+        assert_eq!(data.http_status, 402);
+        assert!(data.challenges.is_empty());
+        let problem = data.problem.unwrap();
+        assert_eq!(
+            problem.problem_type,
+            "https://paymentauth.org/problems/payment-outcome-unknown"
+        );
+        assert_eq!(problem.challenge_id.as_deref(), Some("ch_test_123"));
+    }
+
     // ---- credential header ----
 
     fn wire_challenge_with_header(id: &str, header: &str) -> serde_json::Value {
@@ -994,6 +1036,12 @@ mod tests {
                 PaymentErrorDetails::session("channel-not-found").with_status(410),
                 Rejected,
                 Rejected,
+            ),
+            // The payment may still settle, so it is never paid again.
+            (
+                PaymentErrorDetails::core("payment-outcome-unknown").with_status(402),
+                ServerError,
+                ServerError,
             ),
             // -32602 never asks for payment; a result has no code, and its
             // absent status asks for payment.

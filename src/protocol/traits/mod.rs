@@ -65,6 +65,14 @@ pub enum ErrorCode {
     /// Reported as `invalid-challenge` with status 402 and a fresh challenge,
     /// as the core spec requires for a replayed Credential.
     CredentialReplayed,
+    /// The payment was sent but its outcome is unknown, and it may still
+    /// settle, as mppx's `BroadcastOutcomeUnknownError`.
+    ///
+    /// Reported as `payment-outcome-unknown` with status 402 and no
+    /// challenge, so a client sends the same Credential again rather than
+    /// paying twice. Build it with
+    /// [`VerificationError::payment_outcome_unknown`].
+    PaymentOutcomeUnknown,
 }
 
 impl ErrorCode {
@@ -91,6 +99,7 @@ impl ErrorCode {
             Self::Internal => "internal",
             Self::PaymentActionRequired => "payment-action-required",
             Self::CredentialReplayed => "credential-replayed",
+            Self::PaymentOutcomeUnknown => "payment-outcome-unknown",
         }
     }
 
@@ -283,7 +292,32 @@ impl VerificationError {
     pub fn credential_replayed(message: impl Into<String>) -> Self {
         Self::with_code(message, ErrorCode::CredentialReplayed)
     }
+
+    /// Create a "payment-outcome-unknown" verification error for a payment
+    /// sent as `transaction_hash` whose outcome is unknown, such as a
+    /// broadcast that timed out. It converts to
+    /// [`MppError::PaymentOutcomeUnknown`] with that hash.
+    pub fn payment_outcome_unknown(
+        message: impl Into<String>,
+        transaction_hash: impl Into<String>,
+    ) -> Self {
+        Self::with_code(message, ErrorCode::PaymentOutcomeUnknown)
+            .with_source(OutcomeUnknownTransaction(transaction_hash.into()))
+    }
 }
+
+/// The transaction a payment-outcome-unknown failure was sent as, carried as
+/// its source.
+#[derive(Debug)]
+struct OutcomeUnknownTransaction(String);
+
+impl fmt::Display for OutcomeUnknownTransaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "payment outcome unknown (tx {})", self.0)
+    }
+}
+
+impl std::error::Error for OutcomeUnknownTransaction {}
 
 impl fmt::Display for VerificationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -334,6 +368,11 @@ impl From<VerificationError> for MppError {
 }
 
 fn mpp_error_from_verification(err: VerificationError) -> MppError {
+    // The payment may still settle: the client may only send the same
+    // Credential again, which the problem's missing challenge tells it.
+    if err.code == Some(ErrorCode::PaymentOutcomeUnknown) {
+        return payment_outcome_unknown(&err);
+    }
     // A retryable failure is resolved by resending the same credential,
     // so it must not be reported as a payment problem: those are answered
     // with a fresh challenge, which asks the client to pay again.
@@ -358,6 +397,7 @@ fn mpp_error_from_verification(err: VerificationError) -> MppError {
             MppError::PaymentActionRequired(Some(err.message))
         }
         Some(ErrorCode::CredentialReplayed) => MppError::CredentialReplayed(Some(err.message)),
+        Some(ErrorCode::PaymentOutcomeUnknown) => payment_outcome_unknown(&err),
         Some(ErrorCode::CredentialMismatch)
         | Some(ErrorCode::InvalidAmount)
         | Some(ErrorCode::InvalidRecipient)
@@ -366,6 +406,19 @@ fn mpp_error_from_verification(err: VerificationError) -> MppError {
         | Some(ErrorCode::NotFound)
         | None => MppError::VerificationFailed(Some(err.message)),
     }
+}
+
+/// The [`MppError::PaymentOutcomeUnknown`] of a payment-outcome-unknown
+/// failure, with the hash [`VerificationError::payment_outcome_unknown`]
+/// gave it (empty without one).
+fn payment_outcome_unknown(err: &VerificationError) -> MppError {
+    let transaction_hash = err
+        .source
+        .as_deref()
+        .and_then(|source| source.downcast_ref::<OutcomeUnknownTransaction>())
+        .map(|transaction| transaction.0.clone())
+        .unwrap_or_default();
+    MppError::PaymentOutcomeUnknown { transaction_hash }
 }
 
 impl PaymentError for VerificationError {
@@ -603,6 +656,49 @@ mod tests {
                 "internal-payment-error",
             );
         }
+    }
+
+    /// An unknown outcome is mppx's `payment-outcome-unknown` problem, which
+    /// the core spec's table does not list: 402, answered without a
+    /// challenge, whether or not it is marked retryable.
+    #[test]
+    fn test_payment_outcome_unknown_problem() {
+        assert_eq!(
+            ErrorCode::PaymentOutcomeUnknown.spec_code(),
+            "payment-outcome-unknown"
+        );
+        for error in [
+            VerificationError::payment_outcome_unknown("Failed to broadcast: timeout", "0xabc"),
+            VerificationError::payment_outcome_unknown("Failed to broadcast: timeout", "0xabc")
+                .retryable(),
+        ] {
+            let problem = error.to_problem_details(Some("challenge-123"));
+            assert_eq!(
+                problem.problem_type,
+                format!(
+                    "{}/payment-outcome-unknown",
+                    crate::error::CORE_PROBLEM_TYPE_BASE
+                )
+            );
+            assert_eq!(problem.title, "Payment Outcome Unknown");
+            assert_eq!(problem.status, 402);
+            assert_eq!(problem.code.as_deref(), Some("payment_outcome_unknown"));
+            assert_eq!(
+                problem.detail,
+                "Payment outcome is unknown after sending a credential for challenge \"challenge-123\". Do not blindly retry."
+            );
+            assert!(matches!(
+                MppError::from(error),
+                MppError::PaymentOutcomeUnknown { transaction_hash } if transaction_hash == "0xabc"
+            ));
+        }
+        assert!(matches!(
+            MppError::from(VerificationError::with_code(
+                "message",
+                ErrorCode::PaymentOutcomeUnknown
+            )),
+            MppError::PaymentOutcomeUnknown { transaction_hash } if transaction_hash.is_empty()
+        ));
     }
 
     #[test]
