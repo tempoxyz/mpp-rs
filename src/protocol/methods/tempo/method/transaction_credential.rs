@@ -717,7 +717,7 @@ where
     /// never a sign that the send came from elsewhere.
     ///
     /// A record read after its `expires` proves nothing and is deleted, best
-    /// effort, for stores that keep it past its TTL. The delete is conditional
+    /// effort: it is written without a store TTL. The delete is conditional
     /// on the record still being lapsed, so it never removes a fresh record
     /// written in between.
     async fn is_own_broadcast(
@@ -759,11 +759,10 @@ where
     /// Challenge sent the transaction first, so this one cannot claim it.
     /// Returns whether the record now names this Challenge.
     ///
-    /// The record is written with a store TTL that ends at its `expires`, so a
-    /// store drops a record nobody retries, such as one left by an abandoned
-    /// send. It takes one of the store's live expiring slots until then
-    /// ([`MemoryStore::with_expiring_capacity`](crate::store::MemoryStore::with_expiring_capacity)):
-    /// a full store fails the write, and nothing is sent.
+    /// The record is written without a store TTL, so it never takes one of the
+    /// store's capped expiring slots
+    /// ([`MemoryStore::with_expiring_capacity`](crate::store::MemoryStore::with_expiring_capacity)).
+    /// A lapsed record proves nothing and is deleted when it is next read.
     ///
     /// It is read and then written, not updated atomically: it is only
     /// written or deleted while the submission claim for `tx_hash` is held,
@@ -803,10 +802,8 @@ where
             _ => {}
         }
         let record = serde_json::json!({ "challengeId": challenge_id, "expires": record_expiry });
-        // The store keeps it exactly as long as its `expires`, at least 1 ms.
-        let ttl = std::time::Duration::from_millis(record_expiry.saturating_sub(now).max(1));
         store
-            .put(&key, record, crate::store::PutOptions::with_ttl(ttl))
+            .put(&key, record, Default::default())
             .await
             .map_err(failed)?;
         Ok(true)

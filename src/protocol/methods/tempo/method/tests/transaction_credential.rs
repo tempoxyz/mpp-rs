@@ -1380,11 +1380,10 @@ impl crate::store::AtomicStore for RecordingTtlStore {
     }
 }
 
-/// The own-broadcast record a send with no answer leaves is written with a
-/// store TTL that ends at its `expires`, so a store drops it when nobody
-/// retries the send.
+/// The own-broadcast record a send with no answer leaves is written without a
+/// store TTL; its `expires` is checked when it is read.
 #[tokio::test]
-async fn test_own_broadcast_record_expires_from_the_store_with_its_expires() {
+async fn test_own_broadcast_record_is_written_without_a_store_ttl() {
     let store = Arc::new(RecordingTtlStore {
         inner: crate::store::MemoryStore::new(),
         writes: std::sync::Mutex::new(Vec::new()),
@@ -1409,12 +1408,8 @@ async fn test_own_broadcast_record_expires_from_the_store_with_its_expires() {
     assert_eq!(writes.len(), 1, "{writes:?}");
     let (record, ttl) = &writes[0];
     let expires = record["expires"].as_u64().expect("logical expiry");
-    let ttl = ttl.expect("written with a store TTL").as_millis() as u64;
-    let remaining = expires - now;
-    assert!(
-        ttl >= remaining && ttl <= remaining + 5_000,
-        "ttl {ttl} ms, expires in {remaining} ms"
-    );
+    assert!(expires > now, "expires {expires}, now {now}");
+    assert_eq!(*ttl, None, "written without a store TTL");
     assert!(store
         .get(&format!("mpp:charge:own-broadcast:{tx_hash:#x}"))
         .await
@@ -2111,33 +2106,30 @@ async fn test_sponsored_unbound_unanswered_send_of_other_challenge_is_not_own() 
     assert_eq!(result.expect("own earlier send must be recovered"), tx_hash);
 }
 
-/// The own-broadcast record is written with a store TTL, so it takes one of
-/// a capped store's live expiring slots until it expires or is deleted.
+/// The own-broadcast record takes none of a capped store's expiring slots, so
+/// a store whose slots are full of other claims still records the send.
 #[tokio::test]
-async fn test_sponsored_unbound_broadcast_record_takes_an_expiring_slot() {
+async fn test_sponsored_unbound_broadcast_record_takes_no_expiring_slot() {
     use crate::store::Store;
 
     let charge = SponsoredServerMemoCharge::new();
     let store = Arc::new(crate::store::MemoryStore::with_expiring_capacity(1));
+    let ttl = crate::store::PutOptions::with_ttl(std::time::Duration::from_secs(60));
+    store
+        .put("other-claim", serde_json::json!(true), ttl)
+        .await
+        .unwrap();
 
     let (tx_hash, result) = charge
         .broadcast_after_failed_send(&store, "challenge-123", sync_send_timeout(), false)
         .await;
-    result.expect_err("nothing landed yet");
+    assert_eq!(
+        result.expect_err("nothing landed yet").code,
+        Some(crate::protocol::traits::ErrorCode::PaymentOutcomeUnknown)
+    );
     let own_broadcast = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
     let record = store.get(&own_broadcast).await.unwrap().unwrap();
     assert_eq!(record["challengeId"], "challenge-123");
-    let ttl = crate::store::PutOptions::with_ttl(std::time::Duration::from_secs(60));
-    store
-        .put("other-reservation", serde_json::json!(true), ttl)
-        .await
-        .expect_err("the record holds the only expiring slot");
-
-    store.delete(&own_broadcast).await.unwrap();
-    store
-        .put("other-reservation", serde_json::json!(true), ttl)
-        .await
-        .unwrap();
 }
 
 /// A node may refuse a duplicate send under a generic message and name the
