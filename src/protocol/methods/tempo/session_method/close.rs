@@ -567,6 +567,14 @@ where
                 )?];
             }
 
+            let fee_token = crate::protocol::methods::tempo::fee_token::payee_fee_token(
+                self.provider.as_ref(),
+                signer.address(),
+                chain_id,
+                channel.token,
+            )
+            .await;
+
             // An expiring nonce keeps independent server processes sharing the
             // close signer from racing for the same sequential nonce. Built
             // right before signing so the RPC calls above do not use up its
@@ -579,6 +587,7 @@ where
                 max_fee_per_gas: gas_price,
                 max_priority_fee_per_gas: gas_price,
                 calls,
+                fee_token,
                 nonce_key,
                 valid_before,
                 ..Default::default()
