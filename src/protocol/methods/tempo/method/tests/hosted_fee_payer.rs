@@ -186,8 +186,11 @@ async fn test_hosted_fee_payer_sponsors_and_server_broadcasts() {
     let (envelope, request) = sponsored_charge_envelope(&client);
     let (url, requests) = mock_fee_payer(fill_answer(&envelope, &sponsor, fee_token, |_| {})).await;
     let tx_hash = B256::repeat_byte(0x11);
+    // Sender simulation, the receipt lookup before the broadcast, the final
+    // simulation, then the send.
     let (method, asserter) = node(vec![
         Ok(serde_json::json!("0x")),
+        Ok(serde_json::Value::Null),
         Ok(serde_json::json!("0x")),
         Ok(receipt(
             client.address(),
@@ -454,14 +457,18 @@ async fn test_hosted_sponsorship_retry_reconciles_the_signed_transaction() {
     let (envelope, request) = sponsored_charge_envelope(&client);
     let (url, requests) = mock_fee_payer(fill_answer(&envelope, &sponsor, fee_token, |_| {})).await;
     let tx_hash = B256::repeat_byte(0x11);
+    // Each attempt looks the transaction up before broadcasting it; the
+    // retry finds it not yet included.
     let (method, asserter) = node(vec![
         Ok(serde_json::json!("0x")),
+        Ok(serde_json::Value::Null),
         Ok(serde_json::json!("0x")),
         Err(alloy_json_rpc::ErrorPayload {
             code: -32000,
             message: "upstream timeout".into(),
             data: None,
         }),
+        Ok(serde_json::Value::Null),
         Ok(serde_json::Value::Null),
         Ok(receipt(
             client.address(),

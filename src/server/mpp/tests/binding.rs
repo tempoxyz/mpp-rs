@@ -831,6 +831,127 @@ async fn test_verify_credential_with_wrong_recipient_rejected() {
     );
 }
 
+/// A verifier configured with the same addresses in another case, as
+/// `create_hmac_test_mpp()` issues them.
+#[cfg(feature = "tempo")]
+fn create_hmac_test_mpp_with(currency: &str, recipient: &str) -> Mpp<TempoSuccessMethod> {
+    Mpp::new_with_config(
+        TempoSuccessMethod,
+        "MPP Payment",
+        TEST_SECRET,
+        currency,
+        recipient,
+    )
+}
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_expected_request_binds_hex_addresses_case_insensitively() {
+    let mpp = create_hmac_test_mpp();
+    let challenge = mpp.charge("0.10").unwrap().remove(0);
+    let credential =
+        PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+
+    // The Challenge carries the checksummed recipient and lowercase currency.
+    let expected_request = ChargeRequest {
+        amount: "100000".into(),
+        currency: "0x20C0000000000000000000000000000000000000".into(),
+        recipient: Some("0x742d35cc6634c0532925a3b844bc9e7595f1b0f2".into()),
+        ..Default::default()
+    };
+    let result = mpp
+        .verify_credential_with_expected_request(&credential, &expected_request)
+        .await;
+    assert!(result.is_ok(), "{:?}", result.unwrap_err());
+
+    // Another address is still rejected.
+    let other_recipient = ChargeRequest {
+        recipient: Some("0x742d35cc6634c0532925a3b844bc9e7595f1b0f3".into()),
+        ..expected_request
+    };
+    let err = mpp
+        .verify_credential_with_expected_request(&credential, &other_recipient)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+    assert!(
+        err.message.contains("Recipient mismatch"),
+        "{}",
+        err.message
+    );
+}
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_verify_charge_binds_configured_addresses_case_insensitively() {
+    let issuer = create_hmac_test_mpp();
+    let challenge = issuer.charge("0.10").unwrap().remove(0);
+    let credential =
+        PaymentCredential::new(challenge.to_echo(), PaymentPayload::hash("0xdeadbeef"));
+
+    // A verifier configured with the same addresses in another case.
+    let verifier = create_hmac_test_mpp_with(
+        "0x20C0000000000000000000000000000000000000",
+        "0x742d35cc6634c0532925a3b844bc9e7595f1b0f2",
+    );
+    let receipt = verifier.verify_charge(&credential, "0.10").await.unwrap();
+    assert!(receipt.is_success());
+    let receipt = verifier.broadcast_credential(&credential).await.unwrap();
+    assert!(receipt.is_success());
+
+    // A verifier for another recipient still rejects it.
+    let other = create_hmac_test_mpp_with(
+        "0x20c0000000000000000000000000000000000000",
+        "0x742d35cc6634c0532925a3b844bc9e7595f1b0f3",
+    );
+    let err = other.verify_charge(&credential, "0.10").await.unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+    assert!(err.message.contains("recipient"), "{}", err.message);
+    let err = other.broadcast_credential(&credential).await.unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+    assert!(err.message.contains("recipient"), "{}", err.message);
+}
+
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn test_binding_compares_other_hex_identifiers_as_given() {
+    // Only EVM addresses (0x and 40 hex digits) ignore case. Without a
+    // configured recipient, the expected request alone binds it.
+    let mut mpp = create_hmac_test_mpp();
+    let challenge = mpp.charge("0.10").unwrap().remove(0);
+    Arc::make_mut(&mut mpp.config).recipient = None;
+    let mut request: ChargeRequest = challenge.request.decode().unwrap();
+    request.recipient = Some("0xAbC".into());
+    let mut echo = challenge.to_echo();
+    echo.request = Base64UrlJson::from_typed(&request).unwrap();
+    echo.id = crate::protocol::core::compute_challenge_id(
+        TEST_SECRET,
+        "MPP Payment",
+        "tempo",
+        "charge",
+        echo.request.raw(),
+        echo.expires.as_deref(),
+        echo.digest.as_deref(),
+        echo.opaque.as_ref().map(|o| o.raw()),
+    );
+    let credential = PaymentCredential::new(echo, PaymentPayload::hash("0xdeadbeef"));
+
+    let expected = ChargeRequest {
+        recipient: Some("0xabc".into()),
+        ..request
+    };
+    let err = mpp
+        .verify_credential_with_expected_request(&credential, &expected)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::InvalidChallenge));
+    assert!(
+        err.message.contains("Recipient mismatch"),
+        "{}",
+        err.message
+    );
+}
+
 #[cfg(feature = "tempo")]
 #[tokio::test]
 async fn test_verify_credential_with_split_routing_mismatch_rejected() {

@@ -222,7 +222,16 @@ async fn chat(
         return receipt_response(result);
     }
 
-    // Content request (voucher): stream tokens as SSE.
+    // Content request (voucher): stream tokens as SSE. The receipt from
+    // verification goes in the initial headers; the stream's final
+    // `payment-receipt` event reports what it spent.
+    let headers = match mpp::server::sse::sse_receipt_headers(&result.receipt) {
+        Ok(headers) => headers,
+        Err(e) => {
+            eprintln!("[server] receipt serialization failed: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let channel_id = result.receipt.reference.clone();
     let challenge_id = credential.challenge.id.clone();
 
@@ -248,14 +257,8 @@ async fn chat(
         }
     };
 
-    let headers = mpp::server::sse::sse_headers();
-    let header_tuples: Vec<(String, String)> = headers
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
     let mut response = Body::from_stream(body_stream).into_response();
-    for (k, v) in header_tuples {
+    for (k, v) in headers {
         response.headers_mut().insert(
             axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
             axum::http::HeaderValue::from_str(&v).unwrap(),

@@ -355,6 +355,50 @@ pub fn sse_headers() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// SSE response headers for a metered session stream, carrying its receipt.
+///
+/// The Tempo session spec (Receipt Generation) requires a streamed response
+/// to carry the `Payment-Receipt` header in its initial headers as well as
+/// in its final `payment-receipt` event, so a client gets a receipt even if
+/// the stream is cut off. Returns [`sse_headers`] with `private` added to
+/// `Cache-Control` and `Payment-Receipt` set to `receipt`, as mppx does.
+///
+/// Pass the receipt from session verification (`SessionVerifyResult::receipt`):
+/// its `spent` is the amount before the stream, and the final event from
+/// `serve` reports what the stream spent.
+///
+/// # Example
+///
+/// ```
+/// use mpp::server::sse::sse_receipt_headers;
+/// use mpp::Receipt;
+///
+/// let receipt = Receipt::success("tempo", "0xabc");
+/// let headers = sse_receipt_headers(&receipt).unwrap();
+/// assert!(headers.iter().any(|(k, _)| *k == "Payment-Receipt"));
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if the receipt cannot be serialized.
+pub fn sse_receipt_headers(
+    receipt: &crate::protocol::core::Receipt,
+) -> crate::error::Result<Vec<(&'static str, String)>> {
+    let receipt = receipt.to_header()?;
+    let mut headers: Vec<(&'static str, String)> = sse_headers()
+        .into_iter()
+        .map(|(name, value)| match name {
+            "Cache-Control" => (
+                name,
+                crate::protocol::core::with_private_cache_control(Some(value)),
+            ),
+            _ => (name, value.to_string()),
+        })
+        .collect();
+    headers.push(("Payment-Receipt", receipt));
+    Ok(headers)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -375,6 +419,40 @@ mod tests {
         assert!(event.starts_with("event: payment-receipt\ndata: "));
         assert!(event.ends_with("\n\n"));
         assert!(event.contains("\"challengeId\":\"ch-1\""));
+    }
+
+    #[test]
+    fn test_sse_receipt_headers_carry_initial_receipt() {
+        let mut receipt = crate::protocol::core::Receipt::success("tempo", "0xabc");
+        receipt
+            .extensions
+            .insert("challengeId".into(), serde_json::json!("ch-1"));
+        receipt
+            .extensions
+            .insert("spent".into(), serde_json::json!("0"));
+        let headers = sse_receipt_headers(&receipt).unwrap();
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.as_str())
+        };
+
+        let initial =
+            crate::protocol::core::Receipt::from_header(get("Payment-Receipt").unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&initial).unwrap(),
+            serde_json::to_value(&receipt).unwrap()
+        );
+        assert_eq!(
+            get("Cache-Control"),
+            Some("no-cache, no-transform, private")
+        );
+        assert_eq!(
+            get("Content-Type"),
+            Some("text/event-stream; charset=utf-8")
+        );
+        assert_eq!(get("Connection"), Some("keep-alive"));
     }
 
     #[test]
