@@ -12,10 +12,14 @@ use super::precompile;
 use super::receipt::session_receipt;
 use super::{normalize_channel_id, ChannelState, PendingClose, SessionMethod};
 use crate::protocol::core::{PaymentCredential, Receipt};
+use crate::protocol::methods::tempo::fee_token;
 use crate::protocol::methods::tempo::session::{
     SessionCredentialPayload, TempoSessionMethodDetails,
 };
 use crate::protocol::traits::{ErrorCode, VerificationError};
+
+/// Gas limit of a server close transaction.
+const CLOSE_GAS_LIMIT: u64 = 2_000_000;
 
 /// How long a server close transaction's expiring nonce stays valid.
 const CLOSE_VALID_BEFORE_SECS: u64 = 25;
@@ -567,11 +571,12 @@ where
                 )?];
             }
 
-            let fee_token = crate::protocol::methods::tempo::fee_token::payee_fee_token(
+            let fee_token = fee_token::payee_fee_token(
                 self.provider.as_ref(),
                 signer.address(),
                 chain_id,
                 channel.token,
+                fee_token::max_fee(CLOSE_GAS_LIMIT, gas_price),
             )
             .await;
 
@@ -583,7 +588,7 @@ where
             let tempo_tx = TempoTransaction {
                 chain_id,
                 nonce,
-                gas_limit: 2_000_000,
+                gas_limit: CLOSE_GAS_LIMIT,
                 max_fee_per_gas: gas_price,
                 max_priority_fee_per_gas: gas_price,
                 calls,

@@ -41,6 +41,14 @@ pub(crate) fn default_fee_tokens(chain_id: u64) -> Vec<Address> {
 /// `defaultFeeBudget`.
 pub(crate) const DEFAULT_FEE_BUDGET: U256 = U256::from_limbs([50_000, 0, 0, 0]);
 
+/// The most a transaction can charge for gas, in base units of a 6-decimal
+/// stablecoin: `gas_limit * max_fee_per_gas` rounded up from attodollars, as
+/// mppx's `feeBudget`.
+#[cfg(feature = "server")]
+pub(crate) fn max_fee(gas_limit: u64, max_fee_per_gas: u128) -> U256 {
+    (U256::from(gas_limit) * U256::from(max_fee_per_gas)).div_ceil(U256::from(10u64.pow(12)))
+}
+
 /// How long a payee looks for a funded fee token before leaving the choice to
 /// the chain, as mppx's `ownFeeTokenTimeoutMs`.
 #[cfg(feature = "server")]
@@ -50,7 +58,8 @@ const OWN_FEE_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// channel in `channel_token`, as mppx: the first of its fee-token
 /// preference, the chain's default currency and the channel token (for a
 /// machine-token channel, which cannot pay fees, [`default_fee_tokens`])
-/// whose balance covers [`DEFAULT_FEE_BUDGET`].
+/// whose balance covers `max_fee`, the most the transaction can charge, and
+/// [`DEFAULT_FEE_BUDGET`].
 ///
 /// `None` leaves the choice to the chain: for a channel token that is not a
 /// default fee stablecoin, and when none is funded, the preference or its
@@ -61,11 +70,16 @@ pub(crate) async fn payee_fee_token(
     payee: Address,
     chain_id: u64,
     channel_token: Address,
+    max_fee: U256,
 ) -> Option<Address> {
     use tempo_alloy::contracts::precompiles::{IFeeManager, TIP_FEE_MANAGER_ADDRESS};
 
+    let min_balance = max_fee.max(DEFAULT_FEE_BUDGET);
     let defaults = default_fee_tokens(chain_id);
-    let candidates = if super::machine_token::token(chain_id) == Some(channel_token) {
+    let is_machine_token = super::machine_token::token(chain_id) == Some(channel_token)
+        || super::machine_token::session_addresses(chain_id)
+            .is_some_and(|(token, _)| token == channel_token);
+    let candidates = if is_machine_token {
         defaults
     } else if defaults.contains(&channel_token) {
         vec![channel_token]
@@ -91,7 +105,7 @@ pub(crate) async fn payee_fee_token(
         }
         for token in tokens {
             match balance_of(provider, payee, token).await {
-                Some(balance) if balance >= DEFAULT_FEE_BUDGET => return Some(token),
+                Some(balance) if balance >= min_balance => return Some(token),
                 // The preference may still pay: leave it to the chain.
                 None if token == preferred => return None,
                 _ => {}
@@ -227,7 +241,11 @@ mod tests {
     /// The fee token chosen for a mainnet channel in `channel_token` when the
     /// node answers `reads` in order (`None` fails the read): the payee's
     /// preference, then balances. Also returns how many answers were unread.
-    async fn chosen(channel_token: Address, reads: &[Option<U256>]) -> (Option<Address>, usize) {
+    async fn chosen(
+        channel_token: Address,
+        max_fee: U256,
+        reads: &[Option<U256>],
+    ) -> (Option<Address>, usize) {
         let asserter = Asserter::new();
         for read in reads {
             match read {
@@ -242,6 +260,7 @@ mod tests {
             Address::repeat_byte(0x22),
             CHAIN_ID,
             channel_token,
+            max_fee,
         )
         .await;
         let unread = asserter.read_q().len();
@@ -308,10 +327,26 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                chosen(channel_token, &reads).await,
+                chosen(channel_token, U256::ZERO, &reads).await,
                 (expected, 0),
                 "{label}"
             );
         }
+
+        // The legacy session machine token cannot pay fees either.
+        let (machine_usd, _) = machine_token::session_addresses(CHAIN_ID).unwrap();
+        assert_eq!(
+            chosen(machine_usd, U256::ZERO, &[none, short, funded]).await,
+            (Some(ousd), 0)
+        );
+
+        // A balance above the default budget but below the transaction's
+        // maximum fee loses: 2M gas at 50 gwei can charge 0.10 USD.
+        let fee = max_fee(2_000_000, 50_000_000_000);
+        assert_eq!(fee, U256::from(100_000));
+        assert_eq!(
+            chosen(mach, fee, &[none, Some(U256::from(70_000)), Some(fee)]).await,
+            (Some(ousd), 0)
+        );
     }
 }
