@@ -285,6 +285,8 @@ struct TestProvider {
     zone: bool,
     /// Pay sessions with a channel open instead of a voucher.
     open: bool,
+    /// The digest the preparation hook puts on the Challenge it returns.
+    prepared_digest: Option<String>,
 }
 
 impl TestProvider {
@@ -308,7 +310,11 @@ impl PaymentProvider for TestProvider {
         _context: PaymentContext,
     ) -> Result<Option<PaymentChallenge>, MppError> {
         let first = self.prepared.fetch_add(1, Ordering::SeqCst) == 0;
-        Ok((!(first && self.refresh_first_challenge)).then(|| challenge.clone()))
+        let mut challenge = challenge.clone();
+        if let Some(digest) = &self.prepared_digest {
+            challenge.digest = Some(digest.clone());
+        }
+        Ok((!(first && self.refresh_first_challenge)).then_some(challenge))
     }
 
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
@@ -1299,6 +1305,73 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
     }
 }
 
+/// A charge Challenge `id` that binds `digest`, if any.
+fn www_authenticate_with_digest(id: &str, digest: Option<String>) -> String {
+    let request = Base64UrlJson::from_value(&serde_json::json!({"amount": "1000"})).unwrap();
+    let mut challenge = PaymentChallenge::new(id, "127.0.0.1", "tempo", "charge", request);
+    challenge.digest = digest;
+    format_www_authenticate(&challenge).unwrap()
+}
+
+/// A server that answers an unpaid request with a `402` offering
+/// `challenges` and a paid one with `200`.
+async fn spawn_digest_server(challenges: Vec<String>) -> (String, Arc<AtomicU32>) {
+    let requests = Arc::new(AtomicU32::new(0));
+    let app = Router::new().route(
+        "/paid",
+        post({
+            let requests = requests.clone();
+            move |request: Request<Body>| async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                if is_paid(&request) {
+                    return (StatusCode::OK, "paid").into_response();
+                }
+                let mut response = StatusCode::PAYMENT_REQUIRED.into_response();
+                for challenge in &challenges {
+                    response
+                        .headers_mut()
+                        .append(WWW_AUTHENTICATE, challenge.parse().unwrap());
+                }
+                response
+            }
+        }),
+    );
+    (spawn_server(app).await, requests)
+}
+
+/// As mppx does, a Challenge whose `digest` binds another body is skipped
+/// before anything is signed, and a later offer that binds this request's
+/// body (in either digest form) is paid.
+#[tokio::test]
+async fn challenge_binding_another_body_is_skipped_for_one_that_matches() {
+    let body = br#"{"op":"read"}"#;
+    let other = crate::body_digest::compute(br#"{"op":"delete"}"#);
+    let matching = crate::body_digest::compute(body);
+    let bare = matching
+        .trim_start_matches("sha-256=:")
+        .trim_end_matches(':')
+        .to_owned();
+    for digest in [matching.clone(), format!("sha-256={bare}")] {
+        let (url, _) = spawn_digest_server(vec![
+            www_authenticate_with_digest("other", Some(other.clone())),
+            www_authenticate_with_digest("matching", Some(digest)),
+        ])
+        .await;
+        for via in BOTH {
+            let provider = TestProvider::default();
+            let request = reqwest::Client::new()
+                .post(format!("{url}/paid"))
+                .body(body.to_vec());
+            let response = via
+                .send(request, &provider, ClientEvents::default())
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+            assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+            assert_eq!(provider.paid(), ["matching"], "{via:?}");
+        }
+    }
+}
+
 /// An open the server acknowledged is committed, not rolled back, when a
 /// `challenge.received` handler's own Credential is sent after it.
 #[tokio::test]
@@ -1348,6 +1421,101 @@ async fn acknowledged_session_open_is_kept_when_a_handler_pays_next() {
         assert_eq!(paid_requests.load(Ordering::SeqCst), 2, "{via:?}");
         assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 0, "{via:?}");
         assert!(provider.committed.load(Ordering::SeqCst) >= 1, "{via:?}");
+    }
+}
+
+/// A Challenge the provider's preparation hook returns is checked against
+/// the request's body like the one the server offered.
+#[tokio::test]
+async fn prepared_challenge_binding_another_body_is_never_paid() {
+    let body = br#"{"op":"read"}"#;
+    let matching = crate::body_digest::compute(body);
+    let (url, _) = spawn_digest_server(vec![www_authenticate_with_digest(
+        "offered",
+        Some(matching.clone()),
+    )])
+    .await;
+    for via in BOTH {
+        for (digest, pays) in [
+            (matching.clone(), true),
+            (crate::body_digest::compute(br#"{"op":"delete"}"#), false),
+        ] {
+            let provider = TestProvider {
+                prepared_digest: Some(digest),
+                ..TestProvider::default()
+            };
+            let request = reqwest::Client::new()
+                .post(format!("{url}/paid"))
+                .body(body.to_vec());
+            let result = via.send(request, &provider, ClientEvents::default()).await;
+            if pays {
+                assert_eq!(result.unwrap().status(), StatusCode::OK, "{via:?}");
+                assert_eq!(provider.paid(), ["offered"], "{via:?}");
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, HttpError::InvalidChallenge(message)
+                        if message == "Refusing to pay a Challenge whose digest does not match the request body."),
+                    "{via:?}: {error}"
+                );
+                assert!(provider.paid().is_empty(), "{via:?}");
+            }
+        }
+    }
+}
+
+/// As mppx does, a request whose every offer binds another body's digest
+/// (including a request without a body, which binds the empty body) is
+/// refused before anything is signed.
+#[tokio::test]
+async fn challenge_binding_another_body_is_never_paid() {
+    let body = br#"{"op":"read"}"#;
+    let cases: [(Option<&[u8]>, String); 2] = [
+        (
+            Some(body),
+            crate::body_digest::compute(br#"{"op":"delete"}"#),
+        ),
+        (None, crate::body_digest::compute(body)),
+    ];
+    for (sent, digest) in cases {
+        let (url, requests) =
+            spawn_digest_server(vec![www_authenticate_with_digest("other", Some(digest))]).await;
+        for via in BOTH {
+            requests.store(0, Ordering::SeqCst);
+            let provider = TestProvider::default();
+            let mut request = reqwest::Client::new().post(format!("{url}/paid"));
+            if let Some(sent) = sent {
+                request = request.body(sent.to_vec());
+            }
+            let error = via
+                .send(request, &provider, ClientEvents::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, HttpError::InvalidChallenge(message)
+                    if message == "Refusing to pay a Challenge whose digest does not match the request body."),
+                "{via:?}: {error}"
+            );
+            assert!(provider.paid().is_empty(), "{via:?}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{via:?}");
+        }
+    }
+
+    // The empty body's digest binds a request without one.
+    let (url, _) = spawn_digest_server(vec![www_authenticate_with_digest(
+        "empty",
+        Some(crate::body_digest::compute(b"")),
+    )])
+    .await;
+    for via in BOTH {
+        let provider = TestProvider::default();
+        let request = reqwest::Client::new().post(format!("{url}/paid"));
+        let response = via
+            .send(request, &provider, ClientEvents::default())
+            .await
+            .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+        assert_eq!(response.status(), StatusCode::OK, "{via:?}");
+        assert_eq!(provider.paid(), ["empty"], "{via:?}");
     }
 }
 
@@ -1761,6 +1929,64 @@ async fn caller_attached_hash_credential_is_not_paid_again() {
                 "{name} {via:?}"
             );
         }
+    }
+}
+
+/// The 402 answering a Credential the caller attached is never paid, so an
+/// offer that binds another body does not hide that payment's outcome.
+#[tokio::test]
+async fn caller_attached_credential_is_reported_when_the_offer_binds_another_body() {
+    let challenge = PaymentChallenge::new(
+        "attached",
+        "api.example.com",
+        "tempo",
+        "charge",
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1"})).unwrap(),
+    );
+    let attached = |payload: serde_json::Value| {
+        crate::protocol::core::format_authorization(&PaymentCredential {
+            challenge: challenge.to_echo(),
+            payload,
+            source: None,
+        })
+        .unwrap()
+    };
+    let hash = attached(serde_json::json!({"type": "hash", "hash": "0xattached"}));
+    let transaction = attached(serde_json::json!({"type": "transaction", "signature": "0x01"}));
+    let app = Router::new().route(
+        "/paid",
+        axum::routing::any(|| async {
+            let mut response = StatusCode::PAYMENT_REQUIRED.into_response();
+            let digest = crate::body_digest::compute(b"another body");
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                www_authenticate_with_digest("other", Some(digest))
+                    .parse()
+                    .unwrap(),
+            );
+            response
+        }),
+    );
+    let url = spawn_server(app).await;
+    for via in BOTH {
+        let provider = TestProvider::default();
+        let send = |method: reqwest::Method, header: &str| {
+            let request = reqwest::Client::new()
+                .request(method, format!("{url}/paid"))
+                .header("Authorization", header);
+            via.send(request, &provider, ClientEvents::default())
+        };
+        match send(reqwest::Method::POST, &hash).await {
+            Err(HttpError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash })) => {
+                assert_eq!(transaction_hash, "0xattached", "{via:?}");
+            }
+            other => panic!("{via:?}: {other:?}"),
+        }
+        let unreadable = send(reqwest::Method::POST, "Payment !!!not-a-credential!!!").await;
+        assert_eq!(unreadable.unwrap().status(), 402, "{via:?}");
+        let head = send(reqwest::Method::HEAD, &transaction).await;
+        assert_eq!(head.unwrap().status(), 402, "{via:?}");
+        assert!(provider.paid().is_empty(), "{via:?}");
     }
 }
 
@@ -3403,4 +3629,161 @@ async fn https_only_refuses_plain_http_outside_loopback() {
     let response = flow.run(&mut client, request, None).await;
     assert!(response.is_ok());
     assert_eq!(provider.paid().len(), 1);
+}
+
+/// A session Challenge `id` binding `digest`, whose snapshot reports
+/// `accepted` for channel `0xsession` when given.
+fn session_required_with_digest(
+    id: &str,
+    digest: String,
+    accepted: Option<&str>,
+) -> axum::response::Response {
+    let details = match accepted {
+        Some(accepted) => serde_json::json!({
+            "sessionSnapshot": {"channelId": "0xSESSION", "acceptedCumulative": accepted},
+        }),
+        None => serde_json::json!({}),
+    };
+    let request =
+        Base64UrlJson::from_value(&serde_json::json!({"amount": "1000", "methodDetails": details}))
+            .unwrap();
+    let mut challenge = PaymentChallenge::new(id, "127.0.0.1", "tempo", "session", request);
+    challenge.digest = Some(digest);
+    (
+        StatusCode::PAYMENT_REQUIRED,
+        [(
+            WWW_AUTHENTICATE,
+            format_www_authenticate(&challenge).unwrap(),
+        )],
+    )
+        .into_response()
+}
+
+/// As mppx does, a channel open answered with a new session Challenge that
+/// binds another body is not rolled back: it is committed when the snapshot
+/// acknowledges it, and otherwise kept with an unknown outcome.
+#[tokio::test]
+async fn session_open_answered_with_a_digest_mismatch_is_not_dropped() {
+    let other = crate::body_digest::compute(br#"{"op":"delete"}"#);
+    for (accepted, acknowledged) in [(None, false), (Some("1000"), true)] {
+        for via in BOTH {
+            let requests = Arc::new(AtomicU32::new(0));
+            let app = Router::new().route(
+                "/paid",
+                get({
+                    let requests = requests.clone();
+                    let other = other.clone();
+                    move || async move {
+                        match requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => payment_required("session-0", "session"),
+                            _ => session_required_with_digest("next", other, accepted),
+                        }
+                    }
+                }),
+            );
+            let url = spawn_server(app).await;
+            let provider = TestProvider {
+                open: true,
+                ..Default::default()
+            };
+
+            let request = reqwest::Client::new().get(format!("{url}/paid"));
+            let result = via.send(request, &provider, ClientEvents::default()).await;
+
+            assert_eq!(provider.paid(), ["session-0"], "{via:?} {accepted:?}");
+            assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 0, "{via:?}");
+            if acknowledged {
+                let response = result.unwrap_or_else(|err| panic!("{via:?}: {err}"));
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+                assert_eq!(provider.committed.load(Ordering::SeqCst), 1, "{via:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(HttpError::Payment(
+                            MppError::SessionPaymentOutcomeUnknown { .. }
+                        ))
+                    ),
+                    "{via:?}: {result:?}"
+                );
+                assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
+            }
+        }
+    }
+}
+
+/// A sole expired offer that binds another body is refused for its digest,
+/// not reported as an unsupported method.
+#[tokio::test]
+async fn expired_challenge_binding_another_body_is_refused_for_its_digest() {
+    let request = Base64UrlJson::from_value(&serde_json::json!({"amount": "1000"})).unwrap();
+    let mut challenge = PaymentChallenge::new("expired", "127.0.0.1", "tempo", "charge", request);
+    challenge.digest = Some(crate::body_digest::compute(br#"{"op":"delete"}"#));
+    challenge.expires = Some("2020-01-01T00:00:00Z".to_owned());
+    let (url, _) = spawn_digest_server(vec![format_www_authenticate(&challenge).unwrap()]).await;
+    for via in BOTH {
+        let provider = TestProvider::default();
+        let request = reqwest::Client::new()
+            .post(format!("{url}/paid"))
+            .body(br#"{"op":"read"}"#.to_vec());
+        let result = via.send(request, &provider, ClientEvents::default()).await;
+        assert!(
+            matches!(&result, Err(HttpError::InvalidChallenge(message)) if message.contains("digest")),
+            "{via:?}: {result:?}"
+        );
+        assert!(provider.paid().is_empty(), "{via:?}");
+    }
+}
+
+/// An exchange that sends the body re-encoded: its server binds the bytes it
+/// receives, so the flow does not check `digest`.
+struct RewritesBody(reqwest::Client);
+
+impl Exchange for RewritesBody {
+    type Error = HttpError;
+
+    fn sends_body_unchanged(&self) -> bool {
+        false
+    }
+
+    async fn send(&mut self, request: reqwest::Request) -> Result<reqwest::Response, HttpError> {
+        self.0.execute(request).await.map_err(HttpError::request)
+    }
+}
+
+/// A transport that rewrites the body opts out of the digest check, while the
+/// default exchange keeps refusing the same Challenge.
+#[tokio::test]
+async fn exchange_that_rewrites_the_body_skips_the_digest_check() {
+    let other = crate::body_digest::compute(br#"{"op":"read","gzip":true}"#);
+    let (url, _) =
+        spawn_digest_server(vec![www_authenticate_with_digest("rewritten", Some(other))]).await;
+    let provider = TestProvider::default();
+    let flow = super::PaymentFlow {
+        provider: &provider,
+        policy: &AcceptPaymentPolicy::Always,
+        events: &ClientEvents::default(),
+        max_payment_retries: 1,
+        require_https: false,
+        waiting: None,
+    };
+    let build = || {
+        reqwest::Client::new()
+            .post(format!("{url}/paid"))
+            .body(br#"{"op":"read"}"#.to_vec())
+            .build()
+            .unwrap()
+    };
+
+    let mut client = reqwest::Client::new();
+    assert!(flow.run(&mut client, build(), None).await.is_err());
+    assert!(provider.paid().is_empty());
+
+    let mut exchange = RewritesBody(reqwest::Client::new());
+    let response = flow
+        .run(&mut exchange, build(), None)
+        .await
+        .unwrap_or_else(|_| panic!("expected the rewritten request to be paid"));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.paid(), ["rewritten"]);
 }
