@@ -1171,7 +1171,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 }
                 pending.rollback().await.map_err(HttpError::Payment)?;
                 unvoided_challenge_ids.remove(&challenge.id);
-                if unknown && status.is_client_error() {
+                if unknown && status.is_client_error() && !settled {
                     let challenge = paid_challenge(&challenge, &credential);
                     let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
                     return Ok(self.report_unknown(challenge, reason, resp).await);
@@ -1183,9 +1183,10 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 // pay in another round is not paid: the push payment already
                 // moved funds, so hand back its transaction hash to reconcile
                 // instead. So does payment-outcome-unknown, which offers none.
-                // Any other 402 without one, or after the last round, is the
-                // server's final answer.
-                let mut refused = false;
+                // So is payment-outcome-unknown answering the last round, read
+                // above. Any other 402 without one, or after the last round, is
+                // the server's final answer.
+                let mut refused = unknown && status == StatusCode::PAYMENT_REQUIRED;
                 if status == StatusCode::PAYMENT_REQUIRED
                     && payment_attempt < self.max_payment_retries
                 {

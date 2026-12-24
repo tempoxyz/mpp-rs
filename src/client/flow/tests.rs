@@ -235,10 +235,31 @@ impl Via {
         provider: &TestProvider,
         events: ClientEvents,
     ) -> Result<reqwest::Response, HttpError> {
+        self.send_max_retries(
+            request,
+            provider,
+            events,
+            crate::client::DEFAULT_MAX_PAYMENT_RETRIES,
+        )
+        .await
+    }
+
+    async fn send_max_retries(
+        self,
+        request: reqwest::RequestBuilder,
+        provider: &TestProvider,
+        events: ClientEvents,
+        max_retries: usize,
+    ) -> Result<reqwest::Response, HttpError> {
         match self {
             Self::Fetch => {
                 request
-                    .send_with_payment_options(provider, &AcceptPaymentPolicy::Always, events)
+                    .send_with_payment_options_max_retries(
+                        provider,
+                        &AcceptPaymentPolicy::Always,
+                        events,
+                        max_retries,
+                    )
                     .await
             }
             Self::Middleware => {
@@ -248,7 +269,8 @@ impl Via {
                         PaymentMiddleware::new(provider.clone())
                             .with_accept_payment_policy(AcceptPaymentPolicy::Always)
                             .with_http_client(client)
-                            .with_events(events),
+                            .with_events(events)
+                            .with_max_payment_retries(max_retries),
                     )
                     .build()
                     .execute(request.unwrap())
@@ -1983,8 +2005,8 @@ fn failed_events(
 /// As in mppx, payment-outcome-unknown answering a push payment offers no
 /// Challenge, but the payment moved funds: it is not sent again, and the
 /// error carries its transaction hash, as for a 402 that offers one
-/// (`refused_hash_credential_is_not_paid_again`). A 402 with a Receipt is
-/// still returned as is.
+/// (`refused_hash_credential_is_not_paid_again`), including in the last
+/// round. A 402 with a Receipt is still returned as is.
 #[tokio::test]
 async fn outcome_unknown_answering_a_push_payment_reports_its_hash() {
     let zone_hash = format!("0x{}", "ab".repeat(32));
@@ -2012,7 +2034,10 @@ async fn outcome_unknown_answering_a_push_payment_reports_its_hash() {
                 }),
             );
             let url = spawn_server(app).await;
-            for via in BOTH {
+            for (via, max_retries) in BOTH
+                .into_iter()
+                .flat_map(|via| [(via, crate::client::DEFAULT_MAX_PAYMENT_RETRIES), (via, 1)])
+            {
                 seen.lock().unwrap().clear();
                 let provider = TestProvider {
                     zone,
@@ -2021,7 +2046,10 @@ async fn outcome_unknown_answering_a_push_payment_reports_its_hash() {
                 let events = ClientEvents::default();
                 let (failed, _subscription) = failed_events(&events);
                 let request = reqwest::Client::new().get(format!("{url}/paid"));
-                let result = via.send(request, &provider, events).await;
+                let result = via
+                    .send_max_retries(request, &provider, events, max_retries)
+                    .await;
+                let via = (via, max_retries);
 
                 assert_eq!(provider.paid(), ["charge-1"], "{zone} {via:?}");
                 assert_eq!(*seen.lock().unwrap(), [false, true], "{zone} {via:?}");
