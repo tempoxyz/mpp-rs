@@ -35,7 +35,7 @@ tempo-alloy = { version = "1.17.0", default-features = false }
 default = ["reqwest-default-tls"]
 
 # Side selection
-client = ["dep:reqwest", "http-types"]
+client = ["dep:reqwest", "http-types", "tokio", "dep:http-body", "dep:bytes"]
 server = ["tokio", "futures-core", "async-stream", "http-types", "dep:tracing"]
 
 # Method implementations

@@ -6,9 +6,10 @@ use std::fmt::Display;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::header::{
-    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, WWW_AUTHENTICATE,
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, WWW_AUTHENTICATE,
 };
 use reqwest::{Method, Request, Response, StatusCode};
 
@@ -405,7 +406,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             if previous.is_some() && !resend_only {
                 let problem;
                 (resp, problem) = read_problem_type(resp).await;
-                resend_only = problem.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM);
+                // A problem document not read whole within mppx's bound may
+                // be payment-expired too, so it is answered as one.
+                resend_only = match problem {
+                    Problem::Read(problem) => problem.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM),
+                    Problem::Unread => true,
+                };
             }
             let expired = resend_only;
 
@@ -1608,10 +1614,28 @@ pub(crate) fn acknowledges_open(challenges: &[PaymentChallenge], open: &PaymentC
 /// Problem type of a Credential whose Challenge expired before it was paid.
 pub(crate) const PAYMENT_EXPIRED_PROBLEM: &str = "https://paymentauth.org/problems/payment-expired";
 
+/// Bytes of a problem document read to find its type, as mppx bounds a paid
+/// retry's error body (`maxErrorBodyBytes` in `bufferErrorBody`).
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// How long reading that document may take, as in mppx (`errorBodyTimeoutMs`).
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What a 402's body says about the Credential it answers.
+enum Problem {
+    /// Read whole: its problem type, if it is a problem document with one.
+    Read(Option<String>),
+    /// Larger than [`MAX_ERROR_BODY_BYTES`], still arriving after
+    /// [`ERROR_BODY_TIMEOUT`], or cut off by a read error.
+    Unread,
+}
+
 /// The problem type of a response that is an `application/problem+json`
-/// document, with the response rebuilt from the body read, so the caller
-/// still gets it whole. Any other response is returned untouched.
-async fn read_problem_type(mut resp: Response) -> (Response, Option<String>) {
+/// document, read within mppx's size and time bound. The response is rebuilt
+/// so the caller still gets its whole body: the bytes read, then the rest of
+/// the stream, or the error that cut it off. Any other response is returned
+/// untouched.
+async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
     use reqwest::ResponseBuilderExt;
 
     let is_problem = resp
@@ -1624,7 +1648,7 @@ async fn read_problem_type(mut resp: Response) -> (Response, Option<String>) {
                 .contains("application/problem+json")
         });
     if !is_problem {
-        return (resp, None);
+        return (resp, Problem::Read(None));
     }
     let mut builder = http_types::Response::builder()
         .status(resp.status())
@@ -1633,32 +1657,90 @@ async fn read_problem_type(mut resp: Response) -> (Response, Option<String>) {
     if let Some(extensions) = builder.extensions_mut() {
         extensions.extend(std::mem::take(resp.extensions_mut()));
     }
-    let mut headers = resp.headers().clone();
-    let mut body = Vec::new();
-    let complete = loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-            Ok(None) => break true,
-            Err(_) => break false,
+    if let Some(slot) = builder.headers_mut() {
+        *slot = resp.headers().clone();
+    }
+    let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
+    let mut read = Vec::new();
+    // `None` once the body ended; otherwise what follows the bytes read.
+    let rest = loop {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                read.extend_from_slice(&chunk);
+                if read.len() > MAX_ERROR_BODY_BYTES {
+                    break Some(Ok(()));
+                }
+            }
+            Ok(Ok(None)) => break None,
+            Ok(Err(error)) => break Some(Err(error)),
+            // Still arriving after the deadline.
+            Err(_) => break Some(Ok(())),
         }
     };
-    // A body cut off while it was read no longer matches its length.
-    if !complete {
-        headers.remove(CONTENT_LENGTH);
-    }
-    let problem_type = complete
-        .then(|| serde_json::from_slice::<serde_json::Value>(&body).ok())
-        .flatten()
-        .and_then(|problem| problem.get("type")?.as_str().map(str::to_owned));
-    if let Some(slot) = builder.headers_mut() {
-        *slot = headers;
-    }
+    let (body, problem) = match rest {
+        None => {
+            let problem = serde_json::from_slice::<serde_json::Value>(&read)
+                .ok()
+                .and_then(|problem| problem.get("type")?.as_str().map(str::to_owned));
+            (reqwest::Body::from(read), Problem::Read(problem))
+        }
+        Some(rest) => {
+            let body = ReadPart {
+                read: Some(bytes::Bytes::from(read)),
+                rest: match rest {
+                    Ok(()) => Ok(reqwest::Body::from(resp)),
+                    Err(error) => Err(Some(error)),
+                },
+            };
+            (reqwest::Body::wrap(body), Problem::Unread)
+        }
+    };
     let resp = match builder.body(body) {
         Ok(rebuilt) => Response::from(rebuilt),
         // Every part came from a valid response.
-        Err(_) => Response::from(http_types::Response::new(Vec::new())),
+        Err(_) => Response::from(http_types::Response::new(reqwest::Body::from(Vec::new()))),
     };
-    (resp, problem_type)
+    (resp, problem)
+}
+
+/// A response body read in part: the bytes read, then the rest of the body,
+/// or the error that cut it off, so the caller sees that error too.
+struct ReadPart {
+    read: Option<bytes::Bytes>,
+    rest: Result<reqwest::Body, Option<reqwest::Error>>,
+}
+
+impl http_body::Body for ReadPart {
+    type Data = bytes::Bytes;
+    type Error = reqwest::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(read) = this.read.take() {
+            return std::task::Poll::Ready(Some(Ok(http_body::Frame::data(read))));
+        }
+        match &mut this.rest {
+            Ok(rest) => http_body::Body::poll_frame(std::pin::Pin::new(rest), cx),
+            Err(error) => std::task::Poll::Ready(error.take().map(Err)),
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let (Some(read), Ok(rest)) = (&self.read, &self.rest) else {
+            return http_body::SizeHint::default();
+        };
+        let read = read.len() as u64;
+        let rest = http_body::Body::size_hint(rest);
+        let mut hint = http_body::SizeHint::new();
+        hint.set_lower(rest.lower().saturating_add(read));
+        if let Some(upper) = rest.upper() {
+            hint.set_upper(upper.saturating_add(read));
+        }
+        hint
+    }
 }
 
 /// Settles a previous attempt as refused: the server answered its Credential

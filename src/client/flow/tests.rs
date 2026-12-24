@@ -3506,6 +3506,129 @@ mod new_challenge_rounds {
             assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
         }
     }
+
+    // A problem document not read whole within mppx's bound (64 KiB, 2
+    // seconds) may be payment-expired, so no fresh Challenge is paid.
+
+    /// Answers the Credential for `charge-1` with a problem 402 offering a
+    /// fresh Challenge, whose body `body` makes, and any later one with OK.
+    async fn spawn_unread_problem_server(body: fn() -> Body) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        spawn_credit_server(move |credential| match paid_id(credential).as_deref() {
+            None => challenged(&[charge("charge-1", "100")], None),
+            Some("charge-1") => {
+                let mut response = challenged(&[charge("fresh", "100")], None);
+                *response.body_mut() = body();
+                response
+            }
+            Some(_) => (StatusCode::OK, "paid twice").into_response(),
+        })
+        .await
+    }
+
+    fn oversized_problem() -> String {
+        // Its type comes after the bound, so it isn't read.
+        serde_json::json!({
+            "detail": "x".repeat(70_000),
+            "type": "https://paymentauth.org/problems/verification-failed",
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn oversized_problem_does_not_pay_a_fresh_challenge() {
+        let (url, seen) = spawn_unread_problem_server(|| Body::from(oversized_problem())).await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            // The caller still gets the whole body.
+            assert_eq!(
+                response.content_length(),
+                Some(oversized_problem().len() as u64),
+                "{via:?}"
+            );
+            assert_eq!(
+                response.text().await.unwrap(),
+                oversized_problem(),
+                "{via:?}"
+            );
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn problem_cut_off_by_a_read_error_does_not_pay_a_fresh_challenge() {
+        use futures_util::StreamExt;
+
+        let (url, seen) = spawn_unread_problem_server(|| {
+            let start = futures_util::stream::iter([Ok(axum::body::Bytes::from_static(
+                br#"{"type":"https://paymentauth.org/problems/"#,
+            ))]);
+            // After the headers and the first bytes have gone out.
+            let cut_off = futures_util::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Err(std::io::Error::other("cut off"))
+            });
+            Body::from_stream(start.chain(cut_off))
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            // The read error reaches the caller instead of a shorter body.
+            assert!(response.bytes().await.is_err(), "{via:?}");
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn problem_still_arriving_after_the_deadline_does_not_pay_a_fresh_challenge() {
+        use futures_util::StreamExt;
+
+        let (url, seen) = spawn_unread_problem_server(|| {
+            Body::from_stream(
+                futures_util::stream::iter([Ok::<_, std::io::Error>(
+                    axum::body::Bytes::from_static(b"{"),
+                )])
+                .chain(futures_util::stream::pending()),
+            )
+        })
+        .await;
+
+        for via in BOTH {
+            seen.lock().unwrap().clear();
+            let provider = CreditProvider::new();
+            let mut response = get(via, &url, &provider)
+                .await
+                .unwrap_or_else(|err| panic!("{via:?}: {err}"));
+
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
+            // The bytes read come first, then the rest of the stream.
+            assert_eq!(
+                response.chunk().await.unwrap().as_deref(),
+                Some(&b"{"[..]),
+                "{via:?}"
+            );
+            assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+            assert_eq!(provider.settled(), (0, 1), "{via:?}");
+        }
+    }
 }
 
 /// Sends every request to `target`, so the flow sees a non-loopback URL
