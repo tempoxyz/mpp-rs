@@ -67,6 +67,66 @@ async fn test_fee_payer_round_trip_accepts_async_only_signer() {
     assert!(decoded_tx.valid_before.is_some());
 }
 
+/// A fee payer signer whose signature doesn't recover to its address over the
+/// sponsored transaction is refused, as mppx's `signSponsoredTransaction` does.
+#[tokio::test]
+async fn test_cosign_rejects_a_signature_that_is_not_the_fee_payers() {
+    use alloy::signers::{local::PrivateKeySigner, Signer, SignerSync};
+
+    /// Reports `address`, but signs with `key`, over `hash` when it is set.
+    struct MismatchedSigner {
+        address: Address,
+        key: PrivateKeySigner,
+        hash: Option<B256>,
+    }
+
+    #[async_trait::async_trait]
+    impl Signer for MismatchedSigner {
+        async fn sign_hash(
+            &self,
+            hash: &B256,
+        ) -> alloy::signers::Result<alloy::primitives::Signature> {
+            self.key.sign_hash_sync(self.hash.as_ref().unwrap_or(hash))
+        }
+
+        fn address(&self) -> Address {
+            self.address
+        }
+
+        fn chain_id(&self) -> Option<u64> {
+            None
+        }
+
+        fn set_chain_id(&mut self, _chain_id: Option<u64>) {}
+    }
+
+    let (method, client_signer, fee_token) = make_cosign_method(None);
+    let encoded = sign_and_encode_0x78(make_fee_payer_tx(60), &client_signer);
+    let key = PrivateKeySigner::random();
+    let another_account = MismatchedSigner {
+        address: Address::repeat_byte(0x62),
+        key: key.clone(),
+        hash: None,
+    };
+    let other_bytes = MismatchedSigner {
+        address: key.address(),
+        key,
+        hash: Some(B256::repeat_byte(0x11)),
+    };
+
+    for signer in [another_account, other_bytes] {
+        let err = method
+            .cosign_fee_payer_transaction(&encoded, &signer, fee_token)
+            .await
+            .expect_err("the signature is not the fee payer's");
+        assert!(
+            err.to_string()
+                .contains("fee payer signature does not match the sponsored transaction"),
+            "got: {err}"
+        );
+    }
+}
+
 /// cosign_fee_payer_transaction rejects txs with wrong nonce_key.
 #[tokio::test]
 async fn test_cosign_rejects_wrong_nonce_key() {
