@@ -1316,10 +1316,12 @@ where
                     })?;
                 if !claimed {
                     // This attempt holds the submission claim, so no transaction
-                    // attempt settled this hash: a hash payment counted it. A
-                    // retry of this server's own send fails verification, as in
-                    // mppx; any other is a replay.
-                    if !submitted_elsewhere
+                    // attempt settled this hash: a hash payment counted it. This
+                    // server's own send then fails verification, as in mppx; any
+                    // other is a replay, as is one the node refused or already
+                    // held, whose record this attempt wrote only to send it.
+                    let sent_elsewhere = record_written && (send_rejected || duplicate_elsewhere);
+                    if !sent_elsewhere
                         && self
                             .is_own_broadcast(receipt.transaction_hash(), challenge_id)
                             .await

@@ -1259,6 +1259,44 @@ async fn test_own_broadcast_counted_by_hash_payment_fails_verification() {
     }
 }
 
+/// A hash payment can count the transfer while this server sends it. A send
+/// that may be this server's own then fails verification; a first send the
+/// node already held from someone else is a replay, though this attempt
+/// recorded it before sending.
+#[tokio::test]
+async fn test_send_counted_by_hash_payment_meanwhile() {
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    for (label, send_error, code) in [
+        ("own send", gateway_error(), None),
+        (
+            "duplicate",
+            already_known(),
+            Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        ),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        let hash_key = format!("mpp:charge:{tx_hash:#x}");
+        assert!(
+            super::super::claim_replay_key(store.as_ref(), &hash_key, None)
+                .await
+                .unwrap()
+        );
+        let (_, result, left) = broadcast_after_lookups(
+            &tx_bytes,
+            RecoveryLookup::Missing,
+            RecoveryLookup::Included,
+            Some(store),
+            send_error,
+        )
+        .await;
+        let error = result.expect_err(label);
+        assert_eq!(error.code, code, "{label}: {error}");
+        assert!(error.to_string().contains("already been used"), "{error}");
+        assert_eq!(left, 0, "{label}: the transaction was sent");
+    }
+}
+
 /// Validation, which simulates before it settles, answers the same way when
 /// the mined transaction fails simulation. A transaction attempt that is in
 /// flight or settled holds the submission claim, so a stale broadcast record
