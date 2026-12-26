@@ -27,6 +27,7 @@
 
 use alloy::consensus::transaction::SignerRecoverable;
 use alloy::eips::Decodable2718;
+use alloy::network::ReceiptResponse;
 use alloy::primitives::{keccak256, Address, Bytes, Signature, B256};
 use alloy::providers::Provider;
 use alloy::transports::{RpcError, TransportErrorKind};
@@ -466,6 +467,7 @@ where
     pub(super) async fn simulate_unsponsored_transaction(
         &self,
         tx_bytes: &[u8],
+        challenge_id: &str,
     ) -> Result<(), VerificationError> {
         let signed = AASigned::decode_2718(&mut &tx_bytes[..])
             .map_err(|e| VerificationError::new(format!("Failed to decode transaction: {e}")))?;
@@ -482,8 +484,21 @@ where
             return Ok(());
         };
         // A settled transaction that is sent again fails simulation too: answer
-        // it as the replay it is, as mppx does, from the store or the chain.
-        if self.transaction_used(keccak256(tx_bytes)).await {
+        // it as the replay it is, as mppx does, from the store or the chain. One
+        // this server sent for this Challenge, whose transfer a hash payment
+        // counted, fails verification instead.
+        let hash = keccak256(tx_bytes);
+        if self.transaction_used(hash).await {
+            if self.counted_by_hash_payment(hash, challenge_id).await
+                && matches!(
+                    self.provider.get_transaction_receipt(hash).await,
+                    Ok(Some(receipt)) if receipt.status() && receipt.transaction_hash() == hash
+                )
+            {
+                return Err(VerificationError::new(
+                    "Transaction hash has already been used.",
+                ));
+            }
             return Err(VerificationError::credential_replayed(
                 "Transaction hash has already been used.",
             ));
