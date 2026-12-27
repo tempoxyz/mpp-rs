@@ -1200,6 +1200,176 @@ async fn test_transaction_mined_after_own_broadcast_settles() {
     }
 }
 
+/// As mppx's `a claimed transfer during recovery`: a hash payment already
+/// counted the transfer this server sent for this Challenge, so the retry
+/// fails verification. Without this Challenge's live record it is a replay.
+#[tokio::test]
+async fn test_own_broadcast_counted_by_hash_payment_fails_verification() {
+    use crate::error::PaymentError;
+
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    let replayed = Some(crate::protocol::traits::ErrorCode::CredentialReplayed);
+    // 2100-01-01 and 2001-09-09, in milliseconds.
+    let (later, earlier) = (4_102_444_800_000u64, 1_000_000_000_000u64);
+    for (label, challenge_id, expires, code) in [
+        ("hash payment", "challenge-123", later, None),
+        ("other challenge", "challenge-456", later, replayed),
+        ("expired", "challenge-123", earlier, replayed),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        store
+            .put(
+                &format!("mpp:charge:own-broadcast:{tx_hash:#x}"),
+                serde_json::json!({ "challengeId": challenge_id, "expires": expires }),
+                crate::store::PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        let hash_key = format!("mpp:charge:{tx_hash:#x}");
+        assert!(
+            super::super::claim_replay_key(store.as_ref(), &hash_key, None)
+                .await
+                .unwrap()
+        );
+        let (_, result, left) = broadcast_after_lookups(
+            &tx_bytes,
+            RecoveryLookup::Included,
+            RecoveryLookup::Included,
+            Some(store.clone()),
+            already_known(),
+        )
+        .await;
+        let error = result.expect_err(label);
+        assert_eq!(error.code, code, "{label}: {error}");
+        let problem = crate::error::MppError::from(error)
+            .to_problem_details(None)
+            .problem_type;
+        let expected = if code.is_none() {
+            "https://paymentauth.org/problems/verification-failed"
+        } else {
+            "https://paymentauth.org/problems/invalid-challenge"
+        };
+        assert_eq!(problem, expected, "{label}");
+        assert_eq!(left, 4, "{label}: nothing was simulated or sent");
+        assert!(
+            store.get(&hash_key).await.unwrap().is_some(),
+            "{label}: the hash stays claimed"
+        );
+    }
+}
+
+/// A hash payment can count the transfer while this server sends it. A send
+/// that may be this server's own then fails verification; a first send the
+/// node already held from someone else is a replay, though this attempt
+/// recorded it before sending.
+#[tokio::test]
+async fn test_send_counted_by_hash_payment_meanwhile() {
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    for (label, send_error, code) in [
+        ("own send", gateway_error(), None),
+        (
+            "duplicate",
+            already_known(),
+            Some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+        ),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        let hash_key = format!("mpp:charge:{tx_hash:#x}");
+        assert!(
+            super::super::claim_replay_key(store.as_ref(), &hash_key, None)
+                .await
+                .unwrap()
+        );
+        let (_, result, left) = broadcast_after_lookups(
+            &tx_bytes,
+            RecoveryLookup::Missing,
+            RecoveryLookup::Included,
+            Some(store),
+            send_error,
+        )
+        .await;
+        let error = result.expect_err(label);
+        assert_eq!(error.code, code, "{label}: {error}");
+        assert!(error.to_string().contains("already been used"), "{error}");
+        assert_eq!(left, 0, "{label}: the transaction was sent");
+    }
+}
+
+/// Validation, which simulates before it settles, answers the same way when
+/// the mined transaction fails simulation. A transaction attempt that is in
+/// flight or settled holds the submission claim, so a stale broadcast record
+/// never turns its replay into a verification failure.
+#[tokio::test]
+async fn test_simulation_of_transfer_counted_by_hash_payment() {
+    use alloy::providers::mock::Asserter;
+
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    for (label, submitted, status, replayed) in [
+        ("hash payment", false, "0x1", false),
+        ("transaction attempt", true, "0x1", true),
+        ("reverted", false, "0x0", true),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        store
+            .put(
+                &format!("mpp:charge:own-broadcast:{tx_hash:#x}"),
+                serde_json::json!({
+                    "challengeId": "challenge-123",
+                    // 2100-01-01, in milliseconds.
+                    "expires": 4_102_444_800_000u64,
+                }),
+                crate::store::PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut keys = vec![format!("mpp:charge:{tx_hash:#x}")];
+        if submitted {
+            keys.push(format!("mpp:charge:submission:{tx_hash:#x}"));
+        }
+        for key in keys {
+            assert!(super::super::claim_replay_key(store.as_ref(), &key, None)
+                .await
+                .unwrap());
+        }
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("nonce too low");
+        asserter.push_success(&serde_json::json!({
+            "transactionHash": tx_hash,
+            "transactionIndex": "0x0",
+            "blockHash": B256::repeat_byte(0xdd),
+            "blockNumber": "0x1",
+            "from": Address::repeat_byte(0x44),
+            "to": Address::repeat_byte(0x20),
+            "cumulativeGasUsed": "0x5208",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x1",
+            "contractAddress": null,
+            "logs": [],
+            "logsBloom": alloy::primitives::Bloom::ZERO,
+            "status": status,
+            "type": "0x76",
+            "feePayer": Address::repeat_byte(0x44),
+        }));
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter);
+        let error = ChargeMethod::new(provider)
+            .with_store(store)
+            .simulate_unsponsored_transaction(&tx_bytes, "challenge-123")
+            .await
+            .expect_err(label);
+        assert_eq!(
+            error.code,
+            replayed.then_some(crate::protocol::traits::ErrorCode::CredentialReplayed),
+            "{label}: {error}"
+        );
+        assert!(error.to_string().contains("already been used"), "{error}");
+    }
+}
+
 /// A store whose first read of an own-broadcast record returns it and then
 /// deletes it, as a concurrent attempt that found the send was someone
 /// else's would before this attempt takes the submission claim.

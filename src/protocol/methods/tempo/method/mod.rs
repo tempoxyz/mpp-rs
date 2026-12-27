@@ -671,7 +671,8 @@ where
                     .map_err(|e| {
                         VerificationError::new(format!("Invalid transaction bytes: {e}"))
                     })?;
-                self.simulate_unsponsored_transaction(&tx_bytes).await?;
+                self.simulate_unsponsored_transaction(&tx_bytes, &credential.challenge.id)
+                    .await?;
             }
             transaction_sender = Some(sender);
             payer = Some(sender);

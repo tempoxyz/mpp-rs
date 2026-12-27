@@ -442,6 +442,12 @@ fn own_broadcast_key(tx_hash: B256) -> String {
     format!("mpp:charge:own-broadcast:{tx_hash:#x}")
 }
 
+/// The store key a transaction attempt claims before it settles `tx_hash`,
+/// released only when it fails.
+fn submission_key(tx_hash: B256) -> String {
+    format!("mpp:charge:submission:{tx_hash:#x}")
+}
+
 /// Milliseconds since the Unix epoch.
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -751,6 +757,31 @@ where
         Ok(broadcast_record_holds(&record, challenge_id, now))
     }
 
+    /// Whether `tx_hash`, which this server sent for `challenge_id` on an
+    /// earlier attempt, was already counted by a hash payment. With a
+    /// successful receipt, a retry of that transaction then fails
+    /// verification instead of being answered as a replay (mppx's
+    /// `transactionReplayError`).
+    ///
+    /// A transaction attempt holds the submission claim while it runs and
+    /// keeps it once it settles, so a hash counted without one was counted by
+    /// a hash payment. An attempt in flight or already settled stays a replay
+    /// even when its broadcast record could not be deleted. A failed read
+    /// counts as a replay.
+    pub(super) async fn counted_by_hash_payment(&self, tx_hash: B256, challenge_id: &str) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let claimed = store.get(&format!("mpp:charge:{tx_hash:#x}")).await;
+        let submitted = store.get(&submission_key(tx_hash)).await;
+        matches!(claimed, Ok(claim) if super::holds_replay_key(claim.as_ref()))
+            && matches!(submitted, Ok(claim) if !super::holds_replay_key(claim.as_ref()))
+            && self
+                .is_own_broadcast(tx_hash, challenge_id)
+                .await
+                .unwrap_or(false)
+    }
+
     /// Record that this server sent `tx_hash` for `challenge_id` (mppx's
     /// broadcast record). It is deleted when the settlement is claimed and
     /// otherwise expires a minute after the later of the Challenge's expiry
@@ -1000,7 +1031,7 @@ where
         let simulation = async {
             if sponsor.is_none() {
                 if self.simulate_before_broadcast {
-                    self.simulate_unsponsored_transaction(&final_tx_bytes)
+                    self.simulate_unsponsored_transaction(&final_tx_bytes, challenge_id)
                         .await?;
                 }
             } else if let (Some(sponsor), false) = (sponsor, reconciling) {
@@ -1043,7 +1074,7 @@ where
         let submission_key = match &self.store {
             Some(store) => {
                 let tx_hash_pre = keccak256(&final_tx_bytes);
-                let dedup_key = format!("mpp:charge:submission:{:#x}", tx_hash_pre);
+                let dedup_key = submission_key(tx_hash_pre);
                 // Atomically claim before broadcasting.
                 let claimed =
                     super::claim_replay_key(store.as_ref(), &dedup_key, Some(&submission_owner))
@@ -1284,6 +1315,22 @@ where
                         VerificationError::internal(format!("Failed to record tx hash: {e}"))
                     })?;
                 if !claimed {
+                    // This attempt holds the submission claim, so no transaction
+                    // attempt settled this hash: a hash payment counted it. This
+                    // server's own send then fails verification, as in mppx; any
+                    // other is a replay, as is one the node refused or already
+                    // held, whose record this attempt wrote only to send it.
+                    let sent_elsewhere = record_written && (send_rejected || duplicate_elsewhere);
+                    if !sent_elsewhere
+                        && self
+                            .is_own_broadcast(receipt.transaction_hash(), challenge_id)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        return Err(VerificationError::new(
+                            "Transaction hash has already been used.",
+                        ));
+                    }
                     return Err(VerificationError::credential_replayed(
                         "Transaction hash has already been used.",
                     ));
