@@ -385,6 +385,14 @@ where
         let fp_sig = fee_payer_signer.sign_hash(&fp_hash).await.map_err(|e| {
             VerificationError::internal(format!("Failed to co-sign transaction: {e}"))
         })?;
+        // A custom signer may sign with another key or over other bytes, which
+        // would name another fee payer (or none that exists), so its signature
+        // must recover to its own address, as in mppx's `signSponsoredTransaction`.
+        if fp_sig.recover_address_from_prehash(&fp_hash).ok() != Some(fee_payer_signer.address()) {
+            return Err(VerificationError::internal(
+                "Invalid transaction: fee payer signature does not match the sponsored transaction",
+            ));
+        }
 
         tx.fee_payer_signature = Some(fp_sig);
 
