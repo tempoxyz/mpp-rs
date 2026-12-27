@@ -103,11 +103,35 @@ async fn close_setup_with(
     crate::protocol::intents::SessionRequest,
     crate::protocol::core::PaymentCredential,
 ) {
+    close_setup_token(
+        store,
+        asserter,
+        spent,
+        settled,
+        close_amount,
+        "0x3333333333333333333333333333333333333333",
+    )
+    .await
+}
+
+async fn close_setup_token(
+    store: &InMemoryChannelStore,
+    asserter: &alloy::providers::mock::Asserter,
+    spent: u128,
+    settled: u128,
+    close_amount: u128,
+    token: &str,
+) -> (
+    String,
+    crate::protocol::intents::SessionRequest,
+    crate::protocol::core::PaymentCredential,
+) {
     use alloy::sol_types::SolValue;
 
     let signer = alloy::signers::local::PrivateKeySigner::random();
     let channel_id = format!("0x{}", "ab".repeat(32));
     let mut state = test_channel_state(&channel_id);
+    state.token = token.parse().unwrap();
     state.authorized_signer = signer.address();
     state.highest_voucher_amount = 1_000;
     state.spent = spent;
@@ -139,7 +163,7 @@ async fn close_setup_with(
     .unwrap();
     let (request, credential) = build_session_credential(
         Some("0x2222222222222222222222222222222222222222"),
-        "0x3333333333333333333333333333333333333333",
+        token,
         SessionCredentialPayload::Close {
             channel_id: channel_id.clone(),
             descriptor: None,
@@ -445,6 +469,31 @@ async fn test_close_with_reverted_transaction_is_not_finalized() {
     assert!(!stored.closing);
 }
 
+#[test]
+fn fee_lookup_without_timers_leaves_channel_open() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let store = Arc::new(InMemoryChannelStore::new());
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (id, request, credential) = runtime.block_on(close_setup_token(
+        &store,
+        &asserter,
+        500,
+        0,
+        1_000,
+        crate::protocol::methods::tempo::PATH_USD,
+    ));
+    asserter.push_success(&alloy::primitives::U128::from(1));
+    let method = mocked_session_method(store.clone(), asserter)
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(method.verify_session(&credential, &request))
+    }));
+    assert!(result.is_err());
+    assert!(!store.get_channel_sync(&id).unwrap().closing);
+}
+
 /// A close that fails before the transaction is mined must not leave the
 /// channel stuck in `closing`.
 #[tokio::test]
@@ -537,9 +586,8 @@ async fn test_close_rechecks_spent_under_lock() {
     let stored = store.inner.get_channel_sync(&channel_id).unwrap();
     assert!(!stored.finalized);
     assert!(!stored.closing);
-    // Only the on-chain channel read reached the provider, so the queued
-    // close transaction was not submitted.
-    assert_eq!(asserter.read_q().len(), queued - 1);
+    // The channel read and gas quote ran, but no transaction was submitted.
+    assert_eq!(asserter.read_q().len(), queued - 2);
 }
 
 // ==================== validate_close_amount tests ====================

@@ -489,6 +489,21 @@ where
             )
         })?;
 
+        // Quote before reserving the channel: cancelling a fee lookup must not
+        // leave metering blocked with no transaction to reconcile.
+        let gas_price = self.provider.get_gas_price().await.map_err(|e| {
+            VerificationError::network_error(format!("failed to get gas price: {}", e))
+        })?;
+
+        let fee_token = fee_token::payee_fee_token(
+            self.provider.as_ref(),
+            signer.address(),
+            chain_id,
+            channel.token,
+            fee_token::max_fee(CLOSE_GAS_LIMIT, gas_price),
+        )
+        .await;
+
         let marked = self
             .store
             .update_channel(
@@ -531,10 +546,6 @@ where
             ))
             .abi_encode();
 
-            let gas_price = self.provider.get_gas_price().await.map_err(|e| {
-                VerificationError::network_error(format!("failed to get gas price: {}", e))
-            })?;
-
             let mut calls = vec![Call {
                 to: alloy::primitives::TxKind::Call(escrow),
                 value: alloy::primitives::U256::ZERO,
@@ -570,15 +581,6 @@ where
                     &sig_bytes,
                 )?];
             }
-
-            let fee_token = fee_token::payee_fee_token(
-                self.provider.as_ref(),
-                signer.address(),
-                chain_id,
-                channel.token,
-                fee_token::max_fee(CLOSE_GAS_LIMIT, gas_price),
-            )
-            .await;
 
             // An expiring nonce keeps independent server processes sharing the
             // close signer from racing for the same sequential nonce. Built
