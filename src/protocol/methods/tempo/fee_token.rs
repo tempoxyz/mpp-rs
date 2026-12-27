@@ -55,11 +55,11 @@ pub(crate) fn max_fee(gas_limit: u64, max_fee_per_gas: u128) -> U256 {
 const OWN_FEE_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The fee token `payee` names when it pays its own fee for the close of a
-/// channel in `channel_token`, as mppx: the first of its fee-token
+/// channel in `channel_token`. Preserve a funded pathUSD fallback before
+/// overriding the chain with an explicit token. Otherwise try its fee-token
 /// preference, the chain's default currency and the channel token (for a
 /// machine-token channel, which cannot pay fees, [`default_fee_tokens`])
-/// whose balance covers `max_fee`, the most the transaction can charge, and
-/// [`DEFAULT_FEE_BUDGET`].
+/// whose balance covers the prepared maximum fee.
 ///
 /// `None` leaves the choice to the chain: for a channel token that is not a
 /// default fee stablecoin, and when none is funded, the preference or its
@@ -74,7 +74,11 @@ pub(crate) async fn payee_fee_token(
 ) -> Option<Address> {
     use tempo_alloy::contracts::precompiles::{IFeeManager, TIP_FEE_MANAGER_ADDRESS};
 
-    let min_balance = max_fee.max(DEFAULT_FEE_BUDGET);
+    let min_balance = if max_fee.is_zero() {
+        DEFAULT_FEE_BUDGET
+    } else {
+        max_fee
+    };
     let defaults = default_fee_tokens(chain_id);
     let is_machine_token = super::machine_token::token(chain_id) == Some(channel_token)
         || super::machine_token::session_addresses(chain_id)
@@ -94,6 +98,13 @@ pub(crate) async fn payee_fee_token(
             .call()
             .await
             .ok()?;
+        // An escrow close cannot infer its fee token from a TIP-20 call. When
+        // the chain's first fallback already covers the fee, pinning a different
+        // stablecoin would introduce a new dependency on that token's fee pool.
+        let path_usd = address(PATH_USD);
+        if preferred.is_zero() && balance_of(provider, payee, path_usd).await? >= min_balance {
+            return None;
+        }
         let mut tokens = Vec::with_capacity(candidates.len() + 2);
         push_unique(
             &mut tokens,
@@ -104,6 +115,9 @@ pub(crate) async fn payee_fee_token(
             push_unique(&mut tokens, Some(token));
         }
         for token in tokens {
+            if preferred.is_zero() && token == path_usd {
+                continue;
+            }
             match balance_of(provider, payee, token).await {
                 Some(balance) if balance >= min_balance => return Some(token),
                 // The preference may still pay: leave it to the chain.
@@ -280,18 +294,30 @@ mod tests {
         let funded = Some(DEFAULT_FEE_BUDGET);
 
         for (label, channel_token, reads, expected) in [
-            ("chain default first", mach, vec![none, funded], Some(usdc)),
+            (
+                "preserve funded fallback",
+                path_usd,
+                vec![none, funded],
+                None,
+            ),
+            ("unreadable fallback", mach, vec![none, None], None),
+            (
+                "chain default after short fallback",
+                mach,
+                vec![none, short, funded],
+                Some(usdc),
+            ),
             (
                 "MACH pays in OUSD",
                 mach,
-                vec![none, short, funded],
+                vec![none, short, short, funded],
                 Some(ousd),
             ),
             (
-                "then pathUSD",
+                "MACH preserves funded fallback",
                 mach,
-                vec![none, short, None, funded],
-                Some(path_usd),
+                vec![none, funded],
+                None,
             ),
             (
                 "the preference first",
@@ -308,7 +334,7 @@ mod tests {
             (
                 "the channel's own stablecoin",
                 ousd,
-                vec![none, short, funded],
+                vec![none, short, short, funded],
                 Some(ousd),
             ),
             ("none funded", mach, vec![none, short, short, short], None),
@@ -333,10 +359,16 @@ mod tests {
             );
         }
 
+        // A prepared fee below the preflight budget still fits.
+        assert_eq!(
+            chosen(mach, U256::from(2_900), &[none, Some(U256::from(2_900))]).await,
+            (None, 0)
+        );
+
         // The legacy session machine token cannot pay fees either.
         let (machine_usd, _) = machine_token::session_addresses(CHAIN_ID).unwrap();
         assert_eq!(
-            chosen(machine_usd, U256::ZERO, &[none, short, funded]).await,
+            chosen(machine_usd, U256::ZERO, &[none, short, short, funded]).await,
             (Some(ousd), 0)
         );
 
@@ -345,7 +377,12 @@ mod tests {
         let fee = max_fee(2_000_000, 50_000_000_000);
         assert_eq!(fee, U256::from(100_000));
         assert_eq!(
-            chosen(mach, fee, &[none, Some(U256::from(70_000)), Some(fee)]).await,
+            chosen(
+                mach,
+                fee,
+                &[none, short, Some(U256::from(70_000)), Some(fee)]
+            )
+            .await,
             (Some(ousd), 0)
         );
     }
