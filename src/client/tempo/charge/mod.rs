@@ -60,7 +60,7 @@ use crate::error::{MppError, ResultExt};
 use crate::protocol::core::{PaymentChallenge, PaymentCredential, PaymentPayload};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::methods::tempo::charge::TempoChargeExt;
-use crate::protocol::methods::tempo::fee_token;
+use crate::protocol::methods::tempo::fee_token::{self, DEFAULT_FEE_BUDGET};
 use crate::protocol::methods::tempo::network::TempoNetwork as TempoChain;
 use crate::protocol::methods::tempo::proof;
 use crate::protocol::methods::tempo::transfers::get_transfers;
@@ -109,11 +109,6 @@ fn encode_transfer(
         )
     }
 }
-
-/// Gas budget, in base units, assumed for a charge before it is prepared:
-/// the default fee payer policy's `max_total_fee` (0.05 USD), as mppx's
-/// `defaultFeeBudget`.
-const DEFAULT_FEE_BUDGET: U256 = U256::from_limbs([50_000, 0, 0, 0]);
 
 /// Resolve the token that pays an unsponsored charge's gas, as mppx's charge
 /// client.

@@ -2,7 +2,7 @@
 
 use alloy::consensus::BlockHeader;
 use alloy::network::ReceiptResponse;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use alloy::providers::Provider;
 use tempo_alloy::TempoNetwork;
 
@@ -12,10 +12,26 @@ use super::precompile;
 use super::receipt::session_receipt;
 use super::{normalize_channel_id, ChannelState, PendingClose, SessionMethod};
 use crate::protocol::core::{PaymentCredential, Receipt};
+use crate::protocol::methods::tempo::fee_token;
 use crate::protocol::methods::tempo::session::{
     SessionCredentialPayload, TempoSessionMethodDetails,
 };
 use crate::protocol::traits::{ErrorCode, VerificationError};
+
+/// Drop the local reservation even if the caller cancels the fee lookup.
+struct PreparingClose<'a>(&'a std::sync::Mutex<std::collections::HashSet<B256>>, B256);
+
+impl Drop for PreparingClose<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
+/// Gas limit of a server close transaction.
+const CLOSE_GAS_LIMIT: u64 = 2_000_000;
 
 /// How long a server close transaction's expiring nonce stays valid.
 const CLOSE_VALID_BEFORE_SECS: u64 = 25;
@@ -80,6 +96,18 @@ pub(super) fn validate_close_amount(
     Ok(())
 }
 
+fn validate_machine_close_amount(
+    cumulative_amount: u128,
+    deposit: u128,
+) -> Result<(), VerificationError> {
+    if cumulative_amount != deposit {
+        return Err(VerificationError::invalid_payload(
+            "machine-token sessions cannot close with a nonzero refund",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn machine_session_close_calls(
     chain_id: u64,
@@ -95,11 +123,7 @@ pub(super) fn machine_session_close_calls(
         primitives::{Bytes, TxKind, U256},
         sol_types::SolCall,
     };
-    if cumulative_amount != deposit {
-        return Err(VerificationError::invalid_payload(
-            "machine-token sessions cannot close with a nonzero refund",
-        ));
-    }
+    validate_machine_close_amount(cumulative_amount, deposit)?;
     let cumulative_amount = alloy::primitives::Uint::<96, 2>::from(cumulative_amount);
     let parse_address = |value: &str| {
         value
@@ -348,7 +372,7 @@ where
             _ => unreachable!(),
         };
         let channel_id_str = &normalize_channel_id(channel_id_str);
-
+        let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;
         let channel = self
             .store
             .get_channel(channel_id_str)
@@ -384,9 +408,13 @@ where
             ));
         }
 
+        // Reject retries before RPCs. The atomic mark below still guards races.
+        if channel.closing {
+            return Err(VerificationError::channel_closed("channel is closing"));
+        }
+
         let cumulative_amount = Self::parse_amount(cumulative_amount_str, "cumulativeAmount")?;
 
-        let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;
         let escrow = self.resolve_escrow(details)?;
         let chain_id = self.resolve_chain_id(details);
 
@@ -449,6 +477,17 @@ where
             None
         };
 
+        // Skip redundant escrow reads while a validated close is preparing.
+        // This check does not reserve the channel.
+        if self
+            .preparing_closes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&channel_id_b256)
+        {
+            return Err(VerificationError::channel_closed("channel is closing"));
+        }
+
         // For close, always re-read on-chain state.
         let on_chain = self
             .read_channel(escrow, channel_id_b256, precompile_descriptor.as_ref())
@@ -485,6 +524,49 @@ where
             )
         })?;
 
+        if details.machine_token_enabled == Some(true) {
+            validate_machine_close_amount(cumulative_amount, on_chain.deposit)?;
+        }
+
+        // Reserve fee preparation only after checking on-chain settlement.
+        if !self
+            .preparing_closes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(channel_id_b256)
+        {
+            return Err(VerificationError::channel_closed("channel is closing"));
+        }
+        let preparing = PreparingClose(&self.preparing_closes, channel_id_b256);
+
+        // A concurrent close may have completed preparation while we verified
+        // the voucher. The durable mark below still arbitrates across processes.
+        let current = self
+            .store
+            .get_channel(channel_id_str)
+            .await?
+            .ok_or_else(|| VerificationError::channel_not_found("channel not found"))?;
+        if current.finalized || current.closing {
+            return Err(VerificationError::channel_closed(
+                "channel is closing or finalized",
+            ));
+        }
+
+        // Quote before reserving the channel: cancelling a fee lookup must not
+        // leave metering blocked with no transaction to reconcile.
+        let gas_price = self.provider.get_gas_price().await.map_err(|e| {
+            VerificationError::network_error(format!("failed to get gas price: {}", e))
+        })?;
+
+        let fee_token = fee_token::payee_fee_token(
+            self.provider.as_ref(),
+            signer.address(),
+            chain_id,
+            channel.token,
+            fee_token::max_fee(CLOSE_GAS_LIMIT, gas_price),
+        )
+        .await;
+
         let marked = self
             .store
             .update_channel(
@@ -496,6 +578,7 @@ where
                 }),
             )
             .await?;
+        drop(preparing);
         // Requests served between the snapshot above and the closing mark raised spent;
         // capture what the marked state records so they are not refunded to the payer.
         let capture = match (&precompile_descriptor, &marked) {
@@ -526,10 +609,6 @@ where
                 Bytes::from(sig_bytes.clone()),
             ))
             .abi_encode();
-
-            let gas_price = self.provider.get_gas_price().await.map_err(|e| {
-                VerificationError::network_error(format!("failed to get gas price: {}", e))
-            })?;
 
             let mut calls = vec![Call {
                 to: alloy::primitives::TxKind::Call(escrow),
@@ -575,10 +654,11 @@ where
             let tempo_tx = TempoTransaction {
                 chain_id,
                 nonce,
-                gas_limit: 2_000_000,
+                gas_limit: CLOSE_GAS_LIMIT,
                 max_fee_per_gas: gas_price,
                 max_priority_fee_per_gas: gas_price,
                 calls,
+                fee_token,
                 nonce_key,
                 valid_before,
                 ..Default::default()

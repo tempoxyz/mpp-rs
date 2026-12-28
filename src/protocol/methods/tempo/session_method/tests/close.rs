@@ -103,11 +103,35 @@ async fn close_setup_with(
     crate::protocol::intents::SessionRequest,
     crate::protocol::core::PaymentCredential,
 ) {
+    close_setup_token(
+        store,
+        asserter,
+        spent,
+        settled,
+        close_amount,
+        "0x3333333333333333333333333333333333333333",
+    )
+    .await
+}
+
+async fn close_setup_token(
+    store: &InMemoryChannelStore,
+    asserter: &alloy::providers::mock::Asserter,
+    spent: u128,
+    settled: u128,
+    close_amount: u128,
+    token: &str,
+) -> (
+    String,
+    crate::protocol::intents::SessionRequest,
+    crate::protocol::core::PaymentCredential,
+) {
     use alloy::sol_types::SolValue;
 
     let signer = alloy::signers::local::PrivateKeySigner::random();
     let channel_id = format!("0x{}", "ab".repeat(32));
     let mut state = test_channel_state(&channel_id);
+    state.token = token.parse().unwrap();
     state.authorized_signer = signer.address();
     state.highest_voucher_amount = 1_000;
     state.spent = spent;
@@ -139,7 +163,7 @@ async fn close_setup_with(
     .unwrap();
     let (request, credential) = build_session_credential(
         Some("0x2222222222222222222222222222222222222222"),
-        "0x3333333333333333333333333333333333333333",
+        token,
         SessionCredentialPayload::Close {
             channel_id: channel_id.clone(),
             descriptor: None,
@@ -445,6 +469,145 @@ async fn test_close_with_reverted_transaction_is_not_finalized() {
     assert!(!stored.closing);
 }
 
+#[tokio::test]
+async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() {
+    // Pause an unauthenticated request on its initial read and a valid one
+    // on its post-authorization read, while it holds the preparation slot.
+    struct PauseReads {
+        inner: InMemoryChannelStore,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ChannelStore for PauseReads {
+        fn get_channel(
+            &self,
+            id: &str,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Option<ChannelState>, VerificationError>> + Send + '_>,
+        > {
+            let snapshot = self.inner.get_channel_sync(id);
+            Box::pin(async move {
+                if matches!(
+                    self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    0 | 2
+                ) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(snapshot)
+            })
+        }
+
+        fn update_channel(
+            &self,
+            channel_id: &str,
+            updater: Box<
+                dyn FnOnce(Option<ChannelState>) -> Result<Option<ChannelState>, VerificationError>
+                    + Send,
+            >,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Option<ChannelState>, VerificationError>> + Send + '_>,
+        > {
+            self.inner.update_channel(channel_id, updater)
+        }
+    }
+
+    // A settled voucher must fail before the second store read, which
+    // would otherwise stall a valid close behind the replay.
+    let replay_store = Arc::new(PauseReads {
+        inner: InMemoryChannelStore::new(),
+        reads: 1.into(),
+    });
+    let rpc = alloy::providers::mock::Asserter::new();
+    let (_, req, settled) = close_setup_with(&replay_store.inner, &rpc, 1000, 1000, 1000).await;
+    let replay_method = mocked_session_method(replay_store, rpc)
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    let mut replay = Box::pin(replay_method.verify_session(&settled, &req));
+    let result = futures_util::poll!(&mut replay);
+    assert!(replay_method.preparing_closes.lock().unwrap().is_empty());
+    assert!(
+        matches!(result, std::task::Poll::Ready(Err(e)) if e.message.contains("on-chain settled"))
+    );
+
+    let store = Arc::new(PauseReads {
+        inner: InMemoryChannelStore::new(),
+        reads: 0.into(),
+    });
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (_, request, credential) = close_setup(&store.inner, &asserter).await;
+    let escrow_reply = asserter.read_q().front().unwrap().clone();
+    let method = mocked_session_method(store.clone(), asserter.clone())
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    let other = method.clone();
+    let mut invalid = credential.clone();
+    invalid.payload["signature"] = serde_json::json!(format!("0x{}", "aa".repeat(65)));
+    let mut unauthenticated = Box::pin(other.verify_session(&invalid, &request));
+    assert!(futures_util::poll!(&mut unauthenticated).is_pending());
+    assert!(method.preparing_closes.lock().unwrap().is_empty());
+    let mut first = Box::pin(method.verify_session(&credential, &request));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let err = other
+        .verify_session(&credential, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::ChannelClosed));
+    assert!(asserter.read_q().is_empty());
+    asserter.push(escrow_reply);
+    drop(first);
+    // The next attempt reaches the gas quote (no response queued).
+    let err = other
+        .verify_session(&credential, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::NetworkError));
+    assert_eq!(asserter.read_q().len(), 0);
+}
+
+#[tokio::test]
+async fn pending_close_rejects_retries_without_rpc() {
+    let store = Arc::new(InMemoryChannelStore::new());
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (id, request, credential) = close_setup(&store, &asserter).await;
+    let state = store.get_channel_sync(&id).unwrap();
+    store.insert(&id, state.mark_pending_close(1_000).unwrap());
+    let queued = asserter.read_q().len();
+    let method = mocked_session_method(store.clone(), asserter.clone())
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+
+    let error = method
+        .verify_session(&credential, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(ErrorCode::ChannelClosed));
+    assert_eq!(asserter.read_q().len(), queued);
+    assert!(store.get_channel_sync(&id).unwrap().closing);
+}
+
+#[test]
+fn fee_lookup_without_timers_leaves_channel_open() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let store = Arc::new(InMemoryChannelStore::new());
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (id, request, credential) = runtime.block_on(close_setup_token(
+        &store,
+        &asserter,
+        500,
+        0,
+        1_000,
+        crate::protocol::methods::tempo::PATH_USD,
+    ));
+    asserter.push_success(&alloy::primitives::U128::from(1));
+    let method = mocked_session_method(store.clone(), asserter)
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(method.verify_session(&credential, &request))
+    }));
+    assert!(result.is_err());
+    assert!(!store.get_channel_sync(&id).unwrap().closing);
+}
+
 /// A close that fails before the transaction is mined must not leave the
 /// channel stuck in `closing`.
 #[tokio::test]
@@ -537,9 +700,8 @@ async fn test_close_rechecks_spent_under_lock() {
     let stored = store.inner.get_channel_sync(&channel_id).unwrap();
     assert!(!stored.finalized);
     assert!(!stored.closing);
-    // Only the on-chain channel read reached the provider, so the queued
-    // close transaction was not submitted.
-    assert_eq!(asserter.read_q().len(), queued - 1);
+    // The channel read and gas quote ran, but no transaction was submitted.
+    assert_eq!(asserter.read_q().len(), queued - 2);
 }
 
 // ==================== validate_close_amount tests ====================
@@ -1293,4 +1455,52 @@ fn close_authorizer_rejects_post_quantum_signatures_before_t15() {
         )
         .is_none());
     }
+}
+
+#[tokio::test]
+async fn machine_refund_rejected_before_fee_quote() {
+    use crate::protocol::methods::tempo::session::SettlementRoute;
+    let store = Arc::new(InMemoryChannelStore::new());
+    let rpc = alloy::providers::mock::Asserter::new();
+    let (id, request, credential) = close_setup(&store, &rpc).await;
+    let mut channel = store.get_channel_sync(&id).unwrap();
+    let route = SettlementRoute {
+        adapter: channel.payee.to_string(),
+        recipient: Address::repeat_byte(0x44).to_string(),
+        target_token: Address::repeat_byte(0x55).to_string(),
+        route_salt: B256::repeat_byte(0x66).to_string(),
+    };
+    let mut details: TempoSessionMethodDetails =
+        serde_json::from_value(request.method_details.unwrap()).unwrap();
+    details.machine_token_enabled = Some(true);
+    details.settlement_adapter = Some(route.adapter.clone());
+    details.settlement_recipient = Some(route.recipient.clone());
+    details.settlement_token = Some(route.target_token.clone());
+    channel.settlement_route = Some(route.clone());
+    store.insert(&id, channel.clone());
+    let mut payload: SessionCredentialPayload =
+        serde_json::from_value(credential.payload.clone()).unwrap();
+    let SessionCredentialPayload::Close {
+        settlement_route, ..
+    } = &mut payload
+    else {
+        unreachable!()
+    };
+    *settlement_route = Some(route);
+    let method = mocked_session_method(store.clone(), rpc.clone())
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    // Only the escrow read is queued. Reaching the gas quote would fail with a network error.
+    let err = method
+        .handle_close(
+            &credential,
+            &payload,
+            &details,
+            channel.payee,
+            channel.token,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("nonzero refund"), "{err:?}");
+    assert!(rpc.read_q().is_empty());
+    assert!(!store.get_channel_sync(&id).unwrap().closing);
 }
