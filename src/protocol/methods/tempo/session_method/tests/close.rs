@@ -471,13 +471,14 @@ async fn test_close_with_reverted_transaction_is_not_finalized() {
 
 #[tokio::test]
 async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() {
-    // Pause the first caller with an open snapshot, before it can reserve the channel.
-    struct PauseFirst {
+    // Pause an unauthenticated request on its initial read and a valid one
+    // on its post-authorization read, while it holds the preparation slot.
+    struct PauseReads {
         inner: InMemoryChannelStore,
-        paused: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
-    impl ChannelStore for PauseFirst {
+    impl ChannelStore for PauseReads {
         fn get_channel(
             &self,
             id: &str,
@@ -486,7 +487,10 @@ async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() 
         > {
             let snapshot = self.inner.get_channel_sync(id);
             Box::pin(async move {
-                if !self.paused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if matches!(
+                    self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    0 | 2
+                ) {
                     std::future::pending::<()>().await;
                 }
                 Ok(snapshot)
@@ -507,9 +511,9 @@ async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() 
         }
     }
 
-    let store = Arc::new(PauseFirst {
+    let store = Arc::new(PauseReads {
         inner: InMemoryChannelStore::new(),
-        paused: false.into(),
+        reads: 0.into(),
     });
     let asserter = alloy::providers::mock::Asserter::new();
     let (_, request, credential) = close_setup(&store.inner, &asserter).await;
@@ -517,9 +521,14 @@ async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() 
     let method = mocked_session_method(store.clone(), asserter.clone())
         .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
     let other = method.clone();
+    let mut invalid = credential.clone();
+    invalid.payload["signature"] = serde_json::json!(format!("0x{}", "aa".repeat(65)));
+    let mut unauthenticated = Box::pin(other.verify_session(&invalid, &request));
+    assert!(futures_util::poll!(&mut unauthenticated).is_pending());
+    assert!(method.preparing_closes.lock().unwrap().is_empty());
     let mut first = Box::pin(method.verify_session(&credential, &request));
     assert!(futures_util::poll!(&mut first).is_pending());
-    assert!(store.paused.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
     let err = other
         .verify_session(&credential, &request)
         .await

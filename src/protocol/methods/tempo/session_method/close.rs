@@ -365,18 +365,6 @@ where
         };
         let channel_id_str = &normalize_channel_id(channel_id_str);
         let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;
-        // Take a fresh snapshot only after winning the local slot. The store
-        // still arbitrates independent processes before any transaction is signed.
-        if !self
-            .preparing_closes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(channel_id_b256)
-        {
-            return Err(VerificationError::channel_closed("channel is closing"));
-        }
-        let preparing = PreparingClose(&self.preparing_closes, channel_id_b256);
-
         let channel = self
             .store
             .get_channel(channel_id_str)
@@ -480,6 +468,30 @@ where
         } else {
             None
         };
+
+        // Only an authenticated close may exclude another caller.
+        if !self
+            .preparing_closes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(channel_id_b256)
+        {
+            return Err(VerificationError::channel_closed("channel is closing"));
+        }
+        let preparing = PreparingClose(&self.preparing_closes, channel_id_b256);
+
+        // A concurrent close may have completed preparation while we verified
+        // the voucher. The durable mark below still arbitrates across processes.
+        let current = self
+            .store
+            .get_channel(channel_id_str)
+            .await?
+            .ok_or_else(|| VerificationError::channel_not_found("channel not found"))?;
+        if current.finalized || current.closing {
+            return Err(VerificationError::channel_closed(
+                "channel is closing or finalized",
+            ));
+        }
 
         // For close, always re-read on-chain state.
         let on_chain = self
