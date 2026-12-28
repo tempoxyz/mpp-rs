@@ -388,6 +388,11 @@ where
             ));
         }
 
+        // Reject retries before RPCs. The atomic mark below still guards races.
+        if channel.closing {
+            return Err(VerificationError::channel_closed("channel is closing"));
+        }
+
         let cumulative_amount = Self::parse_amount(cumulative_amount_str, "cumulativeAmount")?;
 
         let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;

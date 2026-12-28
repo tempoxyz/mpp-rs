@@ -469,6 +469,26 @@ async fn test_close_with_reverted_transaction_is_not_finalized() {
     assert!(!stored.closing);
 }
 
+#[tokio::test]
+async fn pending_close_rejects_retries_without_rpc() {
+    let store = Arc::new(InMemoryChannelStore::new());
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (id, request, credential) = close_setup(&store, &asserter).await;
+    let state = store.get_channel_sync(&id).unwrap();
+    store.insert(&id, state.mark_pending_close(1_000).unwrap());
+    let queued = asserter.read_q().len();
+    let method = mocked_session_method(store.clone(), asserter.clone())
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+
+    let error = method
+        .verify_session(&credential, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(ErrorCode::ChannelClosed));
+    assert_eq!(asserter.read_q().len(), queued);
+    assert!(store.get_channel_sync(&id).unwrap().closing);
+}
+
 #[test]
 fn fee_lookup_without_timers_leaves_channel_open() {
     let runtime = tokio::runtime::Builder::new_current_thread()
