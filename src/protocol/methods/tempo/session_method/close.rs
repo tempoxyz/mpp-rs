@@ -469,28 +469,15 @@ where
             None
         };
 
-        // Only an authenticated close may exclude another caller.
-        if !self
+        // Skip redundant escrow reads while a validated close is preparing.
+        // This check does not reserve the channel.
+        if self
             .preparing_closes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(channel_id_b256)
+            .contains(&channel_id_b256)
         {
             return Err(VerificationError::channel_closed("channel is closing"));
-        }
-        let preparing = PreparingClose(&self.preparing_closes, channel_id_b256);
-
-        // A concurrent close may have completed preparation while we verified
-        // the voucher. The durable mark below still arbitrates across processes.
-        let current = self
-            .store
-            .get_channel(channel_id_str)
-            .await?
-            .ok_or_else(|| VerificationError::channel_not_found("channel not found"))?;
-        if current.finalized || current.closing {
-            return Err(VerificationError::channel_closed(
-                "channel is closing or finalized",
-            ));
         }
 
         // For close, always re-read on-chain state.
@@ -528,6 +515,30 @@ where
                 "cannot close channel: no close signer configured (see `with_close_signer`)",
             )
         })?;
+
+        // Reserve fee preparation only after checking on-chain settlement.
+        if !self
+            .preparing_closes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(channel_id_b256)
+        {
+            return Err(VerificationError::channel_closed("channel is closing"));
+        }
+        let preparing = PreparingClose(&self.preparing_closes, channel_id_b256);
+
+        // A concurrent close may have completed preparation while we verified
+        // the voucher. The durable mark below still arbitrates across processes.
+        let current = self
+            .store
+            .get_channel(channel_id_str)
+            .await?
+            .ok_or_else(|| VerificationError::channel_not_found("channel not found"))?;
+        if current.finalized || current.closing {
+            return Err(VerificationError::channel_closed(
+                "channel is closing or finalized",
+            ));
+        }
 
         // Quote before reserving the channel: cancelling a fee lookup must not
         // leave metering blocked with no transaction to reconcile.

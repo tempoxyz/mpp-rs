@@ -511,13 +511,30 @@ async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() 
         }
     }
 
+    // A settled voucher must fail before the second store read, which
+    // would otherwise stall a valid close behind the replay.
+    let replay_store = Arc::new(PauseReads {
+        inner: InMemoryChannelStore::new(),
+        reads: 1.into(),
+    });
+    let rpc = alloy::providers::mock::Asserter::new();
+    let (_, req, settled) = close_setup_with(&replay_store.inner, &rpc, 1000, 1000, 1000).await;
+    let replay_method = mocked_session_method(replay_store, rpc)
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    let mut replay = Box::pin(replay_method.verify_session(&settled, &req));
+    let result = futures_util::poll!(&mut replay);
+    assert!(replay_method.preparing_closes.lock().unwrap().is_empty());
+    assert!(
+        matches!(result, std::task::Poll::Ready(Err(e)) if e.message.contains("on-chain settled"))
+    );
+
     let store = Arc::new(PauseReads {
         inner: InMemoryChannelStore::new(),
         reads: 0.into(),
     });
     let asserter = alloy::providers::mock::Asserter::new();
     let (_, request, credential) = close_setup(&store.inner, &asserter).await;
-    let queued = asserter.read_q().len();
+    let escrow_reply = asserter.read_q().front().unwrap().clone();
     let method = mocked_session_method(store.clone(), asserter.clone())
         .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
     let other = method.clone();
@@ -534,7 +551,8 @@ async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() 
         .await
         .unwrap_err();
     assert_eq!(err.code, Some(ErrorCode::ChannelClosed));
-    assert_eq!(asserter.read_q().len(), queued);
+    assert!(asserter.read_q().is_empty());
+    asserter.push(escrow_reply);
     drop(first);
     // The next attempt reaches the gas quote (no response queued).
     let err = other
