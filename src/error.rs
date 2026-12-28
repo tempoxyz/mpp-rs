@@ -227,7 +227,7 @@ impl PaymentErrorDetails {
 /// Credential whose transaction reverted on chain. That payment never
 /// settles, and a fresh one from the same payer would most likely revert
 /// too, spending the sponsor's gas again, so clients don't pay another
-/// Challenge after it.
+/// Challenge on that method after it.
 pub(crate) fn reports_reverted_transaction(problem: &serde_json::Value) -> bool {
     let verification_failed = problem
         .get("type")

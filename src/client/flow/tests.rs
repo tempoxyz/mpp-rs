@@ -2778,6 +2778,8 @@ mod new_challenge_rounds {
         hash: bool,
         /// Preparation replaces the ID of a Challenge `charge-1` with this one.
         prepared_id: Option<&'static str>,
+        /// Also pays Stripe charges, preferring a Tempo offer.
+        stripe: bool,
         commits: Arc<AtomicUsize>,
         rollbacks: Arc<AtomicUsize>,
     }
@@ -2796,6 +2798,7 @@ mod new_challenge_rounds {
                 paid: Arc::default(),
                 hash: false,
                 prepared_id: None,
+                stripe: false,
                 commits: Arc::default(),
                 rollbacks: Arc::default(),
             }
@@ -2816,13 +2819,19 @@ mod new_challenge_rounds {
     impl PaymentProvider for CreditProvider {
         fn supports(&self, method: &str, intent: &str) -> bool {
             self.tempo.supports(method, intent)
+                || (self.stripe && method == "stripe" && intent == "charge")
         }
 
         fn select_challenge<'a>(
             &self,
             challenges: &[&'a PaymentChallenge],
         ) -> Option<&'a PaymentChallenge> {
-            self.tempo.select_challenge(challenges)
+            self.tempo.select_challenge(challenges).or_else(|| {
+                challenges
+                    .iter()
+                    .copied()
+                    .find(|challenge| self.stripe && challenge.method.as_str() == "stripe")
+            })
         }
 
         fn trusted_tempo_proof_realm(&self, url: &reqwest::Url) -> Option<&str> {
@@ -2830,7 +2839,10 @@ mod new_challenge_rounds {
         }
 
         fn accept_payment_header(&self) -> Option<String> {
-            self.tempo.accept_payment_header()
+            // No preference, so a Stripe offer is never ranked out.
+            (!self.stripe)
+                .then(|| self.tempo.accept_payment_header())
+                .flatten()
         }
 
         async fn prepare_http_payment_challenge(
@@ -2847,6 +2859,12 @@ mod new_challenge_rounds {
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
             self.paid.lock().unwrap().push(challenge.id.clone());
+            if challenge.method.as_str() == "stripe" {
+                return Ok(PaymentCredential::new(
+                    challenge.to_echo(),
+                    serde_json::json!({"spt": "spt_test"}),
+                ));
+            }
             let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
             if request.amount == "0" {
                 return self.tempo.pay(challenge).await;
@@ -4251,10 +4269,94 @@ mod new_challenge_rounds {
         }
     }
 
+    /// A reverted Tempo charge refuses only Tempo offers: an offer on another
+    /// method the client can pay, such as Stripe, is paid as before, while
+    /// Tempo offers alone end the request. The refusal holds for the rest of
+    /// the request, so a later answer offering Tempo again is not paid.
+    #[tokio::test]
+    async fn reverted_charge_refuses_only_its_method() {
+        let stripe = |id: &str| {
+            PaymentChallenge::new(
+                id,
+                REALM,
+                "stripe",
+                "charge",
+                Base64UrlJson::from_value(&serde_json::json!({"amount": "100"})).unwrap(),
+            )
+        };
+        // (Stripe offered after the revert, what answers Stripe, expected
+        // Challenges paid, final status)
+        let cases = [
+            (
+                false,
+                StatusCode::OK,
+                vec!["charge-0"],
+                StatusCode::PAYMENT_REQUIRED,
+            ),
+            (
+                true,
+                StatusCode::OK,
+                vec!["charge-0", "stripe-1"],
+                StatusCode::OK,
+            ),
+            // Stripe refused with a plain verification failure offering Tempo
+            // again: Tempo stays refused.
+            (
+                true,
+                StatusCode::PAYMENT_REQUIRED,
+                vec!["charge-0", "stripe-1"],
+                StatusCode::PAYMENT_REQUIRED,
+            ),
+        ];
+        for (offer_stripe, stripe_answer, expected, status) in cases {
+            let (url, seen) =
+                spawn_credit_server(move |credential| match paid_id(credential).as_deref() {
+                    None => challenged(&[charge("charge-0", "100")], None),
+                    Some("charge-0") => {
+                        let mut offers = vec![charge("charge-1", "100")];
+                        if offer_stripe {
+                            offers.push(stripe("stripe-1"));
+                        }
+                        verification_failed(&offers, true)
+                    }
+                    Some("stripe-1") if stripe_answer == StatusCode::OK => {
+                        (StatusCode::OK, "paid").into_response()
+                    }
+                    Some("stripe-1") => verification_failed(&[charge("charge-2", "100")], false),
+                    other => panic!("unexpected credential for {other:?}"),
+                })
+                .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} stripe={offer_stripe} answer={stripe_answer}");
+                seen.lock().unwrap().clear();
+                let provider = CreditProvider {
+                    stripe: true,
+                    ..CreditProvider::new()
+                };
+                let response = get(via, &url, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                assert_eq!(response.status(), status, "{case}");
+                assert_eq!(provider.paid(), expected, "{case}");
+                assert_eq!(credential_ids(&seen), expected, "{case}");
+                // The reverted Tempo Credential is rolled back, and a paid
+                // Stripe Credential committed or, refused, rolled back.
+                let settled = match (offer_stripe, stripe_answer) {
+                    (false, _) => (0, 1),
+                    (true, StatusCode::OK) => (1, 1),
+                    (true, _) => (0, 2),
+                };
+                assert_eq!(provider.settled(), settled, "{case}");
+            }
+        }
+    }
+
     /// A Credential the caller attached is the caller's, possibly from
     /// another payer, so a reverted answer to it is paid once with the
-    /// provider, as after payment-expired. A revert answering that payment
-    /// ends the request.
+    /// provider, as after payment-expired. A revert answering that payment,
+    /// with only that method offered, ends the request.
     #[tokio::test]
     async fn reverted_caller_credential_is_paid_once() {
         let attached = PaymentCredential::new(

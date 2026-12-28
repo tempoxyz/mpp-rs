@@ -347,11 +347,13 @@ fn asks_for_payment(data: &serde_json::Value) -> bool {
 /// Credential's transaction reverted on chain: a fresh payment would most
 /// likely revert too, so the answer is final.
 ///
-/// Only a charge ends the call this way, as in the HTTP client: an answer
-/// offering session Challenges alone stays a payment requirement, so the
-/// client's session handling, which never drops a channel open the server
-/// may still submit, settles the Credential. The classifier does not see the
-/// paid Credential, so it goes by what the answer offers.
+/// Only a charge ends the call this way: an answer offering session
+/// Challenges alone stays a payment requirement, so the client's session
+/// handling, which never drops a channel open the server may still submit,
+/// settles the Credential. The classifier does not see the paid Credential,
+/// so it goes by what the answer offers, and unlike the HTTP client, which
+/// refuses only the reverted Credential's method, it also ends the call when
+/// another method is offered.
 fn reports_reverted_transaction(data: &serde_json::Value) -> bool {
     let offers_non_session = data
         .get("challenges")

@@ -429,6 +429,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // the server's 402 to that Credential is being answered.
         let mut previous: Option<(String, PendingPayment<P>)> = None;
         let mut retried_stale_session = false;
+        // Methods whose charge Credential reverted on chain: their offers are
+        // not paid again for this request.
+        let mut reverted_methods: Vec<String> = Vec::new();
         let mut refreshed_after_provider_setup = false;
         let mut payment_attempt = 0;
         while payment_attempt < self.max_payment_retries {
@@ -471,7 +474,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // payment may still settle. It is read for every answer to a
             // Credential this flow sent, as mppx does.
             let mut resend_unknown = false;
-            let mut reverted = false;
             // The server's reason, shown when the request stops on a channel
             // open it did not acknowledge.
             let mut detail = None;
@@ -483,10 +485,15 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 unknown |= resend_unknown;
                 // Session Credentials keep their own handling below, which
                 // never drops a channel open the server may still submit.
-                reverted = matches!(problem, Problem::Reverted { .. })
-                    && previous.as_ref().is_some_and(|(_, pending)| {
-                        pending.challenge().intent.as_str() != "session"
-                    });
+                if let Some((_, pending)) = previous.as_ref().filter(|(_, pending)| {
+                    matches!(problem, Problem::Reverted { .. })
+                        && pending.challenge().intent.as_str() != "session"
+                }) {
+                    let method = pending.challenge().method.as_str();
+                    if !reverted_methods.iter().any(|reverted| reverted == method) {
+                        reverted_methods.push(method.to_owned());
+                    }
+                }
                 // A problem document not read whole within mppx's bound may
                 // be payment-expired too, so it is answered as one.
                 resend_only |= resend_unknown
@@ -501,17 +508,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             let expired = resend_only;
             // Whether an end of the request reports the Credential sent last.
             let report = unknown || head_credential_sent;
-
-            // A Credential whose transaction reverted on chain never settles,
-            // and a fresh payment from the same payer (an exhausted access key
-            // spending limit, a short balance) would most likely revert too,
-            // spending the sponsor's gas each round. So the answer is final:
-            // neither that Credential nor a new one is sent, and the
-            // Credential is refused (or, once its outcome went unknown,
-            // reported as `stop` does).
-            if reverted {
-                return self.stop(previous.take(), report, resp).await;
-            }
 
             let www_auth_values: Vec<&[u8]> = resp
                 .headers()
@@ -547,6 +543,37 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         Err(_) => None,
                     })
                     .collect(),
+            };
+            // A Credential whose transaction reverted on chain never settles,
+            // and a fresh payment from the same payer on that method (an
+            // exhausted access key spending limit, a short balance) would most
+            // likely revert too, spending the sponsor's gas each round. So
+            // that method's offers are refused for the rest of the request; an
+            // offer on another method is paid as before. With none the client
+            // can pay now (supported, unexpired, allowed by the transport),
+            // the answer is final: the Credential is refused (or, once
+            // its outcome went unknown, reported as `stop` does).
+            let challenges = if reverted_methods.is_empty() {
+                challenges
+            } else {
+                let others: Vec<_> = challenges
+                    .into_iter()
+                    .filter(|challenge| {
+                        !reverted_methods
+                            .iter()
+                            .any(|method| method == challenge.method.as_str())
+                    })
+                    .collect();
+                if !others.iter().any(|challenge| {
+                    !challenge.is_expired()
+                        && exchange.check_challenge(challenge).is_ok()
+                        && self
+                            .provider
+                            .supports(challenge.method.as_str(), challenge.intent.as_str())
+                }) {
+                    return self.stop(previous.take(), report, resp).await;
+                }
+                others
             };
 
             let safe_supported = challenges.iter().any(|challenge| {
