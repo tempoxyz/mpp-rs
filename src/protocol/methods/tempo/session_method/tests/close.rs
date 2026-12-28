@@ -1456,3 +1456,51 @@ fn close_authorizer_rejects_post_quantum_signatures_before_t15() {
         .is_none());
     }
 }
+
+#[tokio::test]
+async fn machine_refund_rejected_before_fee_quote() {
+    use crate::protocol::methods::tempo::session::SettlementRoute;
+    let store = Arc::new(InMemoryChannelStore::new());
+    let rpc = alloy::providers::mock::Asserter::new();
+    let (id, request, credential) = close_setup(&store, &rpc).await;
+    let mut channel = store.get_channel_sync(&id).unwrap();
+    let route = SettlementRoute {
+        adapter: channel.payee.to_string(),
+        recipient: Address::repeat_byte(0x44).to_string(),
+        target_token: Address::repeat_byte(0x55).to_string(),
+        route_salt: B256::repeat_byte(0x66).to_string(),
+    };
+    let mut details: TempoSessionMethodDetails =
+        serde_json::from_value(request.method_details.unwrap()).unwrap();
+    details.machine_token_enabled = Some(true);
+    details.settlement_adapter = Some(route.adapter.clone());
+    details.settlement_recipient = Some(route.recipient.clone());
+    details.settlement_token = Some(route.target_token.clone());
+    channel.settlement_route = Some(route.clone());
+    store.insert(&id, channel.clone());
+    let mut payload: SessionCredentialPayload =
+        serde_json::from_value(credential.payload.clone()).unwrap();
+    let SessionCredentialPayload::Close {
+        settlement_route, ..
+    } = &mut payload
+    else {
+        unreachable!()
+    };
+    *settlement_route = Some(route);
+    let method = mocked_session_method(store.clone(), rpc.clone())
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    // Only the escrow read is queued. Reaching the gas quote would fail with a network error.
+    let err = method
+        .handle_close(
+            &credential,
+            &payload,
+            &details,
+            channel.payee,
+            channel.token,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("nonzero refund"), "{err:?}");
+    assert!(rpc.read_q().is_empty());
+    assert!(!store.get_channel_sync(&id).unwrap().closing);
+}

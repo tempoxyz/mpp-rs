@@ -96,6 +96,18 @@ pub(super) fn validate_close_amount(
     Ok(())
 }
 
+fn validate_machine_close_amount(
+    cumulative_amount: u128,
+    deposit: u128,
+) -> Result<(), VerificationError> {
+    if cumulative_amount != deposit {
+        return Err(VerificationError::invalid_payload(
+            "machine-token sessions cannot close with a nonzero refund",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn machine_session_close_calls(
     chain_id: u64,
@@ -111,11 +123,7 @@ pub(super) fn machine_session_close_calls(
         primitives::{Bytes, TxKind, U256},
         sol_types::SolCall,
     };
-    if cumulative_amount != deposit {
-        return Err(VerificationError::invalid_payload(
-            "machine-token sessions cannot close with a nonzero refund",
-        ));
-    }
+    validate_machine_close_amount(cumulative_amount, deposit)?;
     let cumulative_amount = alloy::primitives::Uint::<96, 2>::from(cumulative_amount);
     let parse_address = |value: &str| {
         value
@@ -515,6 +523,10 @@ where
                 "cannot close channel: no close signer configured (see `with_close_signer`)",
             )
         })?;
+
+        if details.machine_token_enabled == Some(true) {
+            validate_machine_close_amount(cumulative_amount, on_chain.deposit)?;
+        }
 
         // Reserve fee preparation only after checking on-chain settlement.
         if !self
