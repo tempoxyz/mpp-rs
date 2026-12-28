@@ -472,14 +472,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // Credential this flow sent, as mppx does.
             let mut resend_unknown = false;
             let mut reverted = false;
+            // The server's reason, shown when the request stops on a channel
+            // open it did not acknowledge.
+            let mut detail = None;
             if previous.is_some() {
                 let problem;
                 (resp, problem) = read_problem_type(resp).await;
+                detail = problem.detail().map(str::to_owned);
                 resend_unknown = outcome_unknown_problem(&problem);
                 unknown |= resend_unknown;
                 // Session Credentials keep their own handling below, which
                 // never drops a channel open the server may still submit.
-                reverted = matches!(problem, Problem::Reverted)
+                reverted = matches!(problem, Problem::Reverted { .. })
                     && previous.as_ref().is_some_and(|(_, pending)| {
                         pending.challenge().intent.as_str() != "session"
                     });
@@ -487,10 +491,10 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 // be payment-expired too, so it is answered as one.
                 resend_only |= resend_unknown
                     || match problem {
-                        Problem::Read(problem) => {
-                            problem.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM)
+                        Problem::Read { problem_type, .. } => {
+                            problem_type.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM)
                         }
-                        Problem::Reverted => false,
+                        Problem::Reverted { .. } => false,
                         Problem::Unread => true,
                     };
             }
@@ -633,7 +637,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     };
                     if let Some((_, pending)) = open {
                         if !acknowledges_open(&challenges, pending.credential()) {
-                            return Err(self.unacknowledged_open(pending).await);
+                            return Err(self.unacknowledged_open(pending, detail.as_deref()).await);
                         }
                         pending.commit().await.map_err(HttpError::Payment)?;
                         return Ok(resp);
@@ -742,7 +746,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 // still submit it, so stop for the caller to reconcile it.
                 if opens_session(pending.credential()) {
                     if !acknowledges_open(&challenges, pending.credential()) {
-                        return Err(self.unacknowledged_open(pending).await);
+                        return Err(self.unacknowledged_open(pending, detail.as_deref()).await);
                     }
                     pending.commit().await.map_err(HttpError::Payment)?;
                 } else {
@@ -862,7 +866,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                                 } else {
                                     let _ = replacement.rollback().await;
                                 }
-                                return Err(self.unacknowledged_open(pending).await);
+                                return Err(self
+                                    .unacknowledged_open(pending, detail.as_deref())
+                                    .await);
                             }
                             // An acknowledged open stands: the replacement is
                             // a further payment.
@@ -1476,7 +1482,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         let (resp, problem) = if status == StatusCode::PAYMENT_REQUIRED {
             read_problem_type(resp).await
         } else {
-            (resp, Problem::Read(None))
+            (resp, Problem::NONE)
         };
         if outcome_unknown_problem(&problem) {
             let reason = outcome_unknown(Some(status.as_u16()), &challenge, &credential);
@@ -1552,8 +1558,13 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
     /// acknowledging it, as mppx's `PaymentOutcomeUnknownError` does. The
     /// open is left pending with the provider rather than rolled back: the
     /// server can still submit it, and dropping it would let the next payment
-    /// sign a second open.
-    async fn unacknowledged_open<E>(&self, pending: PendingPayment<P>) -> FlowError<E> {
+    /// sign a second open. The server's `detail`, when its answer has one, is
+    /// added to the error, since it may say why the open was refused.
+    async fn unacknowledged_open<E>(
+        &self,
+        pending: PendingPayment<P>,
+        detail: Option<&str>,
+    ) -> FlowError<E> {
         let challenge = pending.challenge().clone();
         let reason = outcome_unknown(
             Some(StatusCode::PAYMENT_REQUIRED.as_u16()),
@@ -1562,7 +1573,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         );
         drop(pending);
         let error = HttpError::Payment(MppError::SessionPaymentOutcomeUnknown {
-            context: "the server did not acknowledge the channel open".into(),
+            context: match detail {
+                Some(detail) => {
+                    format!("the server did not acknowledge the channel open: {detail}")
+                }
+                None => "the server did not acknowledge the channel open".into(),
+            },
         });
         self.events
             .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
@@ -1967,7 +1983,28 @@ const PAYMENT_OUTCOME_UNKNOWN_PROBLEM: &str =
 
 /// Whether `problem`, read whole, is payment-outcome-unknown.
 fn outcome_unknown_problem(problem: &Problem) -> bool {
-    matches!(problem, Problem::Read(Some(problem)) if problem == PAYMENT_OUTCOME_UNKNOWN_PROBLEM)
+    matches!(
+        problem,
+        Problem::Read { problem_type: Some(problem_type), .. }
+            if problem_type == PAYMENT_OUTCOME_UNKNOWN_PROBLEM
+    )
+}
+
+impl Problem {
+    /// A document read whole with no problem type.
+    const NONE: Self = Self::Read {
+        problem_type: None,
+        detail: None,
+    };
+
+    /// The server's `detail`, when the document was read whole and has a
+    /// non-empty one.
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Read { detail, .. } | Self::Reverted { detail } => detail.as_deref(),
+            Self::Unread => None,
+        }
+    }
 }
 
 /// Bytes of a problem document read to find its type, as mppx bounds a paid
@@ -1979,11 +2016,16 @@ const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What a 402's body says about the Credential it answers.
 enum Problem {
-    /// Read whole: its problem type, if it is a problem document with one.
-    Read(Option<String>),
+    /// Read whole: its problem type and `detail`, if it is a problem document
+    /// with them.
+    Read {
+        problem_type: Option<String>,
+        detail: Option<String>,
+    },
     /// Read whole: verification-failed reporting the Credential's transaction
-    /// reverted on chain ([`crate::error::reports_reverted_transaction`]).
-    Reverted,
+    /// reverted on chain ([`crate::error::reports_reverted_transaction`]),
+    /// with its `detail`.
+    Reverted { detail: Option<String> },
     /// Larger than [`MAX_ERROR_BODY_BYTES`], still arriving after
     /// [`ERROR_BODY_TIMEOUT`], or cut off by a read error.
     Unread,
@@ -2007,7 +2049,7 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
                 .contains("application/problem+json")
         });
     if !is_problem {
-        return (resp, Problem::Read(None));
+        return (resp, Problem::NONE);
     }
     let mut builder = http_types::Response::builder()
         .status(resp.status())
@@ -2059,15 +2101,25 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
     drop(deadline);
     let (body, problem) = match rest {
         None => {
-            let problem = match serde_json::from_slice::<serde_json::Value>(&read) {
-                Ok(problem) if crate::error::reports_reverted_transaction(&problem) => {
-                    Problem::Reverted
+            let document = serde_json::from_slice::<serde_json::Value>(&read).ok();
+            let member = |name: &str| {
+                document
+                    .as_ref()
+                    .and_then(|document| document.get(name)?.as_str())
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            let detail = member("detail");
+            let problem = if document
+                .as_ref()
+                .is_some_and(crate::error::reports_reverted_transaction)
+            {
+                Problem::Reverted { detail }
+            } else {
+                Problem::Read {
+                    problem_type: member("type"),
+                    detail,
                 }
-                problem => Problem::Read(
-                    problem
-                        .ok()
-                        .and_then(|problem| problem.get("type")?.as_str().map(str::to_owned)),
-                ),
             };
             (reqwest::Body::from(read), problem)
         }

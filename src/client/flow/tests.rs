@@ -1180,6 +1180,69 @@ fn session_snapshot_required(id: &str, accepted: &str) -> axum::response::Respon
         .into_response()
 }
 
+/// The error for a channel open the server did not acknowledge carries the
+/// `detail` of its answer, when it has one, so the caller learns why; the
+/// flow itself is unchanged.
+#[tokio::test]
+async fn unacknowledged_open_reports_the_server_detail() {
+    const REASON: &str = "credential source is not authenticated by transaction signature";
+    for detail in [Some(REASON), None, Some("  ")] {
+        for via in BOTH {
+            let requests = Arc::new(AtomicU32::new(0));
+            let app = Router::new().route(
+                "/paid",
+                get({
+                    let requests = requests.clone();
+                    move || async move {
+                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return payment_required("session-0", "session");
+                        }
+                        let mut response = payment_required("next", "session");
+                        let mut problem = serde_json::json!({
+                            "type": "https://paymentauth.org/problems/verification-failed",
+                            "status": 402,
+                        });
+                        if let Some(detail) = detail {
+                            problem["detail"] = detail.into();
+                        }
+                        *response.body_mut() = Body::from(problem.to_string());
+                        response.headers_mut().insert(
+                            reqwest::header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/problem+json"),
+                        );
+                        response
+                    }
+                }),
+            );
+            let url = spawn_server(app).await;
+            let provider = TestProvider {
+                open: true,
+                ..Default::default()
+            };
+
+            let request = reqwest::Client::new().get(format!("{url}/paid"));
+            let result = via.send(request, &provider, ClientEvents::default()).await;
+
+            let Err(HttpError::Payment(MppError::SessionPaymentOutcomeUnknown { context })) =
+                result
+            else {
+                panic!("{via:?} {detail:?}: {result:?}");
+            };
+            let expected = match detail {
+                Some(REASON) => {
+                    format!("the server did not acknowledge the channel open: {REASON}")
+                }
+                _ => "the server did not acknowledge the channel open".to_owned(),
+            };
+            assert_eq!(context, expected, "{via:?} {detail:?}");
+            assert_eq!(provider.paid(), ["session-0"], "{via:?}");
+            assert_eq!(requests.load(Ordering::SeqCst), 2, "{via:?}");
+            assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 0, "{via:?}");
+            assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
+        }
+    }
+}
+
 /// As mppx does, a channel open answered with a new Challenge that does not
 /// acknowledge it stops with an unknown outcome and keeps the open pending
 /// rather than dropping it; one the new Challenge's snapshot acknowledges is
