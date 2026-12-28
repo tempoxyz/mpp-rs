@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.30.1 (2026-12-28)
+
+### Patch Changes
+
+- Fixed Tempo charge recovery to return `verification-failed` when a hash payment already counted the mined transfer, as mppx does. Ordinary replays still return `invalid-challenge`. (by @brendanjryan, [#918](https://github.com/tempoxyz/mpp-rs/pull/918))
+- Fixed locally sponsored Tempo charges to refuse a fee payer signature that does not recover to the fee payer signer's address, as mppx does. (by @brendanjryan, [#918](https://github.com/tempoxyz/mpp-rs/pull/918))
+- Fixed a session server's cooperative close to pay its fee in a stablecoin the close signer holds, including for MACH channels, whose token cannot pay fees, as mppx does. The chain still picks the token when none covers the fee. (by @brendanjryan, [#918](https://github.com/tempoxyz/mpp-rs/pull/918))
+
 ## 0.30.0 (2026-12-24)
 
 ### Minor Changes
