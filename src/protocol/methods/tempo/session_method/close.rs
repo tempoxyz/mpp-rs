@@ -2,7 +2,7 @@
 
 use alloy::consensus::BlockHeader;
 use alloy::network::ReceiptResponse;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use alloy::providers::Provider;
 use tempo_alloy::TempoNetwork;
 
@@ -17,6 +17,18 @@ use crate::protocol::methods::tempo::session::{
     SessionCredentialPayload, TempoSessionMethodDetails,
 };
 use crate::protocol::traits::{ErrorCode, VerificationError};
+
+/// Drop the local reservation even if the caller cancels the fee lookup.
+struct PreparingClose<'a>(&'a std::sync::Mutex<std::collections::HashSet<B256>>, B256);
+
+impl Drop for PreparingClose<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
 
 /// Gas limit of a server close transaction.
 const CLOSE_GAS_LIMIT: u64 = 2_000_000;
@@ -352,6 +364,18 @@ where
             _ => unreachable!(),
         };
         let channel_id_str = &normalize_channel_id(channel_id_str);
+        let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;
+        // Take a fresh snapshot only after winning the local slot. The store
+        // still arbitrates independent processes before any transaction is signed.
+        if !self
+            .preparing_closes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(channel_id_b256)
+        {
+            return Err(VerificationError::channel_closed("channel is closing"));
+        }
+        let preparing = PreparingClose(&self.preparing_closes, channel_id_b256);
 
         let channel = self
             .store
@@ -395,7 +419,6 @@ where
 
         let cumulative_amount = Self::parse_amount(cumulative_amount_str, "cumulativeAmount")?;
 
-        let channel_id_b256 = Self::parse_channel_id(channel_id_str)?;
         let escrow = self.resolve_escrow(details)?;
         let chain_id = self.resolve_chain_id(details);
 
@@ -520,6 +543,7 @@ where
                 }),
             )
             .await?;
+        drop(preparing);
         // Requests served between the snapshot above and the closing mark raised spent;
         // capture what the marked state records so they are not refunded to the payer.
         let capture = match (&precompile_descriptor, &marked) {

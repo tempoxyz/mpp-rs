@@ -71,6 +71,8 @@ pub struct SessionMethod<P> {
     /// Signer for submitting on-chain close transactions. `close` is rejected
     /// when unset.
     close_signer: Option<Arc<super::DynSigner>>,
+    /// Close preparations shared by clones, before the durable store reservation.
+    preparing_closes: Arc<std::sync::Mutex<std::collections::HashSet<alloy::primitives::B256>>>,
     /// When each streaming channel's escrow was last read successfully.
     stream_checks: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     /// Accept TIP-1166 configurable account vouchers; see
@@ -98,6 +100,7 @@ where
             store,
             config,
             close_signer: None,
+            preparing_closes: Arc::default(),
             stream_checks: Arc::default(),
             configurable_vouchers: false,
             opening_commitments: Arc::default(),

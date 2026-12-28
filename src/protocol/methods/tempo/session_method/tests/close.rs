@@ -470,6 +470,73 @@ async fn test_close_with_reverted_transaction_is_not_finalized() {
 }
 
 #[tokio::test]
+async fn concurrent_close_stops_before_rpc_and_cancellation_releases_the_slot() {
+    // Pause the first caller with an open snapshot, before it can reserve the channel.
+    struct PauseFirst {
+        inner: InMemoryChannelStore,
+        paused: std::sync::atomic::AtomicBool,
+    }
+
+    impl ChannelStore for PauseFirst {
+        fn get_channel(
+            &self,
+            id: &str,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Option<ChannelState>, VerificationError>> + Send + '_>,
+        > {
+            let snapshot = self.inner.get_channel_sync(id);
+            Box::pin(async move {
+                if !self.paused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(snapshot)
+            })
+        }
+
+        fn update_channel(
+            &self,
+            channel_id: &str,
+            updater: Box<
+                dyn FnOnce(Option<ChannelState>) -> Result<Option<ChannelState>, VerificationError>
+                    + Send,
+            >,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Option<ChannelState>, VerificationError>> + Send + '_>,
+        > {
+            self.inner.update_channel(channel_id, updater)
+        }
+    }
+
+    let store = Arc::new(PauseFirst {
+        inner: InMemoryChannelStore::new(),
+        paused: false.into(),
+    });
+    let asserter = alloy::providers::mock::Asserter::new();
+    let (_, request, credential) = close_setup(&store.inner, &asserter).await;
+    let queued = asserter.read_q().len();
+    let method = mocked_session_method(store.clone(), asserter.clone())
+        .with_close_signer(alloy::signers::local::PrivateKeySigner::random());
+    let other = method.clone();
+    let mut first = Box::pin(method.verify_session(&credential, &request));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(store.paused.load(std::sync::atomic::Ordering::SeqCst));
+    let err = other
+        .verify_session(&credential, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::ChannelClosed));
+    assert_eq!(asserter.read_q().len(), queued);
+    drop(first);
+    // The next attempt reaches the gas quote (no response queued).
+    let err = other
+        .verify_session(&credential, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::NetworkError));
+    assert_eq!(asserter.read_q().len(), 0);
+}
+
+#[tokio::test]
 async fn pending_close_rejects_retries_without_rpc() {
     let store = Arc::new(InMemoryChannelStore::new());
     let asserter = alloy::providers::mock::Asserter::new();
