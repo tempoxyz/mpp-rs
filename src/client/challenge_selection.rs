@@ -126,7 +126,7 @@ fn sanitize(reason: &str) -> String {
 
 /// Unicode control (Cc), line and paragraph separator (Zl, Zp) and format
 /// (Cf) characters, which can break or reorder the text an error displays.
-fn is_unsafe_char(c: char) -> bool {
+pub(super) fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

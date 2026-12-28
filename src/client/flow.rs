@@ -1573,7 +1573,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         );
         drop(pending);
         let error = HttpError::Payment(MppError::SessionPaymentOutcomeUnknown {
-            context: match detail {
+            context: match detail.and_then(printable_detail) {
                 Some(detail) => {
                     format!("the server did not acknowledge the channel open: {detail}")
                 }
@@ -1980,6 +1980,57 @@ pub(crate) const PAYMENT_EXPIRED_PROBLEM: &str = "https://paymentauth.org/proble
 /// It offers no Challenge.
 const PAYMENT_OUTCOME_UNKNOWN_PROBLEM: &str =
     "https://paymentauth.org/problems/payment-outcome-unknown";
+
+/// Characters of a server's `detail` kept in an error.
+const MAX_DETAIL_CHARS: usize = 200;
+
+/// A server's problem `detail` made safe to put in an error that callers
+/// print or log: ANSI escape sequences are dropped, line breaks and tabs
+/// become spaces, other control and invisible formatting characters are
+/// dropped, runs of spaces collapse to one, and the result is trimmed and cut
+/// to [`MAX_DETAIL_CHARS`] characters with an ellipsis. `None` when nothing
+/// printable is left.
+fn printable_detail(detail: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut chars = detail.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            // An escape sequence: CSI (ESC [ or U+009B) takes its parameter
+            // and intermediate bytes and a final byte in @..~, so a stray one
+            // drops no text; any other escape takes one more character.
+            '\u{1b}' | '\u{9b}' => {
+                if c == '\u{9b}' || chars.next_if_eq(&'[').is_some() {
+                    while chars
+                        .next_if(|c| ('\u{20}'..='\u{3f}').contains(c))
+                        .is_some()
+                    {}
+                    chars.next_if(|c| ('@'..='~').contains(c));
+                } else {
+                    chars.next();
+                }
+                continue;
+            }
+            '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
+            c if super::challenge_selection::is_unsafe_char(c) => continue,
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if !(c == ' ' && cleaned.ends_with(' ')) {
+            cleaned.push(c);
+        }
+    }
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() <= MAX_DETAIL_CHARS {
+        return Some(cleaned.to_owned());
+    }
+    let mut cut: String = cleaned.chars().take(MAX_DETAIL_CHARS).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    Some(cut)
+}
 
 /// Whether `problem`, read whole, is payment-outcome-unknown.
 fn outcome_unknown_problem(problem: &Problem) -> bool {

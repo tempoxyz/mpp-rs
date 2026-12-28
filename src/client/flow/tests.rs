@@ -1180,13 +1180,89 @@ fn session_snapshot_required(id: &str, accepted: &str) -> axum::response::Respon
         .into_response()
 }
 
+/// A server's `detail` is cleaned before it goes into an error: no escape
+/// sequences or line breaks reach the caller's output, and it is capped.
+#[test]
+fn printable_detail_cleans_and_caps_server_text() {
+    use crate::client::flow::printable_detail;
+
+    // ANSI colour, a cursor move and a bare escape are dropped.
+    assert_eq!(
+        printable_detail("\u{1b}[31mrefused\u{1b}[0m \u{1b}[2Kby \u{1b}cserver").as_deref(),
+        Some("refused by server")
+    );
+    // Line breaks become one space; a forged second log line stays inline.
+    assert_eq!(
+        printable_detail("  not\r\nauthenticated\n\n[ERROR] forged\tline \u{2028}x ").as_deref(),
+        Some("not authenticated [ERROR] forged line x")
+    );
+    // A stray CSI with no final byte drops no text.
+    assert_eq!(
+        printable_detail("refused \u{1b}[ 認証されていません").as_deref(),
+        Some("refused 認証されていません")
+    );
+    // Bidi overrides and other format characters are dropped.
+    assert_eq!(
+        printable_detail("ab\u{202e}cd\u{200b}e").as_deref(),
+        Some("abcde")
+    );
+    // Over-long multi-byte text is cut on a character boundary.
+    let long = "é€😀".repeat(100);
+    let cut = printable_detail(&long).unwrap();
+    assert_eq!(cut.chars().count(), 201);
+    assert!(cut.ends_with('…'));
+    assert_eq!(
+        cut.trim_end_matches('…'),
+        long.chars().take(200).collect::<String>()
+    );
+    // No space before the ellipsis when the cut falls after one.
+    let spaced = format!("{} yyyy", "x".repeat(199));
+    assert_eq!(
+        printable_detail(&spaced),
+        Some(format!("{}…", "x".repeat(199)))
+    );
+    // Exactly at the cap: kept whole.
+    let exact = "x".repeat(200);
+    assert_eq!(printable_detail(&exact).as_deref(), Some(exact.as_str()));
+    // Nothing printable left.
+    for empty in ["", "  \r\n\t ", "\u{1b}[0m\u{7}\u{200b}", "\u{0}\u{1b}"] {
+        assert_eq!(printable_detail(empty), None, "{empty:?}");
+    }
+}
+
+/// `response` with a problem+json body: verification-failed with `detail`.
+fn with_problem_detail(
+    mut response: axum::response::Response,
+    detail: &str,
+) -> axum::response::Response {
+    *response.body_mut() = Body::from(
+        serde_json::json!({
+            "type": "https://paymentauth.org/problems/verification-failed",
+            "status": 402,
+            "detail": detail,
+        })
+        .to_string(),
+    );
+    response.headers_mut().insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}
+
 /// The error for a channel open the server did not acknowledge carries the
 /// `detail` of its answer, when it has one, so the caller learns why; the
 /// flow itself is unchanged.
 #[tokio::test]
 async fn unacknowledged_open_reports_the_server_detail() {
     const REASON: &str = "credential source is not authenticated by transaction signature";
-    for detail in [Some(REASON), None, Some("  ")] {
+    for detail in [
+        Some(REASON),
+        Some("\u{1b}[31mcredential source\r\nis not authenticated by transaction signature"),
+        None,
+        Some("  "),
+        Some("\u{1b}[0m\n"),
+    ] {
         for via in BOTH {
             let requests = Arc::new(AtomicU32::new(0));
             let app = Router::new().route(
@@ -1229,7 +1305,7 @@ async fn unacknowledged_open_reports_the_server_detail() {
                 panic!("{via:?} {detail:?}: {result:?}");
             };
             let expected = match detail {
-                Some(REASON) => {
+                Some(detail) if detail.contains("signature") => {
                     format!("the server did not acknowledge the channel open: {REASON}")
                 }
                 _ => "the server did not acknowledge the channel open".to_owned(),
@@ -1360,7 +1436,10 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
                             return payment_required("session-0", "session");
                         }
                         match paid_requests.fetch_add(1, Ordering::SeqCst) {
-                            0 => payment_required("session-0", "session"),
+                            0 => with_problem_detail(
+                                payment_required("session-0", "session"),
+                                "\u{1b}[1mopen pending",
+                            ),
                             _ => (StatusCode::OK, "paid").into_response(),
                         }
                     }
@@ -1391,15 +1470,12 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
             let request = reqwest::Client::new().get(format!("{url}/paid"));
             let result = via.send(request, &provider, events).await;
 
-            assert!(
-                matches!(
-                    result,
-                    Err(HttpError::Payment(
-                        MppError::SessionPaymentOutcomeUnknown { .. }
-                    ))
-                ),
-                "{via:?}: {result:?}"
-            );
+            let Err(HttpError::Payment(MppError::SessionPaymentOutcomeUnknown { context })) =
+                result
+            else {
+                panic!("{via:?}: {result:?}");
+            };
+            assert!(context.ends_with(": open pending"), "{via:?}: {context}");
             assert_eq!(provider.paid(), ["session-0"], "{via:?}");
             assert_eq!(paid_requests.load(Ordering::SeqCst), 1, "{via:?}");
             // Only an unsent replacement on another channel is rolled back; the open
@@ -4925,7 +5001,10 @@ async fn session_open_answered_with_a_digest_mismatch_is_not_dropped() {
                     move || async move {
                         match requests.fetch_add(1, Ordering::SeqCst) {
                             0 => payment_required("session-0", "session"),
-                            _ => session_required_with_digest("next", other, accepted),
+                            _ => with_problem_detail(
+                                session_required_with_digest("next", other, accepted),
+                                "digest\nrefused",
+                            ),
                         }
                     }
                 }),
@@ -4946,15 +5025,12 @@ async fn session_open_answered_with_a_digest_mismatch_is_not_dropped() {
                 assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
                 assert_eq!(provider.committed.load(Ordering::SeqCst), 1, "{via:?}");
             } else {
-                assert!(
-                    matches!(
-                        result,
-                        Err(HttpError::Payment(
-                            MppError::SessionPaymentOutcomeUnknown { .. }
-                        ))
-                    ),
-                    "{via:?}: {result:?}"
-                );
+                let Err(HttpError::Payment(MppError::SessionPaymentOutcomeUnknown { context })) =
+                    result
+                else {
+                    panic!("{via:?}: {result:?}");
+                };
+                assert!(context.ends_with(": digest refused"), "{via:?}: {context}");
                 assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
             }
         }
