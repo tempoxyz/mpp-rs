@@ -4353,6 +4353,70 @@ mod new_challenge_rounds {
         }
     }
 
+    /// After a reverted Tempo charge, a Stripe Credential answered with
+    /// payment-expired or payment-outcome-unknown is resent unchanged, even
+    /// once its Challenge has expired: the refusal of Tempo does not end a
+    /// resend round.
+    #[tokio::test]
+    async fn reverted_charge_still_resends_another_method() {
+        let stripe = PaymentChallenge::new(
+            "stripe-1",
+            REALM,
+            "stripe",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({"amount": "100"})).unwrap(),
+        )
+        .with_expires("2020-01-01T00:00:00Z");
+        for problem in ["payment-expired", "payment-outcome-unknown"] {
+            let answered = Arc::new(AtomicUsize::new(0));
+            let (url, seen) = spawn_credit_server({
+                let stripe = stripe.clone();
+                let answered = answered.clone();
+                move |credential| match paid_id(credential).as_deref() {
+                    None => challenged(&[charge("charge-0", "100")], None),
+                    Some("charge-0") => {
+                        // payment-outcome-unknown resends the Challenge that
+                        // was paid, so that one must lapse before the answer.
+                        let mut fresh = stripe.clone();
+                        fresh.expires = (problem == "payment-outcome-unknown")
+                            .then(|| crate::expires::seconds(2));
+                        verification_failed(&[charge("charge-1", "100"), fresh], true)
+                    }
+                    Some("stripe-1") if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        if problem == "payment-outcome-unknown" {
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                        }
+                        challenged(&[stripe.clone(), charge("charge-2", "100")], Some(problem))
+                    }
+                    Some("stripe-1") => (StatusCode::OK, "paid").into_response(),
+                    other => panic!("unexpected credential for {other:?}"),
+                }
+            })
+            .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} {problem}");
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+                let provider = CreditProvider {
+                    stripe: true,
+                    ..CreditProvider::new()
+                };
+                let response = get(via, &url, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                assert_eq!(provider.paid(), ["charge-0", "stripe-1"], "{case}");
+                assert_eq!(
+                    credential_ids(&seen),
+                    ["charge-0", "stripe-1", "stripe-1"],
+                    "{case}"
+                );
+            }
+        }
+    }
+
     /// A Credential the caller attached is the caller's, possibly from
     /// another payer, so a reverted answer to it is paid once with the
     /// provider, as after payment-expired. A revert answering that payment,

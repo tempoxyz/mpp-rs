@@ -552,7 +552,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // offer on another method is paid as before. With none the client
             // can pay now (supported, unexpired, allowed by the transport),
             // the answer is final: the Credential is refused (or, once
-            // its outcome went unknown, reported as `stop` does).
+            // its outcome went unknown, reported as `stop` does). On a
+            // resend round the sent Credential's own Challenge counts even
+            // once expired, since it is resent, never paid, below.
             let challenges = if reverted_methods.is_empty() {
                 challenges
             } else {
@@ -564,8 +566,14 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             .any(|method| method == challenge.method.as_str())
                     })
                     .collect();
+                let resent = |challenge: &PaymentChallenge| {
+                    expired
+                        && previous
+                            .as_ref()
+                            .is_some_and(|(id, _)| constant_time_eq(id, &challenge.id))
+                };
                 if !others.iter().any(|challenge| {
-                    !challenge.is_expired()
+                    (!challenge.is_expired() || resent(challenge))
                         && exchange.check_challenge(challenge).is_ok()
                         && self
                             .provider
