@@ -471,11 +471,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // payment may still settle. It is read for every answer to a
             // Credential this flow sent, as mppx does.
             let mut resend_unknown = false;
+            let mut reverted = false;
             if previous.is_some() {
                 let problem;
                 (resp, problem) = read_problem_type(resp).await;
                 resend_unknown = outcome_unknown_problem(&problem);
                 unknown |= resend_unknown;
+                // Session Credentials keep their own handling below, which
+                // never drops a channel open the server may still submit.
+                reverted = matches!(problem, Problem::Reverted)
+                    && previous.as_ref().is_some_and(|(_, pending)| {
+                        pending.challenge().intent.as_str() != "session"
+                    });
                 // A problem document not read whole within mppx's bound may
                 // be payment-expired too, so it is answered as one.
                 resend_only |= resend_unknown
@@ -483,12 +490,24 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                         Problem::Read(problem) => {
                             problem.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM)
                         }
+                        Problem::Reverted => false,
                         Problem::Unread => true,
                     };
             }
             let expired = resend_only;
             // Whether an end of the request reports the Credential sent last.
             let report = unknown || head_credential_sent;
+
+            // A Credential whose transaction reverted on chain never settles,
+            // and a fresh payment from the same payer (an exhausted access key
+            // spending limit, a short balance) would most likely revert too,
+            // spending the sponsor's gas each round. So the answer is final:
+            // neither that Credential nor a new one is sent, and the
+            // Credential is refused (or, once its outcome went unknown,
+            // reported as `stop` does).
+            if reverted {
+                return self.stop(previous.take(), report, resp).await;
+            }
 
             let www_auth_values: Vec<&[u8]> = resp
                 .headers()
@@ -1962,6 +1981,9 @@ const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 enum Problem {
     /// Read whole: its problem type, if it is a problem document with one.
     Read(Option<String>),
+    /// Read whole: verification-failed reporting the Credential's transaction
+    /// reverted on chain ([`crate::error::reports_reverted_transaction`]).
+    Reverted,
     /// Larger than [`MAX_ERROR_BODY_BYTES`], still arriving after
     /// [`ERROR_BODY_TIMEOUT`], or cut off by a read error.
     Unread,
@@ -2037,10 +2059,17 @@ async fn read_problem_type(mut resp: Response) -> (Response, Problem) {
     drop(deadline);
     let (body, problem) = match rest {
         None => {
-            let problem = serde_json::from_slice::<serde_json::Value>(&read)
-                .ok()
-                .and_then(|problem| problem.get("type")?.as_str().map(str::to_owned));
-            (reqwest::Body::from(read), Problem::Read(problem))
+            let problem = match serde_json::from_slice::<serde_json::Value>(&read) {
+                Ok(problem) if crate::error::reports_reverted_transaction(&problem) => {
+                    Problem::Reverted
+                }
+                problem => Problem::Read(
+                    problem
+                        .ok()
+                        .and_then(|problem| problem.get("type")?.as_str().map(str::to_owned)),
+                ),
+            };
+            (reqwest::Body::from(read), problem)
         }
         Some(rest) => {
             let body = ReadPart {

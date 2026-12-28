@@ -222,6 +222,25 @@ impl PaymentErrorDetails {
     }
 }
 
+/// Whether a problem document is verification-failed with
+/// `details.revertedTransaction`, as mppx's charge server answers a
+/// Credential whose transaction reverted on chain. That payment never
+/// settles, and a fresh one from the same payer would most likely revert
+/// too, spending the sponsor's gas again, so clients don't pay another
+/// Challenge after it.
+pub(crate) fn reports_reverted_transaction(problem: &serde_json::Value) -> bool {
+    let verification_failed = problem
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|problem_type| problem_type.strip_prefix(CORE_PROBLEM_TYPE_BASE))
+        .is_some_and(|suffix| suffix == "/verification-failed");
+    verification_failed
+        && problem
+            .get("details")
+            .and_then(|details| details.get("revertedTransaction"))
+            .is_some_and(serde_json::Value::is_string)
+}
+
 /// Derives a payment problem's stable code from its type URI, as mppx does:
 /// `.../problems/session/channel-not-found` becomes
 /// `session.channel_not_found`. A type outside the core problems uses its

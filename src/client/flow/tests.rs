@@ -1183,10 +1183,15 @@ fn session_snapshot_required(id: &str, accepted: &str) -> axum::response::Respon
 /// As mppx does, a channel open answered with a new Challenge that does not
 /// acknowledge it stops with an unknown outcome and keeps the open pending
 /// rather than dropping it; one the new Challenge's snapshot acknowledges is
-/// committed.
+/// committed. So it is when the answer says a transaction reverted, which
+/// only ends charge Credentials.
 #[tokio::test]
 async fn session_open_answered_with_a_new_challenge_is_not_dropped() {
-    for (accepted, acknowledged) in [(None, false), (Some("999"), false), (Some("1000"), true)] {
+    let cases = [(None, false), (Some("999"), false), (Some("1000"), true)];
+    for ((accepted, acknowledged), reverted) in cases
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
         for via in BOTH {
             let requests = Arc::new(AtomicU32::new(0));
             let app = Router::new().route(
@@ -1194,11 +1199,27 @@ async fn session_open_answered_with_a_new_challenge_is_not_dropped() {
                 get({
                     let requests = requests.clone();
                     move || async move {
-                        match (requests.fetch_add(1, Ordering::SeqCst), accepted) {
-                            (0, _) => payment_required("session-0", "session"),
+                        let mut response = match (requests.fetch_add(1, Ordering::SeqCst), accepted)
+                        {
+                            (0, _) => return payment_required("session-0", "session"),
                             (_, Some(accepted)) => session_snapshot_required("next", accepted),
                             (_, None) => payment_required("next", "session"),
+                        };
+                        if reverted {
+                            *response.body_mut() = Body::from(
+                                serde_json::json!({
+                                    "type": "https://paymentauth.org/problems/verification-failed",
+                                    "status": 402,
+                                    "details": {"revertedTransaction": "0x11de"},
+                                })
+                                .to_string(),
+                            );
+                            response.headers_mut().insert(
+                                reqwest::header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/problem+json"),
+                            );
                         }
+                        response
                     }
                 }),
             );
@@ -4009,6 +4030,131 @@ mod new_challenge_rounds {
             assert_eq!(response.status(), StatusCode::OK, "{via:?}");
             assert_eq!(provider.paid(), ["fresh"], "{via:?}");
             assert_eq!(seen.lock().unwrap().len(), 2, "{via:?}");
+        }
+    }
+
+    /// A verification-failed 402 offering `offers`, as mppx's charge server
+    /// answers a transaction that reverted on chain when `reverted` is set
+    /// (`details.revertedTransaction`), and as any other verification
+    /// failure otherwise.
+    fn verification_failed(
+        offers: &[PaymentChallenge],
+        reverted: bool,
+    ) -> axum::response::Response {
+        let mut problem = serde_json::json!({
+            "type": "https://paymentauth.org/problems/verification-failed",
+            "title": "Verification Failed",
+            "status": 402,
+            "code": "verification_failed",
+            "detail": "Payment verification failed: transaction reverted.",
+        });
+        if reverted {
+            problem["details"] = serde_json::json!({ "revertedTransaction": "0x11de" });
+        }
+        let mut response = challenged(offers, None);
+        *response.body_mut() = Body::from(problem.to_string());
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        response
+    }
+
+    /// A transaction that reverted on chain never settles, and a fresh
+    /// payment from the same payer would most likely revert too, spending the
+    /// sponsor's gas again: neither the Credential nor a new one is sent, and
+    /// the refused Credential is rolled back. Without the reverted hash, a
+    /// verification failure is paid again, up to the retry limit.
+    #[tokio::test]
+    async fn reverted_transaction_does_not_pay_again() {
+        for (reverted, same_challenge) in [(true, false), (true, true), (false, false)] {
+            let (url, seen) = spawn_credit_server(move |credential| {
+                let next = match paid_id(credential) {
+                    None => return challenged(&[charge("charge-0", "100")], None),
+                    Some(_) if same_challenge => 0,
+                    Some(id) => id.trim_start_matches("charge-").parse::<u32>().unwrap() + 1,
+                };
+                verification_failed(&[charge(&format!("charge-{next}"), "100")], reverted)
+            })
+            .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} reverted={reverted} same={same_challenge}");
+                seen.lock().unwrap().clear();
+                let provider = CreditProvider::new();
+                let response = get(via, &url, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{case}");
+                let problem: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(
+                    problem["type"], "https://paymentauth.org/problems/verification-failed",
+                    "{case}"
+                );
+                if reverted {
+                    assert_eq!(
+                        problem["details"]["revertedTransaction"], "0x11de",
+                        "{case}"
+                    );
+                    assert_eq!(provider.paid(), ["charge-0"], "{case}");
+                    assert_eq!(credentials(&seen).len(), 1, "{case}");
+                    assert_eq!(seen.lock().unwrap().len(), 2, "{case}");
+                    assert_eq!(provider.settled(), (0, 1), "{case}");
+                } else {
+                    let expected: Vec<_> = (0..DEFAULT_MAX_PAYMENT_RETRIES)
+                        .map(|n| format!("charge-{n}"))
+                        .collect();
+                    assert_eq!(provider.paid(), expected, "{case}");
+                    assert_eq!(credential_ids(&seen), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A Credential the caller attached is the caller's, possibly from
+    /// another payer, so a reverted answer to it is paid once with the
+    /// provider, as after payment-expired. A revert answering that payment
+    /// ends the request.
+    #[tokio::test]
+    async fn reverted_caller_credential_is_paid_once() {
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        for fresh_reverts in [false, true] {
+            let (url, seen) =
+                spawn_credit_server(move |credential| match paid_id(credential).as_deref() {
+                    Some("attached") => verification_failed(&[charge("fresh", "100")], true),
+                    Some("fresh") if fresh_reverts => {
+                        verification_failed(&[charge("fresh-2", "100")], true)
+                    }
+                    Some("fresh") => (StatusCode::OK, "paid").into_response(),
+                    other => panic!("unexpected credential for {other:?}"),
+                })
+                .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} fresh_reverts={fresh_reverts}");
+                let provider = CreditProvider::new();
+                let request = reqwest::Client::new()
+                    .get(format!("{url}/paid"))
+                    .header("authorization", &authorization);
+                let response = send(via, request, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                let status = if fresh_reverts {
+                    StatusCode::PAYMENT_REQUIRED
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(response.status(), status, "{case}");
+                assert_eq!(provider.paid(), ["fresh"], "{case}");
+                assert_eq!(credential_ids(&seen), ["attached", "fresh"], "{case}");
+                seen.lock().unwrap().clear();
+            }
         }
     }
 
