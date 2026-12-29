@@ -25,7 +25,7 @@ use axum::{
     Json, Router,
 };
 use mpp::protocol::core::extract_payment_scheme;
-use mpp::server::{stripe, Mpp, StripeChargeMethod, StripeConfig};
+use mpp::server::{stripe, Mpp, StripeChargeMethod, StripeConfig, VerificationError};
 use mpp::{format_www_authenticate, parse_authorization};
 use rand::seq::IndexedRandom;
 use std::sync::Arc;
@@ -161,7 +161,11 @@ async fn fortune(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl
         if let Ok(auth_str) = auth.to_str() {
             if let Some(Ok(credential)) = extract_payment_scheme(auth_str).map(parse_authorization)
             {
-                match state.payment.stripe_verify_charge(&credential, "1").await {
+                let verified = match state.payment.stripe_charge_route("1", Default::default()) {
+                    Ok(route) => state.payment.verify_route(&credential, &route).await,
+                    Err(e) => Err(VerificationError::new(e.to_string())),
+                };
+                match verified {
                     Ok(receipt) => {
                         let fortune = FORTUNES
                             .choose(&mut rand::rng())

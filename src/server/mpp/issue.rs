@@ -60,6 +60,15 @@ impl<M, S> Mpp<M, S>
 where
     M: ChargeMethod,
 {
+    /// Convert a dollar `amount` to the atomic units of the configured decimals,
+    /// as the wire string.
+    #[cfg(any(feature = "tempo", feature = "stripe"))]
+    fn parse_price(&self, amount: &str) -> Result<String> {
+        let decimals = u8::try_from(self.config.decimals)
+            .map_err(|_| crate::protocol::core::AmountError::Overflow)?;
+        Ok(crate::protocol::core::Amount::parse_units(amount.trim(), decimals)?.to_string())
+    }
+
     /// Stamp the configured `opaque` (with a fresh `_mpp_nonce` unless
     /// disabled) and credential `header` onto an issued challenge and
     /// recompute its HMAC id.
@@ -522,7 +531,7 @@ where
     ) -> Result<PaymentChallenge> {
         self.ensure_charge_store()?;
         let (_, recipient) = self.require_bound_config()?;
-        let base_units = crate::server::parse_dollar_amount(amount, self.config.decimals)?;
+        let base_units = self.parse_price(amount)?;
         let mut request = ChargeRequest {
             amount: base_units,
             currency: currency.to_string(),
@@ -685,6 +694,19 @@ where
         Ok(request)
     }
 
+    /// The [`ChargeRoute`](crate::server::ChargeRoute) for a route that
+    /// charges `amount` with [`charge_with_options()`](Self::charge_with_options):
+    /// what [`verify_route()`](Self::verify_route) holds a credential to.
+    #[cfg(feature = "tempo")]
+    pub fn charge_route(
+        &self,
+        amount: &str,
+        options: crate::server::ChargeOptions<'_>,
+    ) -> Result<crate::server::ChargeRoute<'static>> {
+        self.expected_charge_request(amount, options)
+            .map(crate::server::ChargeRoute::new)
+    }
+
     #[cfg(any(feature = "tempo", feature = "stripe"))]
     fn with_body_digest(&self, mut challenge: PaymentChallenge, body: &[u8]) -> PaymentChallenge {
         let digest = crate::body_digest::compute(body);
@@ -751,7 +773,7 @@ impl<S> Mpp<crate::protocol::methods::stripe::method::ChargeMethod, S> {
 
         use crate::protocol::methods::stripe::StripeMethodDetails;
 
-        let base_units = crate::server::parse_dollar_amount(amount, self.config.decimals)?;
+        let base_units = self.parse_price(amount)?;
         let currency = self.currency().unwrap_or("usd");
 
         let details = StripeMethodDetails {
@@ -846,5 +868,18 @@ impl<S> Mpp<crate::protocol::methods::stripe::method::ChargeMethod, S> {
         self.stripe_charge_for(amount, options, false)?
             .request
             .decode()
+    }
+
+    /// The [`ChargeRoute`](crate::server::ChargeRoute) for a route that
+    /// charges `amount` with
+    /// [`stripe_charge_with_options()`](Self::stripe_charge_with_options):
+    /// what [`verify_route()`](Self::verify_route) holds a credential to.
+    pub fn stripe_charge_route(
+        &self,
+        amount: &str,
+        options: crate::server::StripeChargeOptions<'_>,
+    ) -> Result<crate::server::ChargeRoute<'static>> {
+        self.stripe_expected_charge_request(amount, options)
+            .map(crate::server::ChargeRoute::new)
     }
 }

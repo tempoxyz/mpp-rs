@@ -1,14 +1,16 @@
 //! Charge intent request type.
 //!
 //! The charge intent represents a one-time payment request. This module provides
-//! the `ChargeRequest` type with string-only fields - no typed helpers like
-//! `amount_u256()`. Those are provided by the methods layer (e.g., `methods::evm`).
+//! the `ChargeRequest` type with string-only fields, which are the wire format, and
+//! `ChargeRequest::atomic_amount`, which parses the amount once into a typed
+//! `Amount`. Address accessors are provided by the methods layer (e.g., `methods::tempo`).
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MppError, Result};
 #[cfg(feature = "evm")]
 use crate::evm::U256;
+use crate::protocol::core::Amount;
 
 /// Charge request (for charge intent).
 ///
@@ -80,7 +82,7 @@ impl ChargeRequest {
     /// If `decimals` is `None`, returns `self` unchanged.
     pub fn with_base_units(mut self) -> Result<Self> {
         if let Some(decimals) = self.decimals {
-            self.amount = super::parse_units(&self.amount, decimals)?;
+            self.amount = Amount::parse_units(&self.amount, decimals)?.to_string();
             self.decimals = None;
         }
         Ok(self)
@@ -90,9 +92,21 @@ impl ChargeRequest {
     ///
     /// Returns an error if the amount is not a valid unsigned integer.
     pub fn parse_amount(&self) -> Result<u128> {
-        super::base_unit_digits(&self.amount)
-            .and_then(|amount| amount.parse().ok())
+        self.atomic_amount()
+            .ok()
+            .and_then(|amount| amount.to_u128())
             .ok_or_else(|| MppError::InvalidAmount(format!("Invalid amount: {}", self.amount)))
+    }
+
+    /// Parse the wire `amount` once into a typed [`Amount`] of atomic units.
+    ///
+    /// The amount must be ASCII digits and fit in 256 bits, as bigint semantics
+    /// in the TypeScript SDK. The decimals are not on the wire, so the result
+    /// does not know them; record them with [`Amount::with_decimals`].
+    pub fn atomic_amount(&self) -> Result<Amount> {
+        Amount::parse_atomic(&self.amount).map_err(|e| {
+            MppError::InvalidAmount(format!("Invalid amount '{}': {}", self.amount, e))
+        })
     }
 
     /// Parse the amount as U256 when EVM support is enabled.
@@ -101,7 +115,7 @@ impl ChargeRequest {
     /// `u128` ceiling of [`Self::parse_amount`].
     #[cfg(feature = "evm")]
     pub fn parse_amount_u256(&self) -> Result<U256> {
-        crate::evm::parse_amount(&self.amount)
+        self.atomic_amount().map(|amount| amount.atomic())
     }
 
     /// Validate that the charge amount does not exceed a maximum.
@@ -169,6 +183,29 @@ mod tests {
             ..Default::default()
         };
         assert!(invalid.parse_amount().is_err());
+    }
+
+    #[test]
+    fn test_atomic_amount_is_typed_and_exact() {
+        let req = ChargeRequest {
+            amount: "14999".to_string(),
+            ..Default::default()
+        };
+        let amount = req.atomic_amount().unwrap();
+        assert_eq!(amount.to_string(), "14999");
+        assert_eq!(amount.decimals(), None);
+        // The decimals are not on the wire; the caller records them, and a
+        // conversion to cents floors.
+        let cents = amount.with_decimals(6).floor_to_decimals(2).unwrap();
+        assert_eq!(cents.to_u64(), Some(1));
+
+        for bad in ["", "1.5", "-1", "+1", "0x10", "1_000", " 1"] {
+            let req = ChargeRequest {
+                amount: bad.to_string(),
+                ..Default::default()
+            };
+            assert!(req.atomic_amount().is_err(), "accepted {bad:?}");
+        }
     }
 
     #[cfg(feature = "evm")]

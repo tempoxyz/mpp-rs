@@ -10,6 +10,8 @@
 //! ```
 
 #![cfg(all(feature = "ws", feature = "tempo", feature = "axum"))]
+// These tests exercise the deprecated `verify_charge*` shims too.
+#![allow(deprecated)]
 
 use axum::{routing::get, Router};
 use futures_util::{SinkExt, StreamExt};

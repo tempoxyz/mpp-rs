@@ -12,6 +12,8 @@
 //! ```
 
 #![cfg(feature = "integration-stripe")]
+// These tests exercise the deprecated `verify_charge*` shims too.
+#![allow(deprecated)]
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},

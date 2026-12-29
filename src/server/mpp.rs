@@ -23,11 +23,13 @@ use crate::protocol::core::Base64UrlJson;
 use crate::protocol::traits::ChargeMethod;
 use crate::server::events::{ServerEvent, ServerEventKind, ServerEventSubscription, ServerEvents};
 
+mod binding;
 #[cfg(any(feature = "tempo", feature = "stripe"))]
 mod issue;
 mod session;
 mod verify;
 
+pub use binding::ChargeRoute;
 pub use session::SessionVerifyResult;
 #[allow(unused_imports)]
 pub(crate) use verify::CredentialGate;
@@ -192,7 +194,8 @@ fn realm_from_env(lookup: impl Fn(&str) -> Option<String>) -> String {
 /// let challenges = mpp.charge("0.10")?;
 ///
 /// // Accept a credential only if it paid this route's $0.10
-/// let receipt = mpp.verify_charge(&credential, "0.10").await?;
+/// let route = mpp.charge_route("0.10", Default::default())?;
+/// let receipt = mpp.verify_route(&credential, &route).await?;
 /// ```
 ///
 /// # Advanced API

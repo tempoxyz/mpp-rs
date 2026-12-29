@@ -185,7 +185,7 @@ Features: `tempo,client`. `send_with_payment` answers a `402` by paying one of i
 ```rust
 use mpp::client::{Fetch, ReceiptExt, TempoProvider};
 use mpp::protocol::methods::tempo::{OUSD, PATH_USD};
-use mpp::PrivateKeySigner;
+use mpp::{Amount, PrivateKeySigner};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -193,12 +193,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let signer: PrivateKeySigner = std::env::var("MPP_PRIVATE_KEY")?.parse()?;
     let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")? // Tempo testnet (Moderato)
         .with_currencies([OUSD, PATH_USD]) // Stablecoins this client pays with
-        .with_max_amount("0.10", 6)?; // Pay at most 0.10 per request
+        .with_max_charge(Amount::parse_units("0.10", 6)?); // Pay at most 0.10 per request
 
     let response = reqwest::Client::new()
         .get("https://mpp.dev/api/ping/paid")
-        // Explicitly authorize payment for this request.
-        .header("Accept-Payment", "tempo/charge")
+        // TempoProvider advertises tempo/charge; set an Accept-Payment header to override.
         .send_with_payment(&provider)
         .await?;
 
@@ -230,10 +229,8 @@ let client = ClientBuilder::new(reqwest::Client::new())
     .with(PaymentMiddleware::new(provider))
     .build();
 
-// Payment still needs Accept-Payment on each request.
-let resp = client.get("http://localhost:3000/resource")
-    .header("Accept-Payment", "tempo/charge")
-    .send().await?;
+// The provider advertises tempo/charge; an Accept-Payment header on a request overrides it.
+let resp = client.get("http://localhost:3000/resource").send().await?;
 ```
 
 ### Client (Stripe)
@@ -257,7 +254,6 @@ let provider = StripeProvider::new(|params| {
 
 let resp = reqwest::Client::new()
     .get("https://api.example.com/paid")
-    .header("Accept-Payment", "stripe/charge")
     .send_with_payment(&provider)
     .await?;
 ```
@@ -342,7 +338,7 @@ shall be dual licensed as above, without any additional terms or conditions.
 
 ### Payment policy and store migration
 
-HTTP payment helpers now default to `AcceptPaymentPolicy::Explicit`: set a request-level `Accept-Payment` header to authorize automatic payment. Reqwest client default headers cannot be inspected by middleware and do not authorize payments. A request-level `q=0` remains an opt-out. `Disabled` prevents all automatic payment, even with an explicit header. Applications that intentionally authorize provider-selected payment can pass `Always`; this explicitly overrides opaque client defaults. Origin policies authorize automatic payment only for matching origins unless a request supplies its own preference.
+HTTP payment helpers default to `AcceptPaymentPolicy::Always`, as mppx does outside a browser: the provider advertises the methods it supports (`tempo/charge` for `TempoProvider`) on requests that set no `Accept-Payment` header, and a header the request sets wins. Reqwest client default headers cannot be inspected by middleware, so the provider's header overrides them. A request-level `q=0` remains an opt-out. `Explicit` pays only requests that carry their own preference, and `Disabled` prevents all automatic payment, even with an explicit header. Origin policies authorize automatic payment only for matching origins unless a request supplies its own preference.
 
 `ChannelStoreAdapter` and charge replay protection take an `AtomicStore`. Implement `AtomicStore::update_raw` as a transaction or conditional write shared by every client using the backend; a read followed by a write is unsafe. `MemoryStore`, `FileStore` and `SqlStore` implement it. A custom store whose `update_raw` returns `StoreError::AtomicUnsupported` fails closed on channel updates. Concurrent conflicts fail before resource delivery and must be retried against fresh state.
 

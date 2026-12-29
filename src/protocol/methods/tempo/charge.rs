@@ -4,7 +4,7 @@
 
 use super::types::{Split, TempoMethodDetails};
 use crate::error::{MppError, Result};
-use crate::evm::{parse_address, parse_amount, Address, U256};
+use crate::evm::{parse_address, Address, U256};
 use crate::protocol::intents::ChargeRequest;
 
 /// Extension trait for ChargeRequest with Tempo-specific accessors.
@@ -55,7 +55,7 @@ pub trait TempoChargeExt {
 
 impl TempoChargeExt for ChargeRequest {
     fn amount_u256(&self) -> Result<U256> {
-        parse_amount(&self.amount)
+        self.parse_amount_u256()
     }
 
     fn recipient_address(&self) -> Result<Address> {

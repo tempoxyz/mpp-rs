@@ -375,6 +375,29 @@ fn test_configurable_vouchers_advertised_only_when_enabled() {
 }
 
 #[test]
+fn test_session_protocol_advertised_only_for_precompile_escrow() {
+    use crate::protocol::traits::SessionMethod as SessionMethodTrait;
+    let legacy = test_session_method(Arc::new(InMemoryChannelStore::new()));
+    let details = legacy.challenge_method_details().unwrap();
+    assert!(details.get("sessionProtocol").is_none());
+
+    let provider = crate::server::tempo_provider("https://rpc.test.invalid").expect("valid URL");
+    let escrow = tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+    let config = SessionMethodConfig {
+        escrow_contract: escrow,
+        chain_id: 42431,
+        min_voucher_delta: 0,
+    };
+    let method = SessionMethod::new(provider, Arc::new(InMemoryChannelStore::new()), config);
+    let details = method.challenge_method_details().unwrap();
+    assert_eq!(details["sessionProtocol"], serde_json::json!("v2"));
+    assert_eq!(
+        details["escrowContract"],
+        serde_json::json!(format!("{escrow:#x}"))
+    );
+}
+
+#[test]
 fn test_opening_commitment_from_open_receipt_logs() {
     use alloy::sol_types::SolEvent;
     let escrow = tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;

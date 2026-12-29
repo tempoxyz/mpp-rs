@@ -56,13 +56,8 @@ pub fn parse_address(s: &str) -> Result<Address> {
 /// assert!(parse_amount("0x10").is_err());
 /// ```
 pub fn parse_amount(s: &str) -> Result<U256> {
-    let digits = crate::protocol::intents::base_unit_digits(s).ok_or_else(|| {
-        MppError::InvalidAmount(format!(
-            "Invalid U256 amount '{}': expected base-10 digits",
-            s
-        ))
-    })?;
-    U256::from_str_radix(digits, 10)
+    crate::protocol::core::Amount::parse_atomic(s)
+        .map(|amount| amount.atomic())
         .map_err(|e| MppError::InvalidAmount(format!("Invalid U256 amount '{}': {}", s, e)))
 }
 

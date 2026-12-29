@@ -18,6 +18,7 @@ use http::{header::AUTHORIZATION, HeaderValue, Request as HttpRequest};
 use mpp::PaymentPayload;
 use mpp::{
     client::{
+        payment_lifecycle::{Event, PaymentLifecycle, Reason, State},
         ws::{WsClientMessage, WsServerMessage},
         PaymentContext, PaymentProvider, PendingPayment, DEFAULT_MAX_PAYMENT_RETRIES,
     },
@@ -538,7 +539,10 @@ async fn run_translator<P, V>(
     let mut pending_pay: Option<JoinHandle<Result<PendingPayment<P>, MppError>>> = None;
     let mut pending_voucher: Option<JoinHandle<Result<PaymentCredential, MppError>>> = None;
     let mut payment_awaiting_receipt: Option<PendingPayment<P>> = None;
-    let mut payments_left = max_payments;
+    // Decides when a Challenge may be paid, as for HTTP and MCP: at most
+    // `max_payments` Credentials go out per connection, and a payment that
+    // already moved funds is never paid again.
+    let mut lifecycle = PaymentLifecycle::new(false, max_payments);
     let mut vouchers_started = false;
     // Outbound RPCs queued while not safe to send (handshake/payment).
     // Polling `recv_from_frontend` unconditionally lets shutdown be observed
@@ -596,6 +600,15 @@ async fn run_translator<P, V>(
                 pending_pay = None;
                 match res {
                     Ok(Ok(payment)) => {
+                        let key = Some(payment.challenge().id.clone());
+                        if let Err(reason) = advance(
+                            &mut lifecycle,
+                            Event::Send { key, resent: false },
+                            &events_tx,
+                        ) {
+                            termination = Some(reason);
+                            break;
+                        }
                         // The Receipt deadline starts before the credential
                         // write and bounds it, so a peer that stops reading
                         // cannot hold the payment (and any lease its provider
@@ -760,8 +773,7 @@ async fn run_translator<P, V>(
                             &mut payment_awaiting_receipt,
                             &mut credential_awaiting_receipt,
                             receipt_deadline_state,
-                            max_payments,
-                            &mut payments_left,
+                            &mut lifecycle,
                         ).await {
                             Ok(frame) => {
                                 // Track the Receipt deadline for the pending
@@ -835,7 +847,7 @@ async fn run_translator<P, V>(
     // A receipt acknowledges payment, not completion of pending RPCs. Never
     // turn a paid (or ambiguously paid) socket failure into fresh authorization.
     if matches!(termination, Some(TerminationReason::Transient))
-        && (payments_left < max_payments || vouchers_started)
+        && (lifecycle.state().payment_started() || vouchers_started)
     {
         let _ = events_tx.send(MppEvent::Error(
             "MPP connection lost after payment started; renewed authorization required".to_string(),
@@ -1025,8 +1037,7 @@ async fn handle_message<P: PaymentProvider + 'static, V: VoucherProvider>(
     payment_awaiting_receipt: &mut Option<PendingPayment<P>>,
     credential_awaiting_receipt: &mut bool,
     receipt_deadline_state: ReceiptDeadline,
-    max_payments: usize,
-    payments_left: &mut usize,
+    lifecycle: &mut PaymentLifecycle,
 ) -> Result<InboundFrame, TerminationReason> {
     match msg {
         Message::Text(text) => {
@@ -1043,8 +1054,7 @@ async fn handle_message<P: PaymentProvider + 'static, V: VoucherProvider>(
                 payment_awaiting_receipt,
                 credential_awaiting_receipt,
                 receipt_deadline_state,
-                max_payments,
-                payments_left,
+                lifecycle,
             )
             .await
         }
@@ -1062,6 +1072,21 @@ async fn handle_message<P: PaymentProvider + 'static, V: VoucherProvider>(
         }
         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(InboundFrame::Other),
     }
+}
+
+/// Applies `event` to the connection's lifecycle. The translator sends events
+/// only where the table allows them, so a refusal is a bug, which ends the
+/// connection.
+fn advance(
+    lifecycle: &mut PaymentLifecycle,
+    event: Event,
+    events_tx: &broadcast::Sender<MppEvent>,
+) -> Result<State, TerminationReason> {
+    lifecycle.dispatch(event).cloned().map_err(|err| {
+        error!(%err, "MPP payment lifecycle refused an event");
+        let _ = events_tx.send(MppEvent::Error(format!("{err}; not reconnecting")));
+        TerminationReason::Fatal
+    })
 }
 
 fn is_fatal_close(code: Option<CloseCode>) -> bool {
@@ -1082,8 +1107,7 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
     payment_awaiting_receipt: &mut Option<PendingPayment<P>>,
     credential_awaiting_receipt: &mut bool,
     receipt_deadline_state: ReceiptDeadline,
-    max_payments: usize,
-    payments_left: &mut usize,
+    lifecycle: &mut PaymentLifecycle,
 ) -> Result<InboundFrame, TerminationReason> {
     let server_msg: WsServerMessage = match json_from_str(text) {
         Ok(m) => m,
@@ -1113,10 +1137,23 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
             // transaction hash to reconcile and close instead. Once Data or
             // `needVoucher` frames showed the server serving the payment, a
             // Challenge asks for the next one and is paid as below.
-            if let Some(transaction_hash) = payment_awaiting_receipt
+            let settled = payment_awaiting_receipt
                 .as_ref()
                 .filter(|_| !receipt_deadline_state.progressed())
-                .and_then(|payment| settled_transaction_hash(payment.credential()))
+                .and_then(|payment| settled_transaction_hash(payment.credential()));
+            let round = advance(
+                lifecycle,
+                Event::Challenge {
+                    problem: None,
+                    broadcast: settled.is_some(),
+                },
+                events_tx,
+            )?;
+            // The lifecycle stops at a payment that already moved funds, or at the
+            // payment limit, whichever comes first; the hash is what the caller
+            // needs to reconcile.
+            if let Some(transaction_hash) = settled
+                .filter(|_| matches!(round.reason, Some(Reason::Broadcast | Reason::Exhausted)))
             {
                 let err = MppError::PaymentOutcomeUnknown { transaction_hash };
                 error!(%err, "server issued a new challenge after a settled payment");
@@ -1190,14 +1227,26 @@ async fn handle_text<P: PaymentProvider + 'static, V: VoucherProvider>(
                 return Err(TerminationReason::Fatal);
             }
 
-            if *payments_left == 0 {
+            if round.reason == Some(Reason::Exhausted) {
+                let max_payments = round.max_rounds;
                 error!(max_payments, "MPP payment limit reached");
                 let _ = events_tx.send(MppEvent::Error(format!(
                     "server exceeded the payment limit of {max_payments} per connection; not reconnecting"
                 )));
                 return Err(TerminationReason::Fatal);
             }
-            *payments_left -= 1;
+            // This connector has never checked `expires` of a Challenge, so none is
+            // passed on.
+            advance(
+                lifecycle,
+                Event::Select {
+                    key: Some(parsed.id.clone()),
+                    expires: None,
+                    now: time::OffsetDateTime::now_utc(),
+                },
+                events_tx,
+            )?;
+            advance(lifecycle, Event::Create, events_tx)?;
 
             // Spawn `pay()` so the main loop stays responsive (keepalive,
             // socket reads) while the provider signs/broadcasts.

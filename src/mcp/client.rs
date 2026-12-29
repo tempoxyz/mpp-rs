@@ -6,6 +6,8 @@
 
 use std::{future::Future, sync::Mutex};
 
+use time::OffsetDateTime;
+
 use thiserror::Error;
 
 pub use super::PaymentAnswer;
@@ -15,6 +17,7 @@ use crate::{
         challenge_selection::{
             expired_payment_error, select_supported_challenge, ChallengeSelectionError,
         },
+        payment_lifecycle::{Event, PaymentLifecycle, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
     MppError, PaymentChallenge, PaymentCredential, Receipt,
@@ -213,8 +216,20 @@ where
         challenges: &[PaymentChallenge],
         management: Option<&dyn ManagementTransport>,
     ) -> Result<Option<PendingPayment<P>>, MppError> {
+        // The adapter sends the Credential and owns any retry, so this is one
+        // round of its own.
+        let mut lifecycle = PaymentLifecycle::new(false, 1);
+        lifecycle.dispatch(Event::Challenge {
+            problem: None,
+            broadcast: false,
+        })?;
         match self.select(challenges)? {
-            Some(challenge) => self.pay(challenge, management).await.map(Some),
+            Some(challenge) => {
+                lifecycle.dispatch(select_event(&challenge, false))?;
+                self.pay(&mut lifecycle, challenge, management)
+                    .await
+                    .map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -282,12 +297,15 @@ where
         Ok(Some(challenge))
     }
 
-    /// Creates a credential for a challenge [`select`](Self::select) chose.
+    /// Creates a credential for a challenge [`select`](Self::select) chose, once
+    /// `lifecycle` allows the client its own.
     async fn pay(
         &self,
+        lifecycle: &mut PaymentLifecycle,
         challenge: PaymentChallenge,
         management: Option<&dyn ManagementTransport>,
     ) -> Result<PendingPayment<P>, MppError> {
+        lifecycle.dispatch(Event::Create)?;
         // A Zone withdrawal still settling is resumed for this challenge,
         // not paid again.
         let credential = crate::client::resume_pending_settlement(
@@ -476,9 +494,23 @@ where
         if self.payment_answer(&response) != Some(PaymentAnswer::PaymentRequired) {
             return response.map_err(McpClientError::Transport);
         }
+        // Decides which Challenge may be paid and when a Credential may be
+        // created or sent again, as mppx's `PaymentLifecycle`.
+        let mut lifecycle =
+            PaymentLifecycle::new(false, crate::client::DEFAULT_MAX_PAYMENT_RETRIES);
         // The last credential sent, answered by another payment requirement.
         let mut previous: Option<PendingPayment<P>> = None;
-        for _ in 0..crate::client::DEFAULT_MAX_PAYMENT_RETRIES {
+        loop {
+            let round = lifecycle
+                .dispatch(Event::Challenge {
+                    problem: None,
+                    broadcast: false,
+                })
+                .map_err(MppError::from)?;
+            // A payment requirement after the last round is final.
+            if round.reason == Some(Reason::Exhausted) {
+                break;
+            }
             let challenges = match &response {
                 Ok(output) => self.caller.payment_challenges_from_output(output),
                 Err(error) => self.caller.payment_challenges_from_error(error),
@@ -498,11 +530,18 @@ where
                 reject(previous.take()).await?;
                 return response.map_err(McpClientError::Transport);
             };
+            // Only the Challenge of the Credential sent last can have it sent
+            // again.
+            if let Err(error) = lifecycle.dispatch(select_event(&challenge, previous.is_some())) {
+                reject(previous.take()).await?;
+                return Err(MppError::from(error).into());
+            }
+            let key = challenge.id.clone();
 
-            let pending = match previous.take() {
+            let (pending, resent) = match previous.take() {
                 // The same Challenge again: resend its Credential rather than
                 // paying it twice.
-                Some(previous) if previous.challenge().id == challenge.id => previous,
+                Some(previous) if previous.challenge().id == challenge.id => (previous, true),
                 // A session Credential answered with a new Challenge is final,
                 // as in the HTTP client: paying it would authorize another
                 // voucher increment for the same call.
@@ -544,11 +583,19 @@ where
                         return Err(MppError::PaymentOutcomeUnknown { transaction_hash }.into());
                     }
                     let management = McpManagement::new(&self.caller, params.clone());
-                    self.payment.pay(challenge, Some(&management)).await?
+                    let pending = self
+                        .payment
+                        .pay(&mut lifecycle, challenge, Some(&management))
+                        .await?;
+                    (pending, false)
                 }
                 None => {
                     let management = McpManagement::new(&self.caller, params.clone());
-                    self.payment.pay(challenge, Some(&management)).await?
+                    let pending = self
+                        .payment
+                        .pay(&mut lifecycle, challenge, Some(&management))
+                        .await?;
+                    (pending, false)
                 }
             };
 
@@ -559,6 +606,15 @@ where
             {
                 pending.rollback().await?;
                 return Err(error.into());
+            }
+            // The Credential goes out only where the lifecycle allows it, new or
+            // sent again, and counts as a round.
+            if let Err(error) = lifecycle.dispatch(Event::Send {
+                key: Some(key),
+                resent,
+            }) {
+                pending.rollback().await?;
+                return Err(MppError::from(error).into());
             }
 
             response = self.caller.call_tool(paid).await;
@@ -608,6 +664,17 @@ where
             Ok(output) => self.caller.payment_answer_from_output(output),
             Err(error) => self.caller.payment_answer_from_error(error),
         }
+    }
+}
+
+/// The selection of `challenge`, which expires as it says. A Credential kept from
+/// the round before goes again only for the Challenge it paid, so a round
+/// `resendable` names the Challenge it selected.
+fn select_event(challenge: &PaymentChallenge, resendable: bool) -> Event {
+    Event::Select {
+        key: resendable.then(|| challenge.id.clone()),
+        expires: challenge.expires.clone(),
+        now: OffsetDateTime::now_utc(),
     }
 }
 
