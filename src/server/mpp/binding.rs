@@ -564,7 +564,10 @@ where
                 .as_ref()
                 .and_then(|echoed| echoed.get(key))
             {
-                details.entry(key).or_insert_with(|| value.clone());
+                // An explicit null is unset, as the route binding reads it.
+                if details.get(key).is_none_or(serde_json::Value::is_null) {
+                    details.insert(key.into(), value.clone());
+                }
             }
         }
     }

@@ -718,4 +718,19 @@ fn stripe_route_with_only_metadata_settles_with_complete_details() {
     assert_eq!(details.network_id, "test-net");
     assert_eq!(details.payment_method_types, ["card"]);
     assert_eq!(details.metadata.unwrap()["plan"], "pro");
+
+    // An explicit null counts as unset: the route binding accepts it, so
+    // completion fills it rather than keeping a null that cannot settle.
+    expected.method_details = Some(serde_json::json!({
+        "networkId": null,
+        "paymentMethodTypes": null,
+        "metadata": { "plan": "pro" },
+    }));
+    let request = mpp
+        .bind_charge_credential(&credential, ChargeBinding::Route(&expected), None)
+        .unwrap();
+    let details: StripeMethodDetails =
+        serde_json::from_value(request.method_details.unwrap()).unwrap();
+    assert_eq!(details.network_id, "test-net");
+    assert_eq!(details.payment_method_types, ["card"]);
 }
