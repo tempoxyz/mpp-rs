@@ -12,7 +12,7 @@ use tempo_alloy::TempoNetwork;
 
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::VerificationError;
-use crate::store::{AtomicStoreExt, Change};
+use crate::store::{AtomicStoreExt, Change, Namespace, ReplayLedger};
 
 use super::super::transfers::Transfer;
 use super::super::{proof, TempoChargeExt};
@@ -442,10 +442,10 @@ fn own_broadcast_key(tx_hash: B256) -> String {
     format!("mpp:charge:own-broadcast:{tx_hash:#x}")
 }
 
-/// The store key a transaction attempt claims before it settles `tx_hash`,
-/// released only when it fails.
-fn submission_key(tx_hash: B256) -> String {
-    format!("mpp:charge:submission:{tx_hash:#x}")
+/// The ledger key (in [`Namespace::TEMPO_SUBMISSION`]) a transaction attempt
+/// claims before it settles `tx_hash`, released only when it fails.
+fn submission_id(tx_hash: B256) -> String {
+    format!("{tx_hash:#x}")
 }
 
 /// Milliseconds since the Unix epoch.
@@ -769,13 +769,20 @@ where
     /// even when its broadcast record could not be deleted. A failed read
     /// counts as a replay.
     pub(super) async fn counted_by_hash_payment(&self, tx_hash: B256, challenge_id: &str) -> bool {
-        let Some(store) = &self.store else {
+        let Some(ledger) = self.ledger() else {
             return false;
         };
-        let claimed = store.get(&format!("mpp:charge:{tx_hash:#x}")).await;
-        let submitted = store.get(&submission_key(tx_hash)).await;
-        matches!(claimed, Ok(claim) if super::holds_replay_key(claim.as_ref()))
-            && matches!(submitted, Ok(claim) if !super::holds_replay_key(claim.as_ref()))
+        let claimed = ledger
+            .state(
+                Namespace::TEMPO_TRANSACTION,
+                &super::hash_credential::tx_hash_id(tx_hash),
+            )
+            .await;
+        let submitted = ledger
+            .state(Namespace::TEMPO_SUBMISSION, &submission_id(tx_hash))
+            .await;
+        matches!(claimed, Ok(Some(_)))
+            && matches!(submitted, Ok(None))
             && self
                 .is_own_broadcast(tx_hash, challenge_id)
                 .await
@@ -1071,17 +1078,24 @@ where
         // the post-broadcast hash dedup in verify_hash.
         // Owns the submission claim, so a failed settlement releases only its own.
         let submission_owner = uuid::Uuid::new_v4().to_string();
-        let submission_key = match &self.store {
-            Some(store) => {
+        let submission_key = match self.ledger() {
+            Some(ledger) => {
                 let tx_hash_pre = keccak256(&final_tx_bytes);
-                let dedup_key = submission_key(tx_hash_pre);
+                let dedup_key = submission_id(tx_hash_pre);
+                let failed = |e: crate::store::StoreError| {
+                    VerificationError::internal(format!("Failed to record tx: {e}"))
+                };
                 // Atomically claim before broadcasting.
-                let claimed =
-                    super::claim_replay_key(store.as_ref(), &dedup_key, Some(&submission_owner))
-                        .await
-                        .map_err(|e| {
-                            VerificationError::internal(format!("Failed to record tx: {e}"))
-                        })?;
+                let claimed = ledger
+                    .claim(
+                        Namespace::TEMPO_SUBMISSION,
+                        &dedup_key,
+                        Some(&submission_owner),
+                        ReplayLedger::NEVER,
+                    )
+                    .await
+                    .map_err(failed)?
+                    .is_claimed();
                 if !claimed {
                     return Err(VerificationError::credential_replayed(
                         "Transaction has already been submitted.",
@@ -1307,13 +1321,19 @@ where
             // Record the on-chain tx hash for hash-based replay protection. Use the
             // atomic claim so a concurrent hash credential for the same tx cannot
             // also succeed.
-            if let Some(store) = &self.store {
-                let replay_key = format!("mpp:charge:{:#x}", receipt.transaction_hash());
-                let claimed = super::claim_replay_key(store.as_ref(), &replay_key, None)
+            if let Some(ledger) = self.ledger() {
+                let claimed = ledger
+                    .claim(
+                        Namespace::TEMPO_TRANSACTION,
+                        &super::hash_credential::tx_hash_id(receipt.transaction_hash()),
+                        None,
+                        ReplayLedger::NEVER,
+                    )
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to record tx hash: {e}"))
-                    })?;
+                    })?
+                    .is_claimed();
                 if !claimed {
                     // This attempt holds the submission claim, so no transaction
                     // attempt settled this hash: a hash payment counted it. This
@@ -1360,10 +1380,19 @@ where
                     let _ = store.delete(&own_broadcast_key(final_hash)).await;
                 }
             }
-            if let (Some(store), Some(key)) = (&self.store, &submission_key) {
-                let _ = crate::store::release_claim(store.as_ref(), key, &submission_owner).await;
+            if let (Some(ledger), Some(key)) = (self.ledger(), &submission_key) {
+                let _ = ledger
+                    .release(Namespace::TEMPO_SUBMISSION, key, &submission_owner)
+                    .await;
             }
         } else if let Some(store) = &self.store {
+            if let (Some(ledger), Some(key)) = (self.ledger(), &submission_key) {
+                // Settled: the claim keeps the transaction from being sent
+                // again, and no attempt can release it any more.
+                let _ = ledger
+                    .commit(Namespace::TEMPO_SUBMISSION, key, &submission_owner, None)
+                    .await;
+            }
             // Settled: the transaction hash claim now guards it.
             if let Some(key) = &hosted_record {
                 let _ = store.delete(key).await;

@@ -145,14 +145,13 @@ where
     }
 
     /// Refuse to settle a charge when [`Mpp::create()`](super::Mpp::create)
-    /// found the default in-memory replay store in production or on a
-    /// multi-instance platform.
+    /// found no replay store configured.
     ///
     /// The refusal is the server's own configuration fault, so it carries the
     /// internal code: it maps to a masked 500, as issuance does, and not to a
     /// payment problem a new Credential could fix.
     pub(super) fn verify_charge_store(&self) -> std::result::Result<(), VerificationError> {
-        #[cfg(feature = "tempo")]
+        #[cfg(any(feature = "tempo", feature = "stripe"))]
         if let Some(refusal) = &self.config.charge_store_refusal {
             return Err(VerificationError::internal(refusal.clone()));
         }

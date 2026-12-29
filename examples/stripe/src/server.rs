@@ -62,6 +62,8 @@ async fn main() {
             currency: "usd",
             decimals: 2,
         })
+        // Charges need a replay store: in-memory suits a single-instance demo.
+        .memory_store()
         .secret_key(
             &std::env::var("MPP_SECRET_KEY")
                 .unwrap_or_else(|_| "mpp-rs-demo-stripe-example-secret-key".to_string()),

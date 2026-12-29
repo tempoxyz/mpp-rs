@@ -264,7 +264,7 @@ where
                 challenge.intent
             )));
         }
-        #[cfg(feature = "tempo")]
+        #[cfg(any(feature = "tempo", feature = "stripe"))]
         self.ensure_charge_store()?;
         // Verification compares the echoed opaque with the route's alone.
         if self.config.opaque.is_none() && challenge.opaque.is_some() {
@@ -431,12 +431,13 @@ where
         self.issue_challenge(challenge)
     }
 
-    /// Refuse a charge when [`Mpp::create()`] found the default in-memory
-    /// replay store in production or on a multi-instance platform.
-    #[cfg(feature = "tempo")]
+    /// Refuse a charge when [`Mpp::create()`] found no replay store configured.
+    #[cfg(any(feature = "tempo", feature = "stripe"))]
     fn ensure_charge_store(&self) -> Result<()> {
-        match &self.config.charge_store_refusal {
-            Some(refusal) => Err(crate::error::MppError::InvalidConfig(refusal.clone())),
+        let refusal = (self.config.charge_store_refusal.clone())
+            .or_else(|| self.method.replay_store_refusal());
+        match refusal {
+            Some(refusal) => Err(crate::error::MppError::InvalidConfig(refusal)),
             None => Ok(()),
         }
     }
@@ -749,11 +750,15 @@ impl<S> Mpp<crate::protocol::methods::stripe::method::ChargeMethod, S> {
     ///
     /// Accepts [`StripeChargeOptions`](crate::server::StripeChargeOptions) for description,
     /// external ID, expiration, and metadata.
+    ///
+    /// Returns an error while no replay store is chosen: verification would refuse
+    /// every Credential for the Challenge.
     pub fn stripe_charge_with_options(
         &self,
         amount: &str,
         options: crate::server::StripeChargeOptions<'_>,
     ) -> Result<PaymentChallenge> {
+        self.ensure_charge_store()?;
         self.stripe_charge_for(amount, options, self.config.nonce)
     }
 

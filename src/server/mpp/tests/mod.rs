@@ -190,6 +190,7 @@ fn create_test_mpp() -> Mpp<crate::server::TempoChargeMethod<crate::server::Temp
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .secret_key(TEST_SECRET),
     )
     .unwrap()
@@ -228,6 +229,7 @@ fn offers_builder() -> crate::server::TempoBuilder {
     tempo(TempoConfig {
         recipient: TEST_RECIPIENT,
     })
+    .memory_store()
     .secret_key(TEST_SECRET)
 }
 

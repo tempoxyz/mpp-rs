@@ -30,7 +30,9 @@ async fn make_cosigned_fee_payer_tx() -> Vec<u8> {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
     method
         .cosign_fee_payer_transaction(
             &envelope,
@@ -69,7 +71,9 @@ async fn make_keychain_cosigned_fee_payer_tx() -> (Vec<u8>, Address, Address) {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
     let cosigned = method
         .cosign_fee_payer_transaction(
             &envelope,
@@ -98,7 +102,7 @@ fn sim_method_with(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter.clone());
-    (ChargeMethod::new(provider), asserter)
+    (ChargeMethod::new(provider).with_memory_store(), asserter)
 }
 
 pub(super) fn revert(message: &str) -> alloy_json_rpc::ErrorPayload {
@@ -473,7 +477,9 @@ async fn test_local_fee_payer_simulation_copy_has_gas_headroom() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
     let signer = method.fee_payer_signer.as_deref().unwrap();
     let cosigned = method
         .cosign_fee_payer_transaction(&envelope, signer, PATH_USD.parse().unwrap())
@@ -718,6 +724,7 @@ async fn test_local_fee_payer_simulation_copy_stays_within_policy() {
         let fee_payer_signer = alloy::signers::local::PrivateKeySigner::random();
         let fee_payer = fee_payer_signer.address();
         let method = ChargeMethod::new(provider)
+            .with_memory_store()
             .with_fee_payer(fee_payer_signer)
             .with_fee_payer_policy_override(overrides.clone());
         let signer = method.fee_payer_signer.as_deref().unwrap();
@@ -782,6 +789,7 @@ async fn test_simulation_copy_of_key_installation_uses_key_authorization_gas_cap
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
     let method = ChargeMethod::new(provider)
+        .with_memory_store()
         .with_fee_payer(alloy::signers::local::PrivateKeySigner::random());
     let signer = method.fee_payer_signer.as_deref().unwrap();
     let cosigned = method

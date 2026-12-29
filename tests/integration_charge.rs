@@ -352,6 +352,7 @@ async fn test_health_no_payment() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .secret_key(TEST_SECRET),
     )
@@ -385,6 +386,7 @@ async fn test_402_challenge_flow() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .secret_key(TEST_SECRET),
     )
@@ -441,6 +443,7 @@ async fn test_e2e_charge_round_trip() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -498,6 +501,7 @@ async fn test_zero_amount_identity_flow_uses_proof_credential() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -578,6 +582,7 @@ async fn test_e2e_premium_charge() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -628,6 +633,7 @@ async fn test_wrong_auth_scheme_returns_402() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .secret_key(TEST_SECRET),
     )
@@ -661,6 +667,7 @@ async fn test_malformed_credential_returns_402() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .secret_key(TEST_SECRET),
     )
@@ -701,6 +708,7 @@ async fn test_wrong_recipient_transfer_rejected() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -786,6 +794,7 @@ async fn test_multiple_sequential_payments() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -880,6 +889,7 @@ async fn test_client_balance_decreases_after_payment() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -950,6 +960,7 @@ async fn test_e2e_charge_without_fee_payer() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -1027,6 +1038,7 @@ async fn test_e2e_charge_with_fee_payer() {
         tempo(TempoConfig {
             recipient: &format!("{}", fee_payer_addr),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1115,6 +1127,7 @@ async fn test_fee_payer_simulates_with_eth_call_before_broadcast() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&server_rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1173,6 +1186,7 @@ async fn test_fee_payer_simulation_rejects_reverting_transaction() {
         tempo(TempoConfig {
             recipient: &format!("{}", fee_payer_addr),
         })
+        .memory_store()
         .rpc_url(&server_rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1234,6 +1248,7 @@ async fn test_unsponsored_simulation_rejects_unfunded_sender() {
         tempo(TempoConfig {
             recipient: &format!("{}", merchant.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -1280,7 +1295,8 @@ async fn test_unsponsored_simulation_rejects_unfunded_sender() {
     let method = mpp::tempo::TempoChargeMethod::new(
         ProviderBuilder::new_with_network::<TempoNetwork>()
             .connect_http(server_rpc.parse().unwrap()),
-    );
+    )
+    .with_memory_store();
     let error = method
         .validate(&credential, &request)
         .await
@@ -1319,6 +1335,7 @@ async fn test_fee_payer_requested_but_no_signer_is_rejected() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1349,6 +1366,7 @@ async fn test_fee_payer_wrong_recipient_rejected() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1477,6 +1495,7 @@ async fn test_fee_payer_balance_accounting() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1584,6 +1603,7 @@ async fn test_fee_payer_allows_client_without_gas_buffer() {
         tempo(TempoConfig {
             recipient: &format!("{}", fee_payer_addr),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -1640,6 +1660,7 @@ async fn test_fee_payer_allows_client_without_gas_buffer() {
         tempo(TempoConfig {
             recipient: &format!("{}", fee_payer_addr),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1716,6 +1737,7 @@ async fn test_keychain_source_did_consistent_across_proof_and_paid() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -1822,6 +1844,7 @@ async fn test_e2e_fee_payer_premium_charge() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1879,6 +1902,7 @@ async fn test_tx_hash_replay_rejected() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -1975,6 +1999,7 @@ async fn test_hash_credential_with_extra_transfer_rejected() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -2070,6 +2095,7 @@ async fn test_proof_credential_replay_rejected() {
         tempo(TempoConfig {
             recipient: &format!("{}", server_signer.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .secret_key(TEST_SECRET),
@@ -2267,6 +2293,7 @@ async fn test_keychain_sponsored_charge_passes_simulation_and_settles() {
         tempo(TempoConfig {
             recipient: &format!("{}", sponsor_addr),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(true)
@@ -2352,6 +2379,7 @@ async fn assert_unbound_memo_rejected_without_moving_funds(sponsored: bool) {
         tempo(TempoConfig {
             recipient: &format!("{}", merchant.address()),
         })
+        .memory_store()
         .rpc_url(&rpc)
         .chain_id(chain_id)
         .fee_payer(sponsored)

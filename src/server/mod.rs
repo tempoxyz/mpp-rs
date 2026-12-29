@@ -7,7 +7,7 @@
 //!
 //! let mpp = Mpp::create(tempo(TempoConfig {
 //!     recipient: "0xabc...123",
-//! }))?;
+//! }).memory_store())?;
 //!
 //! // Charge $0.10 — everything else has smart defaults
 //! let challenges = mpp.charge("0.10")?;

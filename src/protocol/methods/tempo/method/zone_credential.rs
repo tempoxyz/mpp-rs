@@ -14,11 +14,13 @@ use super::super::{zone, TempoChargeExt, METHOD_NAME};
 use super::hash_credential::ensure_no_server_memo;
 use super::memo::assert_challenge_bound_memos;
 use super::ChargeMethod;
+use crate::store::{Namespace, ReplayLedger};
 
-/// Store key that makes a Zone withdrawal single-use, keyed by portal and
-/// sender tag like mppx's `mppx:charge:zone:<portal>:<senderTag>`.
-fn zone_replay_key(portal: alloy::primitives::Address, sender_tag: B256) -> String {
-    format!("mpp:charge:zone:{portal:#x}:{sender_tag:#x}")
+/// The ledger key that makes a Zone withdrawal single-use, in
+/// [`Namespace::TEMPO_ZONE`]: portal and sender tag like mppx's
+/// `mppx:charge:zone:<portal>:<senderTag>`.
+fn zone_replay_id(portal: alloy::primitives::Address, sender_tag: B256) -> String {
+    format!("{portal:#x}:{sender_tag:#x}")
 }
 
 /// The challenge's expiry when it has passed, or `None` while it is valid or
@@ -252,18 +254,23 @@ where
             self.ensure_settled_before(&receipt, expires_at).await?;
         }
 
-        if let Some(store) = &self.store {
-            let replay_key = zone_replay_key(portal, sender_tag);
+        if let Some(ledger) = self.ledger() {
+            let replay_id = zone_replay_id(portal, sender_tag);
             let record_error =
                 |e| VerificationError::internal(format!("Failed to record Zone withdrawal: {e}"));
             let check_error =
                 |e| VerificationError::internal(format!("Failed to check Zone withdrawal: {e}"));
             let used = if reserve {
-                !super::claim_replay_key(store.as_ref(), &replay_key, None)
+                !ledger
+                    .claim(Namespace::TEMPO_ZONE, &replay_id, None, ReplayLedger::NEVER)
                     .await
                     .map_err(record_error)?
+                    .is_claimed()
             } else {
-                super::holds_replay_key(store.get(&replay_key).await.map_err(check_error)?.as_ref())
+                ledger
+                    .is_claimed(Namespace::TEMPO_ZONE, &replay_id)
+                    .await
+                    .map_err(check_error)?
             };
             if used {
                 return Err(VerificationError::credential_replayed(

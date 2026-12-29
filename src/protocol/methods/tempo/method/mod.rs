@@ -18,8 +18,9 @@
 //! use mpp::store::MemoryStore;
 //!
 //! let provider = tempo_provider("https://rpc.moderato.tempo.xyz");
-//! // The default in-memory store makes credentials single-use within this
-//! // instance and its clones; pass a shared store when several instances serve.
+//! // A replay store is required: an in-memory one makes credentials single-use
+//! // within this instance and its clones; pass a shared store when several
+//! // instances serve.
 //! let method = TempoChargeMethod::new(provider).with_store(Arc::new(MemoryStore::new()));
 //!
 //! // In your server handler:
@@ -39,7 +40,7 @@ use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{
     ChargeMethod as ChargeMethodTrait, ChargeValidation, VerificationError,
 };
-use crate::store::AtomicStore;
+use crate::store::{AtomicStore, Namespace, ReplayLedger};
 
 use super::transfers::{get_request_transfers, Transfer, MAX_SPLITS};
 use super::{
@@ -216,8 +217,9 @@ fn ensure_submission_mode_allowed(
 /// use mpp::store::MemoryStore;
 ///
 /// let provider = tempo_provider("https://rpc.moderato.tempo.xyz");
-/// // The default in-memory store makes credentials single-use within this
-/// // instance and its clones; pass a shared store when several instances serve.
+/// // A replay store is required: an in-memory one makes credentials single-use
+/// // within this instance and its clones; pass a shared store when several
+/// // instances serve.
 /// let method = TempoChargeMethod::new(provider).with_store(Arc::new(MemoryStore::new()));
 ///
 /// // Verify a payment
@@ -231,11 +233,12 @@ pub struct ChargeMethod<P> {
     provider: Arc<P>,
     fee_payer_signer: Option<Arc<super::DynSigner>>,
     store: Option<Arc<dyn AtomicStore>>,
+    /// Whether [`with_store`](Self::with_store), [`with_memory_store`](Self::with_memory_store)
+    /// or [`without_store`](Self::without_store) was called: replay protection
+    /// is never chosen silently.
+    store_configured: bool,
     authenticated_expiry: bool,
     proof_store: Option<Arc<dyn AtomicStore>>,
-    /// Proof store for HMAC-authenticated verification when [`Self::proof_store`]
-    /// is unset. Its reservations expire with their Challenge, so it stays bounded.
-    authenticated_proof_store: Option<Arc<dyn AtomicStore>>,
     cached_chain_id: Arc<OnceCell<u64>>,
     fee_payer_policy_override: Option<FeePayerPolicyOverride>,
     validate_sender: Option<Arc<ValidateSenderCallback>>,
@@ -257,20 +260,20 @@ where
     /// The provider must be configured for `TempoNetwork`. Use
     /// [`tempo_provider`](crate::server::tempo_provider) to create one.
     ///
-    /// Hash replay protection is on by default: the method gets an in-memory
-    /// [`MemoryStore`](crate::store::MemoryStore), as
-    /// [`Mpp::create`](crate::server::Mpp::create) does, so a hash
-    /// credential is accepted once. That store is shared only by clones of this
-    /// method instance: a deployment with several instances or processes must
-    /// pass a shared store with [`with_store`](Self::with_store).
+    /// The method has no replay store, and verifying a credential without one
+    /// fails with an internal error. Choose one:
+    ///
+    /// - [`with_store`](Self::with_store) with a store shared by every instance
+    ///   serving the realm, such as a Redis or SQL-backed one;
+    /// - [`with_memory_store`](Self::with_memory_store), whose claims are shared only
+    ///   by clones of this method instance, for development and tests;
+    /// - [`without_store`](Self::without_store), when something else rejects replays.
     ///
     /// Zero-amount proof credentials verified through [`Mpp`](crate::server::Mpp)
-    /// are single-use by default too, in a separate in-memory store whose
-    /// reservations expire with their Challenge. Proofs verified directly with
-    /// [`ChargeMethod::broadcast`](ChargeMethodTrait::broadcast) need
-    /// [`with_store`](Self::with_store) to be single-use: their reservations
-    /// never expire and are keyed by the client's Challenge ID, so a default store
-    /// would grow with every proof.
+    /// are single-use in that store, with reservations that expire with their
+    /// Challenge. Proofs verified directly with
+    /// [`ChargeMethod::broadcast`](ChargeMethodTrait::broadcast) are kept for
+    /// good, keyed by the client's Challenge ID, so the store grows with every proof.
     ///
     /// The provider must not retry `eth_sendRawTransactionSync` itself (for
     /// example through a retry layer or an RPC gateway that resends): a resend of
@@ -280,10 +283,10 @@ where
         Self {
             provider: Arc::new(provider),
             fee_payer_signer: None,
-            store: Some(Arc::new(crate::store::MemoryStore::new())),
+            store: None,
+            store_configured: false,
             authenticated_expiry: false,
             proof_store: None,
-            authenticated_proof_store: Some(Arc::new(crate::store::MemoryStore::new())),
             cached_chain_id: Arc::new(OnceCell::new()),
             fee_payer_policy_override: None,
             validate_sender: None,
@@ -460,8 +463,7 @@ where
         self
     }
 
-    /// Configure a store for replay deduplication, replacing the default
-    /// in-memory store.
+    /// Configure the store for replay deduplication.
     ///
     /// Each verified transaction hash is recorded and subsequent attempts to
     /// replay the same hash are rejected. Zone withdrawals are likewise made
@@ -478,19 +480,44 @@ where
     pub fn with_store(mut self, store: Arc<dyn AtomicStore>) -> Self {
         self.proof_store = Some(Arc::clone(&store));
         self.store = Some(store);
+        self.store_configured = true;
         self
     }
 
-    /// Remove the replay store, the default in-memory one included.
+    /// Keep replay claims in a new in-memory store, shared only by this method
+    /// and its clones, for development and tests.
+    ///
+    /// A deployment with several instances or processes must pass a shared
+    /// store with [`with_store`](Self::with_store): a credential accepted by one
+    /// instance would be accepted again by another.
+    pub fn with_memory_store(self) -> Self {
+        self.with_store(Arc::new(crate::store::MemoryStore::new()))
+    }
+
+    /// Turn replay protection off.
     ///
     /// Without a store, a hash or proof credential is accepted again for as
     /// long as its challenge is valid. Use only when something else rejects
     /// replays.
     pub fn without_store(mut self) -> Self {
         self.proof_store = None;
-        self.authenticated_proof_store = None;
         self.store = None;
+        self.store_configured = true;
         self
+    }
+
+    /// The ledger of replay claims in the configured store, if there is one.
+    pub(super) fn ledger(&self) -> Option<ReplayLedger> {
+        self.store.clone().map(ReplayLedger::new)
+    }
+
+    /// Refuse to verify a credential locally until the replay store is chosen
+    /// (see [`new`](Self::new)). A relay enforces single use itself.
+    fn ensure_replay_store(&self) -> Result<(), VerificationError> {
+        if self.store_configured || self.relay.is_some() {
+            return Ok(());
+        }
+        Err(VerificationError::internal(REPLAY_STORE_REQUIRED))
     }
 
     /// Configure a fee payer signer for sponsoring transaction fees.
@@ -554,6 +581,7 @@ where
         request: &ChargeRequest,
         simulate: bool,
     ) -> Result<ChargeValidation, VerificationError> {
+        self.ensure_replay_store()?;
         if credential.challenge.method.as_str() != METHOD_NAME {
             return Err(VerificationError::credential_mismatch(format!(
                 "Method mismatch: expected {METHOD_NAME}, got {}",
@@ -635,13 +663,13 @@ where
                 )
                 .await?;
             if let Some(store) = self.active_proof_store() {
-                let recorded = store
-                    .get(&Self::proof_replay_key(credential))
+                let used = ReplayLedger::new(Arc::clone(store))
+                    .is_claimed(Namespace::TEMPO_PROOF, &credential.challenge.id)
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to check proof: {e}"))
                     })?;
-                if holds_replay_key(recorded.as_ref()) {
+                if used {
                     return Err(VerificationError::credential_replayed(
                         "Proof credential has already been used.",
                     ));
@@ -734,6 +762,12 @@ where
 
     fn verifies_zone_credentials(&self) -> bool {
         self.relay.is_none()
+    }
+
+    fn replay_store_refusal(&self) -> Option<String> {
+        self.ensure_replay_store()
+            .err()
+            .map(|refusal| refusal.message)
     }
 
     fn validate(
@@ -830,6 +864,7 @@ where
         let this = self.clone();
 
         async move {
+            this.ensure_replay_store()?;
             if credential.challenge.method.as_str() != METHOD_NAME {
                 return Err(VerificationError::credential_mismatch(format!(
                     "Method mismatch: expected {}, got {}",
@@ -968,32 +1003,10 @@ fn ensure_challenge_not_expired(expires: Option<&str>) -> Result<(), Verificatio
 #[cfg(test)]
 mod tests;
 
-/// Claims the replay key `key` with no expiry (mppx's `never`), as charge replay keys
-/// have always been kept, optionally for `owner` to release with
-/// [`release_claim`](crate::store::release_claim).
-///
-/// A key an earlier version recorded with `put_if_absent` holds a value that isn't a
-/// replay marker, so it stays claimed.
-pub(super) async fn claim_replay_key(
-    store: &dyn AtomicStore,
-    key: &str,
-    owner: Option<&str>,
-) -> Result<bool, crate::store::StoreError> {
-    crate::store::try_claim(store, key, crate::store::NEVER_EXPIRES, owner).await
-}
-
-/// Whether a value read at a replay key holds it: any value but a replay marker whose
-/// expiry has passed, as mppx reads a hash claim without claiming it.
-pub(super) fn holds_replay_key(value: Option<&serde_json::Value>) -> bool {
-    value.is_some_and(|value| {
-        crate::store::ReplayMarker::from_value(value)
-            .is_none_or(|marker| marker.expires as u128 > unix_now_millis())
-    })
-}
-
-fn unix_now_millis() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+/// The error of a method with no replay store chosen: replay protection is
+/// never picked silently, as an in-memory default would let another instance
+/// accept the same credential again.
+const REPLAY_STORE_REQUIRED: &str = "No replay store is configured for the Tempo charge method. \
+     Pass a store shared by every instance with with_store(...), such as a Redis or SQL-backed \
+     one, with_memory_store() to accept replay protection scoped to this instance, or \
+     without_store() when something else rejects replays.";

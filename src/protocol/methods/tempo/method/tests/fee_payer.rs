@@ -35,7 +35,9 @@ async fn test_fee_payer_round_trip_accepts_async_only_signer() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let result = method
         .cosign_fee_payer_transaction(
@@ -146,7 +148,9 @@ async fn test_cosign_rejects_wrong_nonce_key() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let result = method
         .cosign_fee_payer_transaction(
@@ -182,7 +186,9 @@ async fn test_cosign_rejects_missing_valid_before() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let result = method
         .cosign_fee_payer_transaction(
@@ -222,7 +228,9 @@ async fn test_cosign_rejects_access_list_signed_by_client() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let result = method
         .cosign_fee_payer_transaction(
@@ -402,7 +410,9 @@ async fn test_cosign_rejects_expired_valid_before() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let result = method
         .cosign_fee_payer_transaction(
@@ -432,7 +442,9 @@ async fn test_cosign_rejects_empty_input() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let result = method
         .cosign_fee_payer_transaction(&[], method.fee_payer_signer.as_deref().unwrap(), fee_token)
@@ -458,7 +470,9 @@ async fn test_cosign_rejects_wrong_type_byte() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let result = method
         .cosign_fee_payer_transaction(
@@ -491,7 +505,9 @@ fn make_cosign_method(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let mut method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer.clone());
+    let mut method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer.clone());
     if let Some(overrides) = fee_payer_policy_override {
         method = method.with_fee_payer_policy_override(overrides);
     }
@@ -852,7 +868,9 @@ async fn test_cosign_strips_tampered_access_list() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let cosigned = method
         .cosign_fee_payer_transaction(
@@ -879,7 +897,7 @@ fn fee_token_method(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    ChargeMethod::new(provider)
+    ChargeMethod::new(provider).with_memory_store()
 }
 
 fn push_balance(asserter: &alloy::providers::mock::Asserter, balance: u64) {
@@ -1381,7 +1399,9 @@ async fn test_cosign_rejects_short_remaining_validity() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let err = method
         .cosign_fee_payer_transaction(
