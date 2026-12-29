@@ -14,6 +14,7 @@ fn test_stripe_mpp() -> Mpp<crate::protocol::methods::stripe::method::ChargeMeth
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .secret_key(TEST_SECRET),
     )
     .expect("failed to create stripe mpp")
@@ -58,6 +59,7 @@ fn test_stripe_mpp_with_network(
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .secret_key(TEST_SECRET),
     )
     .expect("failed to create stripe mpp")
@@ -464,6 +466,7 @@ fn test_stripe_charge_says_livemode_when_configured() {
             decimals: 2,
         })
         .livemode(false)
+        .memory_store()
         .secret_key(TEST_SECRET),
     )
     .unwrap();
@@ -474,4 +477,53 @@ fn test_stripe_charge_says_livemode_when_configured() {
 
     let without = details(&test_stripe_mpp());
     assert!(without.get("livemode").is_none(), "{without}");
+}
+
+/// A handler without a replay store refuses to issue a Stripe charge, whether
+/// built with `create_stripe` or around a method, because verification would
+/// refuse every Credential.
+#[cfg(feature = "stripe")]
+#[test]
+fn test_stripe_charge_is_refused_without_a_store() {
+    use crate::protocol::methods::stripe::method::ChargeMethod as StripeChargeMethod;
+    use crate::server::{stripe, StripeConfig};
+
+    let is_refusal = |result: crate::error::Result<PaymentChallenge>, start: &str| {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, crate::error::MppError::InvalidConfig(msg) if msg.starts_with(start)),
+            "{err}"
+        );
+    };
+
+    let created = Mpp::create_stripe(
+        stripe(StripeConfig {
+            secret_key: "sk_test_mock",
+            network_id: "test-net",
+            payment_method_types: &["card"],
+            currency: "usd",
+            decimals: 2,
+        })
+        .secret_key(TEST_SECRET),
+    )
+    .unwrap();
+    let start = "stripe has no replay store configured";
+    is_refusal(created.stripe_charge("1.00"), start);
+    is_refusal(created.stripe_charge_with_body("1.00", b"{}"), start);
+    is_refusal(
+        created.stripe_charge_with_options("1.00", Default::default()),
+        start,
+    );
+    is_refusal(
+        created.stripe_charge_with_options_and_body("1.00", Default::default(), b"{}"),
+        start,
+    );
+
+    let method = || StripeChargeMethod::new("sk_test_mock", "test-net", vec!["card".into()]);
+    is_refusal(
+        Mpp::new(method(), "api.example.com", TEST_SECRET).stripe_charge("1.00"),
+        "No replay store is configured for the Stripe charge method",
+    );
+    let chosen = Mpp::new(method().with_memory_store(), "api.example.com", TEST_SECRET);
+    assert!(chosen.stripe_charge("1.00").is_ok());
 }

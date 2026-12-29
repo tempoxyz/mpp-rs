@@ -1320,6 +1320,10 @@ impl ChargeMethodTrait for ChargeMethod {
         METHOD_NAME
     }
 
+    fn replay_store_refusal(&self) -> Option<String> {
+        self.ensure_store().err().map(|refusal| refusal.message)
+    }
+
     /// Binds a Credential to the Business Network (`methodDetails.networkId`)
     /// and custom metadata (`methodDetails.metadata`) its Challenge was issued
     /// with, beside the amount, currency and recipient every method binds, as

@@ -728,11 +728,15 @@ impl<S> Mpp<crate::protocol::methods::stripe::method::ChargeMethod, S> {
     ///
     /// Accepts [`StripeChargeOptions`](crate::server::StripeChargeOptions) for description,
     /// external ID, expiration, and metadata.
+    ///
+    /// Returns an error while no replay store is chosen: verification would refuse
+    /// every Credential for the Challenge.
     pub fn stripe_charge_with_options(
         &self,
         amount: &str,
         options: crate::server::StripeChargeOptions<'_>,
     ) -> Result<PaymentChallenge> {
+        self.ensure_charge_store()?;
         self.stripe_charge_for(amount, options, self.config.nonce)
     }
 

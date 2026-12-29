@@ -316,3 +316,44 @@ async fn concurrent_claims_have_one_winner() {
     }
     assert_eq!(winners, 1);
 }
+
+/// A custom record that holds only its expiry.
+struct ExpiryRecord(u64);
+
+impl LedgerRecord for ExpiryRecord {
+    fn decode(value: &Value) -> Option<Self> {
+        value.get("until").and_then(Value::as_u64).map(Self)
+    }
+
+    fn encode(&self) -> Value {
+        json!({ "until": self.0 })
+    }
+
+    fn state(&self) -> ClaimState {
+        ClaimState::Committed
+    }
+
+    fn expires(&self) -> u64 {
+        self.0
+    }
+}
+
+#[tokio::test]
+async fn a_persisted_record_that_never_expires_takes_no_expiry_slot() {
+    let store = Arc::new(MemoryStore::with_expiring_capacity(1));
+    let ledger = ReplayLedger::new(store.clone());
+    for key in ["custom:1", "custom:2"] {
+        ledger
+            .persist(key, &ExpiryRecord(ReplayLedger::NEVER))
+            .await
+            .unwrap();
+        assert!(store.get(key).await.unwrap().is_some());
+    }
+
+    // The one slot is still free for a record that expires, and then taken.
+    ledger
+        .persist("custom:3", &ExpiryRecord(in_ms(60_000)))
+        .await
+        .unwrap();
+    assert!(ledger.claim(NS, "0x01", None, in_ms(60_000)).await.is_err());
+}

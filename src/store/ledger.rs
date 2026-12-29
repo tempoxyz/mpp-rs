@@ -346,19 +346,21 @@ impl ReplayLedger {
     }
 
     /// Writes `record` at `key` with a store TTL that ends at its expiry, so the
-    /// backend can reclaim it. Does nothing for a record that already expired.
+    /// backend can reclaim it. A record that [never](Self::NEVER) expires is written
+    /// without a TTL. Does nothing for a record that already expired.
     pub async fn persist<R: LedgerRecord>(&self, key: &str, record: &R) -> Result<(), StoreError> {
         let ttl = record.expires().saturating_sub(now_ms() as u64);
         if ttl == 0 {
             return Ok(());
         }
-        self.store
-            .put(
-                key,
-                record.encode(),
-                PutOptions::with_ttl(Duration::from_millis(ttl)),
-            )
-            .await
+        // As for a replay marker, no expiry means no TTL: a bounded store would
+        // otherwise hold one of its expiry slots for good.
+        let options = if record.expires() >= Self::NEVER {
+            PutOptions::default()
+        } else {
+            PutOptions::with_ttl(Duration::from_millis(ttl))
+        };
+        self.store.put(key, record.encode(), options).await
     }
 
     /// Deletes the value at `key` when it isn't a live `R`, such as a record that
