@@ -1423,6 +1423,15 @@ impl ChargeMethod {
                 }
             }
 
+            // The amount is sent to Stripe as given and matched again as
+            // atomic digits when a pending charge is read, so one that is not
+            // digits is refused before Stripe is called.
+            if Amount::parse_atomic(&charge_request.amount).is_err() {
+                return Err(VerificationError::new(
+                    "Stripe amount must be a non-negative integer.",
+                ));
+            }
+
             // Server-side Connect settlement, validated before Stripe is
             // called, as in mppx.
             let settlement = match &this.connect {
@@ -3618,6 +3627,27 @@ mod tests {
                 "pi_1"
             );
             assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn refuses_an_amount_that_is_not_digits_before_calling_stripe() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            for amount in ["+1000", "-1000", "10.5", ""] {
+                let err =
+                    ChargeMethodTrait::broadcast(&method, &credential, &connect_request(amount))
+                        .await
+                        .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Stripe amount must be a non-negative integer."),
+                    "{amount}: {err}"
+                );
+            }
+            assert!(mock.creates_seen().is_empty());
+            assert!(record(&store, "spt_1").await.is_none());
         }
 
         #[tokio::test]
