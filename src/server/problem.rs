@@ -5,7 +5,7 @@
 //! request data, metadata or URLs, and never replaces a custom hint.
 
 use crate::error::{PaymentErrorDetails, HINT_MALFORMED_CREDENTIAL, HINT_PAYMENT_REQUIRED};
-use crate::protocol::core::{PaymentChallenge, PAYMENT_AUTHORIZATION_HEADER};
+use crate::protocol::core::{Amount, PaymentChallenge, PAYMENT_AUTHORIZATION_HEADER};
 
 const PROBLEM_BASE: &str = "https://paymentauth.org/problems/";
 
@@ -15,7 +15,7 @@ const MODERATO: u64 = 42431;
 /// A known Tempo stablecoin, quoted in its own units.
 struct Token {
     symbol: &'static str,
-    decimals: usize,
+    decimals: u8,
     /// Address on mainnet and Moderato, by chain ID.
     addresses: [(u64, &'static str); 2],
 }
@@ -156,8 +156,16 @@ fn offer(challenge: &PaymentChallenge) -> String {
     }
 
     let mut price = format!("{amount} base units of {currency}");
+    // Base units in display units; the 78-digit bound above is wider than 256 bits.
+    let display = |decimals: u8| {
+        Amount::parse_atomic(amount)
+            .ok()
+            .and_then(|amount| amount.with_decimals(decimals).display_units())
+    };
     if method == "stripe" && currency.eq_ignore_ascii_case("usd") {
-        price = format!("{} USD", format_units(amount, 2));
+        if let Some(shown) = display(2) {
+            price = format!("{shown} USD");
+        }
     }
     if method == "tempo" {
         let chain_id = request
@@ -171,17 +179,13 @@ fn offer(challenge: &PaymentChallenge) -> String {
                     .iter()
                     .any(|(id, address)| *id == chain_id && address.eq_ignore_ascii_case(currency))
             });
-            if let Some(token) = token {
+            if let Some((token, shown)) = token.and_then(|t| Some((t, display(t.decimals)?))) {
                 let testnet = if chain_id == MODERATO {
                     " (testnet)"
                 } else {
                     ""
                 };
-                price = format!(
-                    "{} {}{testnet}",
-                    format_units(amount, token.decimals),
-                    token.symbol
-                );
+                price = format!("{shown} {}{testnet}", token.symbol);
             }
         }
     }
@@ -216,20 +220,6 @@ fn offer(challenge: &PaymentChallenge) -> String {
             }
         }
         _ => name,
-    }
-}
-
-/// Format base units exactly, without trailing zeros: `1250000` at 6
-/// decimals is `1.25`.
-fn format_units(amount: &str, decimals: usize) -> String {
-    let digits = amount.trim_start_matches('0');
-    let digits = format!("{digits:0>width$}", width = decimals + 1);
-    let (whole, fraction) = digits.split_at(digits.len() - decimals);
-    let fraction = fraction.trim_end_matches('0');
-    if fraction.is_empty() {
-        whole.to_string()
-    } else {
-        format!("{whole}.{fraction}")
     }
 }
 

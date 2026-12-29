@@ -2221,8 +2221,7 @@ mod integration {
         )
         .unwrap()
         .with_currencies([OUSD])
-        .with_max_amount("0.01", 6)
-        .unwrap();
+        .with_max_charge(crate::Amount::parse_units("0.01", 6).unwrap());
 
         for (header, reason) in [
             (

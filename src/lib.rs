@@ -64,8 +64,8 @@ pub use error::STREAM_PROBLEM_TYPE_BASE;
 
 // Core protocol types
 pub use protocol::core::{
-    compute_challenge_id, compute_challenge_id_with_header, ChallengeEcho, PaymentChallenge,
-    PaymentCredential, PaymentPayload, Receipt, ReceiptStatus,
+    compute_challenge_id, compute_challenge_id_with_header, Amount, AmountError, ChallengeEcho,
+    PaymentChallenge, PaymentCredential, PaymentPayload, Receipt, ReceiptStatus,
 };
 
 // Header parsing/formatting
@@ -97,8 +97,10 @@ pub use store::{SqlDialect, SqlDriver, SqlParam, SqlStore};
 pub use store::ChannelStoreAdapter;
 
 // Intent types
+#[allow(deprecated)]
+pub use protocol::intents::parse_units;
 pub use protocol::intents::{
-    deserialize_request, deserialize_request_typed, parse_units, request_from_challenge,
+    deserialize_request, deserialize_request_typed, request_from_challenge,
     request_from_challenge_typed, serialize_request, ChargeRequest, Request as PaymentRequest,
     SessionRequest,
 };

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 use crate::error::{MppError, ResultExt};
-use crate::protocol::core::{PaymentChallenge, PaymentCredential};
+use crate::protocol::core::{Amount, PaymentChallenge, PaymentCredential};
 
 use super::autoswap::AutoswapConfig;
 use super::charge::{SignOptions, TempoCharge};
@@ -297,9 +297,8 @@ pub struct TempoProvider {
     rpc_chain_id: Arc<OnceCell<u64>>,
     trusted_tempo_proof_realms: Vec<(reqwest::Url, String)>,
     currencies: Option<Vec<String>>,
-    max_amount: Option<alloy::primitives::U256>,
-    /// Decimals `max_amount` was given in, to state it in an error.
-    max_amount_decimals: u8,
+    /// Per-charge cap, with the decimals it was given in to state it in an error.
+    max_amount: Option<Amount>,
     max_atomic_amount: Option<alloy::primitives::U256>,
     /// No RPC was configured: pay on the challenge's chain via its default RPC.
     follow_challenge_chain: bool,
@@ -354,7 +353,6 @@ impl TempoProvider {
             trusted_tempo_proof_realms: Vec::new(),
             currencies: None,
             max_amount: None,
-            max_amount_decimals: 0,
             max_atomic_amount: None,
             follow_challenge_chain: false,
             allowed_chain_ids: None,
@@ -588,7 +586,7 @@ impl TempoProvider {
     /// Offers in other currencies are skipped during challenge selection and
     /// rejected by [`pay`](PaymentProvider::pay) before any RPC or signing work;
     /// an empty list rejects all. Required with
-    /// [`with_max_amount`](Self::with_max_amount) and
+    /// [`with_max_charge`](Self::with_max_charge) and
     /// [`with_max_atomic_amount`](Self::with_max_atomic_amount), which are
     /// denominated in the challenge currency.
     pub fn with_currencies<I, S>(mut self, currencies: I) -> Self
@@ -600,25 +598,34 @@ impl TempoProvider {
         self
     }
 
+    /// Cap each charge at `max`, a typed [`Amount`] such as
+    /// `Amount::parse_units("1.5", 6)`. Its atomic units are compared with the
+    /// challenge amount, which includes splits, so give it the currency's decimals
+    /// to read errors in display units.
+    ///
+    /// The cap applies per credential. Larger offers are skipped during selection
+    /// and rejected before signing. Requires [`with_currencies`](Self::with_currencies).
+    pub fn with_max_charge(mut self, max: Amount) -> Self {
+        self.max_amount = Some(max);
+        self
+    }
+
     /// Cap each charge at `max_amount` in display units (e.g. `"1.5"`), parsed
     /// with the currency's `decimals`, since challenges do not carry them.
-    ///
-    /// The cap is compared with the challenge amount, which includes splits, and
-    /// applies per credential. Larger offers are skipped during selection and
-    /// rejected before signing. Requires [`with_currencies`](Self::with_currencies).
     ///
     /// # Errors
     ///
     /// Returns an error if `max_amount` is malformed or has more fractional
     /// digits than `decimals` allow (it is never rounded).
-    pub fn with_max_amount(mut self, max_amount: &str, decimals: u8) -> Result<Self, MppError> {
-        self.max_amount = Some(parse_max_amount("charge", max_amount, decimals)?);
-        self.max_amount_decimals = decimals;
-        Ok(self)
+    #[deprecated(
+        note = "parse the cap once with `Amount::parse_units` and pass it to `with_max_charge`"
+    )]
+    pub fn with_max_amount(self, max_amount: &str, decimals: u8) -> Result<Self, MppError> {
+        Ok(self.with_max_charge(parse_max_amount("charge", max_amount, decimals)?))
     }
 
     /// Cap each charge at `max_atomic_amount` raw base units of the challenge
-    /// currency. Checked like [`with_max_amount`](Self::with_max_amount).
+    /// currency. Checked like [`with_max_charge`](Self::with_max_charge).
     /// Requires [`with_currencies`](Self::with_currencies).
     pub fn with_max_atomic_amount(mut self, max_atomic_amount: alloy::primitives::U256) -> Self {
         self.max_atomic_amount = Some(max_atomic_amount);
@@ -678,13 +685,13 @@ impl TempoProvider {
                 request.currency
             )));
         }
-        let amount = crate::evm::parse_amount(&request.amount)?;
+        let amount = request.atomic_amount()?.atomic();
         if self.max_atomic_amount.is_some_and(|max| amount > max) {
             return Err(reject(
                 "Tempo charge amount exceeds max_atomic_amount".to_string(),
             ));
         }
-        if self.max_amount.is_some_and(|max| amount > max) {
+        if self.max_amount.is_some_and(|max| amount > max.atomic()) {
             return Err(reject("Tempo charge amount exceeds max_amount".to_string()));
         }
         Ok(())
@@ -769,7 +776,7 @@ impl TempoProvider {
                         origin.as_deref(),
                         self.client_id.as_deref(),
                         super::zone::ZoneCaps {
-                            max_amount: self.max_amount,
+                            max_amount: self.max_amount.map(|max| max.atomic()),
                             max_atomic_amount: self.max_atomic_amount,
                             max_fee: super::zone::fee_limit(),
                         },
@@ -849,7 +856,7 @@ pub(super) fn parse_max_amount(
     intent: &str,
     max_amount: &str,
     decimals: u8,
-) -> Result<alloy::primitives::U256, MppError> {
+) -> Result<Amount, MppError> {
     // Trailing fractional zeros are exact; anything beyond `decimals` is rejected.
     let trimmed = match max_amount.split_once('.') {
         Some((int, frac)) => {
@@ -862,12 +869,11 @@ pub(super) fn parse_max_amount(
         }
         None => max_amount.to_string(),
     };
-    let atomic = crate::protocol::intents::parse_units(&trimmed, decimals).map_err(|_| {
+    Amount::parse_units(&trimmed, decimals).map_err(|_| {
         MppError::InvalidConfig(format!(
             "Tempo {intent} max_amount {max_amount} is invalid or has more fractional digits than {decimals} decimals allow"
         ))
-    })?;
-    crate::evm::parse_amount(&atomic)
+    })
 }
 
 /// Why a client pinned to `currencies` with these caps declines an offer of
@@ -876,7 +882,7 @@ pub(super) fn parse_max_amount(
 /// given in.
 pub(super) fn policy_rejection(
     currencies: Option<&[String]>,
-    max_amount: Option<(alloy::primitives::U256, u8)>,
+    max_amount: Option<Amount>,
     max_atomic_amount: Option<alloy::primitives::U256>,
     currency: &str,
     amount: &str,
@@ -898,17 +904,23 @@ pub(super) fn policy_rejection(
             ));
         }
     }
-    let amount = crate::evm::parse_amount(amount).ok()?;
-    if let Some(max) = max_atomic_amount.filter(|max| amount > *max) {
+    let amount = Amount::parse_atomic(amount).ok()?;
+    if let Some(max) = max_atomic_amount.filter(|max| amount.atomic() > *max) {
         return Some(format!(
             "amount {amount} exceeds the client's max atomic amount {max}"
         ));
     }
-    if let Some((max, decimals)) = max_amount.filter(|(max, _)| amount > *max) {
+    if let Some(max) = max_amount.filter(|max| amount.atomic() > max.atomic()) {
+        // Both are shown in the cap's display units when it knows its decimals.
+        let show = |value: Amount| {
+            max.decimals()
+                .and_then(|decimals| value.with_decimals(decimals).display_units())
+                .unwrap_or_else(|| value.to_string())
+        };
         return Some(format!(
             "amount {} exceeds the client's max amount {}",
-            format_units(amount, decimals),
-            format_units(max, decimals)
+            show(amount),
+            show(max)
         ));
     }
     None
@@ -925,24 +937,6 @@ fn token_label(address: &str) -> String {
     match symbol {
         Some(symbol) => format!("{address} ({symbol})"),
         None => address.to_owned(),
-    }
-}
-
-/// `value` base units in display units with `decimals`, without trailing
-/// fractional zeros (`10000` with 6 decimals is `0.01`).
-fn format_units(value: alloy::primitives::U256, decimals: u8) -> String {
-    let digits = value.to_string();
-    let decimals = usize::from(decimals);
-    if decimals == 0 {
-        return digits;
-    }
-    let padded = format!("{digits:0>width$}", width = decimals + 1);
-    let (whole, fraction) = padded.split_at(padded.len() - decimals);
-    let fraction = fraction.trim_end_matches('0');
-    if fraction.is_empty() {
-        whole.to_owned()
-    } else {
-        format!("{whole}.{fraction}")
     }
 }
 
@@ -1003,7 +997,7 @@ impl PaymentProvider for TempoProvider {
         {
             if let Some(reason) = policy_rejection(
                 self.currencies.as_deref(),
-                self.max_amount.map(|max| (max, self.max_amount_decimals)),
+                self.max_amount,
                 self.max_atomic_amount,
                 &request.currency,
                 &request.amount,
@@ -1935,8 +1929,11 @@ mod tests {
         TempoProvider::new(alloy::signers::local::PrivateKeySigner::random(), rpc_url).unwrap()
     }
 
+    /// The deprecated string form parses to the same typed cap, tolerating
+    /// trailing fractional zeros and never rounding.
     #[test]
-    fn test_max_amount_rejects_excess_fractional_digits() {
+    #[allow(deprecated)]
+    fn test_with_max_amount_shim_matches_typed_cap() {
         let provider = policy_provider("https://rpc.example.com");
         assert!(matches!(
             provider.clone().with_max_amount("1.0000001", 6),
@@ -1945,7 +1942,7 @@ mod tests {
         let provider = provider.with_max_amount("1.500000000", 6).unwrap();
         assert_eq!(
             provider.max_amount,
-            Some(alloy::primitives::U256::from(1_500_000u64))
+            Some(crate::Amount::parse_units("1.5", 6).unwrap())
         );
     }
 
@@ -1954,8 +1951,7 @@ mod tests {
         let challenge = policy_challenge("a", "1", POLICY_CURRENCY);
         for provider in [
             policy_provider("https://rpc.example.com")
-                .with_max_amount("1", 6)
-                .unwrap(),
+                .with_max_charge(crate::Amount::parse_units("1", 6).unwrap()),
             policy_provider("https://rpc.example.com")
                 .with_max_atomic_amount(alloy::primitives::U256::from(1u64)),
         ] {
@@ -1977,8 +1973,7 @@ mod tests {
 
         let provider = policy_provider("https://rpc.example.com")
             .with_currencies([OUSD, USDC])
-            .with_max_amount("0.01", 6)
-            .unwrap();
+            .with_max_charge(crate::Amount::parse_units("0.01", 6).unwrap());
         assert_eq!(
             provider
                 .rejection_reason(&policy_challenge("other", "1", PATH_USD))
@@ -2067,16 +2062,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_units_drops_trailing_zeros() {
-        use alloy::primitives::U256;
-        assert_eq!(format_units(U256::from(10_000u64), 6), "0.01");
-        assert_eq!(format_units(U256::from(1_500_000u64), 6), "1.5");
-        assert_eq!(format_units(U256::from(2_000_000u64), 6), "2");
-        assert_eq!(format_units(U256::from(7u64), 0), "7");
-        assert_eq!(format_units(U256::ZERO, 6), "0");
-    }
-
-    #[test]
     fn test_select_challenge_skips_malformed_amounts() {
         let provider = policy_provider("https://rpc.example.com")
             .with_currencies([POLICY_CURRENCY])
@@ -2101,8 +2086,7 @@ mod tests {
     fn test_select_challenge_skips_disallowed_and_over_cap_offers() {
         let provider = policy_provider("https://rpc.example.com")
             .with_currencies(["0x20C0000000000000000000000000000000000000"])
-            .with_max_amount("0.0001", 6)
-            .unwrap();
+            .with_max_charge(crate::Amount::parse_units("0.0001", 6).unwrap());
         let other = policy_challenge("other", "1", OTHER_CURRENCY);
         let over = policy_challenge("over", "101", POLICY_CURRENCY);
         let exact = policy_challenge("exact", "100", POLICY_CURRENCY);
@@ -2147,8 +2131,7 @@ mod tests {
         let (rpc_url, _) = chain_id_rpc(MODERATO_CHAIN_ID).await;
         let provider = policy_provider(&rpc_url)
             .with_currencies([POLICY_CURRENCY])
-            .with_max_amount("0.0001", 6)
-            .unwrap();
+            .with_max_charge(crate::Amount::parse_units("0.0001", 6).unwrap());
         provider
             .pay(&sponsored_challenge(Some(MODERATO_CHAIN_ID)))
             .await

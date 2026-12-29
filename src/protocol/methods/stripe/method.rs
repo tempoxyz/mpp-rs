@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::protocol::core::{PaymentCredential, Receipt};
+use crate::protocol::core::{Amount, PaymentCredential, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ChargeMethod as ChargeMethodTrait, VerificationError};
 use crate::store::{AtomicStore, AtomicStoreExt, Change, MemoryStore, PutOptions};
@@ -90,9 +90,10 @@ impl PaymentIntentResponse {
         let amount = self
             .amount
             .as_u64()
-            .or_else(|| self.amount.as_str()?.parse().ok());
+            .map(Amount::from)
+            .or_else(|| Amount::parse_atomic(self.amount.as_str()?).ok());
         amount.is_some()
-            && request.amount.trim().parse::<u64>().ok() == amount
+            && Amount::parse_atomic(request.amount.trim()).ok() == amount
             && self
                 .currency
                 .as_str()
@@ -1241,9 +1242,12 @@ impl ChargeMethod {
         amount: &str,
         settlement: &ConnectSettlement,
     ) -> Result<(), VerificationError> {
-        let payment_amount: u64 = amount
-            .parse()
-            .map_err(|_| VerificationError::new("Stripe amount must be a non-negative integer."))?;
+        let payment_amount = Amount::parse_atomic(amount)
+            .ok()
+            .and_then(|amount| amount.to_u64())
+            .ok_or_else(|| {
+                VerificationError::new("Stripe amount must be a non-negative integer.")
+            })?;
         let non_empty = |value: Option<&str>, name: &str| match value {
             Some("") => Err(VerificationError::new(format!(
                 "Stripe Connect {name} must be non-empty."
