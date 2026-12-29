@@ -45,6 +45,11 @@ mod fetch;
 pub(crate) mod flow;
 #[cfg(feature = "forward-proxy")]
 mod forward_proxy;
+// The pure transition table behind every client payment flow. Public for the
+// WebSocket transport crate; not a stable API.
+#[cfg(feature = "client")]
+#[doc(hidden)]
+pub mod payment_lifecycle;
 #[cfg(feature = "client")]
 mod receipt;
 #[cfg(feature = "client")]
