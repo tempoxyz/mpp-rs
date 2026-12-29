@@ -274,6 +274,12 @@ pub enum PaymentAnswer {
     /// Payment required (HTTP 402): the client may pay a new Challenge it
     /// offers, or resend the same Credential when it offers the same Challenge.
     PaymentRequired,
+    /// Payment required with an `invalid-challenge` problem. Answering a
+    /// Credential, it can mean the payment already settled, such as a
+    /// Credential redeemed before, so the client neither pays a Challenge it
+    /// offers nor resends the Credential. Answering a call without one, it is
+    /// treated as [`PaymentRequired`](Self::PaymentRequired).
+    InvalidChallenge,
     /// A server failure (HTTP 5xx) or `payment-outcome-unknown`: the payment
     /// may have settled, so the answer is final, and the payment is neither
     /// rolled back nor made again.
@@ -289,7 +295,8 @@ pub enum PaymentAnswer {
 /// server error. Otherwise
 /// [`PAYMENT_REQUIRED_CODE`] is payment required, and so is
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] when its `data.httpStatus` is 402 or
-/// absent. Anything else is a rejection.
+/// absent; either is [`PaymentAnswer::InvalidChallenge`] when its problem is
+/// `invalid-challenge`. Anything else is a rejection.
 pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
     let code = error.get("code").and_then(serde_json::Value::as_i64);
     let data = error.get("data");
@@ -299,14 +306,15 @@ pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
         || (code == Some(PAYMENT_VERIFICATION_FAILED_CODE.into())
             && data.is_none_or(asks_for_payment))
     {
-        PaymentAnswer::PaymentRequired
+        data.map_or(PaymentAnswer::PaymentRequired, payment_required_answer)
     } else {
         PaymentAnswer::Rejected
     }
 }
 
 /// Classifies a tool result's payment requirement like
-/// [`error_payment_answer`]: payment required when its `httpStatus` is 402 or
+/// [`error_payment_answer`]: payment required (or
+/// [`PaymentAnswer::InvalidChallenge`]) when its `httpStatus` is 402 or
 /// absent, a server error when it is 500 or more or the problem is
 /// `internal-payment-error` or `payment-outcome-unknown`, and a rejection
 /// otherwise.
@@ -318,7 +326,7 @@ pub fn result_payment_answer(meta: &serde_json::Value) -> Option<PaymentAnswer> 
     Some(if is_server_failure(data) {
         PaymentAnswer::ServerError
     } else if asks_for_payment(data) {
-        PaymentAnswer::PaymentRequired
+        payment_required_answer(data)
     } else {
         PaymentAnswer::Rejected
     })
@@ -330,6 +338,25 @@ fn asks_for_payment(data: &serde_json::Value) -> bool {
         None | Some(serde_json::Value::Null) => true,
         Some(status) => status.as_u64() == Some(402),
     }
+}
+
+/// The answer of a payload that asks for payment, by its problem.
+fn payment_required_answer(data: &serde_json::Value) -> PaymentAnswer {
+    if core_problem(data) == Some("invalid-challenge") {
+        PaymentAnswer::InvalidChallenge
+    } else {
+        PaymentAnswer::PaymentRequired
+    }
+}
+
+/// The name of the core problem a payment-required payload carries, such as
+/// `invalid-challenge`.
+fn core_problem(data: &serde_json::Value) -> Option<&str> {
+    data.get("problem")?
+        .get("type")?
+        .as_str()?
+        .strip_prefix(crate::error::CORE_PROBLEM_TYPE_BASE)?
+        .strip_prefix('/')
 }
 
 /// Whether a payment-required payload reports a server failure, or a payment
@@ -1042,6 +1069,12 @@ mod tests {
                 PaymentErrorDetails::core("payment-outcome-unknown").with_status(402),
                 ServerError,
                 ServerError,
+            ),
+            // The payment may have settled before: a replay answers so too.
+            (
+                PaymentErrorDetails::core("invalid-challenge"),
+                InvalidChallenge,
+                InvalidChallenge,
             ),
             // -32602 never asks for payment; a result has no code, and its
             // absent status asks for payment.

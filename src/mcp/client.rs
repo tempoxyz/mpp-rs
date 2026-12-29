@@ -17,7 +17,7 @@ use crate::{
         challenge_selection::{
             expired_payment_error, select_supported_challenge, ChallengeSelectionError,
         },
-        payment_lifecycle::{Event, PaymentLifecycle, Reason},
+        payment_lifecycle::{Event, PaymentLifecycle, ProblemKind, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
     MppError, PaymentChallenge, PaymentCredential, Receipt,
@@ -85,11 +85,13 @@ pub trait ToolCaller: Send + Sync {
     /// [`error_payment_answer`](super::error_payment_answer) of its error
     /// object when it carries payment challenges.
     ///
-    /// Only [`PaymentAnswer::PaymentRequired`] starts a payment round. After
-    /// a paid call, [`PaymentAnswer::ServerError`] ends the call without
-    /// rolling the payment back, as the HTTP client treats a 5xx response,
-    /// since the payment may have settled. Defaults to payment required
-    /// whenever the error carries challenges.
+    /// Only [`PaymentAnswer::PaymentRequired`] starts a payment round, or
+    /// [`PaymentAnswer::InvalidChallenge`] before a Credential was sent. After
+    /// a paid call, `InvalidChallenge` and [`PaymentAnswer::ServerError`] end
+    /// the call without rolling the payment back, as the HTTP client treats a
+    /// 5xx response, since the payment may have settled. Defaults to payment
+    /// required whenever the error carries challenges, which cannot tell
+    /// `InvalidChallenge` apart: override it to report the error's problem.
     fn payment_answer_from_error(&self, error: &Self::Error) -> Option<PaymentAnswer> {
         self.payment_challenges_from_error(error)
             .map(|_| PaymentAnswer::PaymentRequired)
@@ -484,14 +486,23 @@ where
     /// without a challenge the provider can pay, or a refused Credential whose
     /// payment already settled ends the call with the server's answer. A server
     /// failure may have settled the payment, so it is neither rolled back nor
-    /// committed.
+    /// committed. So may a payment whose Credential is answered with
+    /// `invalid-challenge`: whatever Challenge comes with it, the call pays
+    /// nothing more and fails with [`MppError::UnknownPaymentOutcome`] naming
+    /// the paid Challenge, or [`MppError::PaymentOutcomeUnknown`] when the
+    /// Credential's payment was already on chain. A session Credential ends the
+    /// call as for a new challenge.
     pub async fn call_tool(
         &self,
         params: C::Params,
     ) -> Result<C::Output, McpClientError<C::Error>> {
         let mut response = self.caller.call_tool(params.clone()).await;
+        let mut answer = self.payment_answer(&response);
         // Only a payment requirement (HTTP 402) starts a payment round.
-        if self.payment_answer(&response) != Some(PaymentAnswer::PaymentRequired) {
+        if !matches!(
+            answer,
+            Some(PaymentAnswer::PaymentRequired | PaymentAnswer::InvalidChallenge)
+        ) {
             return response.map_err(McpClientError::Transport);
         }
         // Decides which Challenge may be paid and when a Credential may be
@@ -501,21 +512,32 @@ where
         // The last credential sent, answered by another payment requirement.
         let mut previous: Option<PendingPayment<P>> = None;
         loop {
-            let round = lifecycle
+            let invalid = answer == Some(PaymentAnswer::InvalidChallenge);
+            let ended = lifecycle
                 .dispatch(Event::Challenge {
-                    problem: None,
+                    problem: invalid.then_some(ProblemKind::InvalidChallenge),
                     broadcast: false,
                 })
-                .map_err(MppError::from)?;
-            // A payment requirement after the last round is final.
-            if round.reason == Some(Reason::Exhausted) {
-                break;
-            }
+                .map_err(MppError::from)?
+                .reason;
             let challenges = match &response {
                 Ok(output) => self.caller.payment_challenges_from_output(output),
                 Err(error) => self.caller.payment_challenges_from_error(error),
             }
             .unwrap_or_default();
+            // invalid-challenge answering a Credential, on the last round too,
+            // can mean its payment settled: as mppx does, nothing more is paid.
+            if let Some(previous) = previous.take_if(|_| invalid) {
+                if previous.challenge().intent.as_str() == "session" {
+                    end_session(previous, &challenges).await?;
+                    return response.map_err(McpClientError::Transport);
+                }
+                return Err(unknown_outcome(&previous).into());
+            }
+            // A payment requirement after the last round is final.
+            if ended == Some(Reason::Exhausted) {
+                break;
+            }
             let selected = match self.payment.select(&challenges) {
                 Ok(selected) => selected,
                 Err(error) => {
@@ -546,41 +568,18 @@ where
                 // as in the HTTP client: paying it would authorize another
                 // voucher increment for the same call.
                 Some(previous) if previous.challenge().intent.as_str() == "session" => {
-                    if crate::client::flow::opens_session(previous.credential()) {
-                        // A channel open the server did not acknowledge is
-                        // left pending, as in the HTTP client: the server can
-                        // still submit it, so stop for the caller to
-                        // reconcile it.
-                        if !crate::client::flow::acknowledges_open(
-                            &challenges,
-                            previous.credential(),
-                        ) {
-                            return Err(MppError::SessionPaymentOutcomeUnknown {
-                                context: "the server did not acknowledge the channel open".into(),
-                            }
-                            .into());
-                        }
-                        previous.commit().await?;
-                    } else {
-                        previous.rollback().await?;
-                    }
+                    end_session(previous, &challenges).await?;
                     return response.map_err(McpClientError::Transport);
                 }
                 Some(previous) => {
                     // A refused hash or Zone credential's payment is already
                     // on chain: paying a new challenge would pay twice, so, as
                     // mppx does, hand back its transaction hash to reconcile.
-                    let settled = crate::client::flow::already_settled(previous.credential());
-                    let transaction_hash = previous
-                        .credential()
-                        .payload
-                        .get("hash")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_owned();
+                    let settled = crate::client::flow::already_settled(previous.credential())
+                        .then(|| unknown_outcome(&previous));
                     previous.rollback().await?;
-                    if settled {
-                        return Err(MppError::PaymentOutcomeUnknown { transaction_hash }.into());
+                    if let Some(error) = settled {
+                        return Err(error.into());
                     }
                     let management = McpManagement::new(&self.caller, params.clone());
                     let pending = self
@@ -625,7 +624,8 @@ where
                     return response.map_err(McpClientError::Transport);
                 }
             }
-            match self.payment_answer(&response) {
+            answer = self.payment_answer(&response);
+            match answer {
                 None => {
                     return match response {
                         Ok(output) => {
@@ -651,7 +651,9 @@ where
                     pending.rollback().await?;
                     return response.map_err(McpClientError::Transport);
                 }
-                Some(PaymentAnswer::PaymentRequired) => previous = Some(pending),
+                Some(PaymentAnswer::PaymentRequired | PaymentAnswer::InvalidChallenge) => {
+                    previous = Some(pending)
+                }
             }
         }
         // The payment requirement answering the last round is final.
@@ -675,6 +677,45 @@ fn select_event(challenge: &PaymentChallenge, resendable: bool) -> Event {
         key: resendable.then(|| challenge.id.clone()),
         expires: challenge.expires.clone(),
         now: OffsetDateTime::now_utc(),
+    }
+}
+
+/// Settles a session Credential the server answered with another payment
+/// requirement, as the HTTP client does. A channel open the server did not
+/// acknowledge is left pending: the server can still submit it, so this fails
+/// for the caller to reconcile it.
+async fn end_session<P: PaymentProvider>(
+    previous: PendingPayment<P>,
+    challenges: &[PaymentChallenge],
+) -> Result<(), MppError> {
+    if !crate::client::flow::opens_session(previous.credential()) {
+        return previous.rollback().await;
+    }
+    if !crate::client::flow::acknowledges_open(challenges, previous.credential()) {
+        return Err(MppError::SessionPaymentOutcomeUnknown {
+            context: "the server did not acknowledge the channel open".into(),
+        });
+    }
+    previous.commit().await
+}
+
+/// The error for a payment that may have settled, naming what reconciles it:
+/// the transaction hash of a payment already on chain, or else the Challenge
+/// the Credential paid.
+fn unknown_outcome<P: PaymentProvider>(pending: &PendingPayment<P>) -> MppError {
+    let credential = pending.credential();
+    if crate::client::flow::already_settled(credential) {
+        return MppError::PaymentOutcomeUnknown {
+            transaction_hash: credential
+                .payload
+                .get("hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        };
+    }
+    MppError::UnknownPaymentOutcome {
+        reference: Some(pending.challenge().id.clone()),
     }
 }
 
@@ -836,7 +877,8 @@ mod tests {
     struct TestError {
         challenges: Option<Vec<PaymentChallenge>>,
         definitive: bool,
-        server_error: bool,
+        /// How the error answers a paid call: by its challenges when `None`.
+        answer: Option<PaymentAnswer>,
         message: &'static str,
     }
 
@@ -909,13 +951,12 @@ mod tests {
         }
 
         fn payment_answer_from_error(&self, error: &Self::Error) -> Option<PaymentAnswer> {
-            if error.server_error {
-                return Some(PaymentAnswer::ServerError);
-            }
-            error
-                .challenges
-                .as_ref()
-                .map(|_| PaymentAnswer::PaymentRequired)
+            error.answer.or_else(|| {
+                error
+                    .challenges
+                    .as_ref()
+                    .map(|_| PaymentAnswer::PaymentRequired)
+            })
         }
 
         fn payment_answer_from_output(&self, output: &Self::Output) -> Option<PaymentAnswer> {
@@ -954,7 +995,7 @@ mod tests {
         TestError {
             challenges: Some(vec![challenge()]),
             definitive,
-            server_error: false,
+            answer: None,
             message: "payment required",
         }
     }
@@ -963,7 +1004,7 @@ mod tests {
         TestError {
             challenges: None,
             definitive,
-            server_error: false,
+            answer: None,
             message: "tool failed",
         }
     }
@@ -1863,7 +1904,7 @@ mod tests {
             TestError {
                 challenges: Some(challenges),
                 definitive: true,
-                server_error: false,
+                answer: None,
                 message: "credit_insufficient",
             }
         }
@@ -2239,12 +2280,172 @@ mod tests {
             }
         }
 
+        fn invalid_challenge() -> PaymentErrorDetails {
+            PaymentErrorDetails::core("invalid-challenge").with_status(402)
+        }
+
+        /// `invalid_challenge` offering `offer`, in a tool result and in a
+        /// JSON-RPC error.
+        fn invalid_challenge_answers(offer: &PaymentChallenge) -> [Result<Value, TestError>; 2] {
+            let error = crate::mcp::payment_required_error_with_problem(offer, invalid_challenge());
+            let answer = crate::mcp::error_payment_answer(&serde_json::to_value(error).unwrap());
+            [
+                Ok(problem_result(
+                    std::slice::from_ref(offer),
+                    invalid_challenge(),
+                )),
+                Err(TestError {
+                    answer: Some(answer),
+                    ..required(vec![offer.clone()])
+                }),
+            ]
+        }
+
+        /// invalid-challenge answering a paid call can mean that payment
+        /// settled: neither the Challenge it offers is paid nor the
+        /// Credential resent, and the error names the paid Challenge.
+        #[tokio::test]
+        async fn invalid_challenge_after_payment_is_not_paid_again() {
+            for offer in [charge("charge-2", "10000"), charge("charge-1", "10000")] {
+                for refusal in invalid_challenge_answers(&offer) {
+                    let (client, caller, provider) = paying_client([
+                        Err(required(vec![charge("charge-1", "10000")])),
+                        refusal,
+                        Ok(json!({"content": "paid twice"})),
+                    ]);
+
+                    let error = client.call_tool(params()).await.unwrap_err();
+
+                    assert!(
+                        matches!(
+                            &error,
+                            McpClientError::Payment(MppError::UnknownPaymentOutcome {
+                                reference: Some(id)
+                            }) if id == "charge-1"
+                        ),
+                        "{error:?}"
+                    );
+                    assert_eq!(provider.paid(), ["charge-1"]);
+                    assert_eq!(sent_credentials(&caller).len(), 1);
+                    assert_eq!(caller.calls.lock().unwrap().len(), 2);
+                    // It may have settled: neither committed nor rolled back.
+                    assert_eq!(provider.commits.load(Ordering::SeqCst), 0);
+                    assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 0);
+                    assert_eq!(provider.abandons.load(Ordering::SeqCst), 1);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn invalid_challenge_on_the_last_round_reports_the_payment() {
+            let refusals = (1..=DEFAULT_MAX_PAYMENT_RETRIES)
+                .map(|n| Err(required(vec![charge(&format!("charge-{n}"), "100")])));
+            let [last, _] = invalid_challenge_answers(&charge("charge-9", "100"));
+            let (client, caller, provider) = paying_client(refusals.chain(std::iter::once(last)));
+
+            let error = client.call_tool(params()).await.unwrap_err();
+
+            let last_paid = format!("charge-{DEFAULT_MAX_PAYMENT_RETRIES}");
+            assert!(
+                matches!(
+                    &error,
+                    McpClientError::Payment(MppError::UnknownPaymentOutcome {
+                        reference: Some(id)
+                    }) if *id == last_paid
+                ),
+                "{error:?}"
+            );
+            assert_eq!(provider.paid().len(), DEFAULT_MAX_PAYMENT_RETRIES);
+            assert_eq!(
+                caller.calls.lock().unwrap().len(),
+                DEFAULT_MAX_PAYMENT_RETRIES + 1
+            );
+            assert_eq!(provider.abandons.load(Ordering::SeqCst), 1);
+        }
+
+        /// Nothing was sent yet, so there is no payment to reconcile.
+        #[tokio::test]
+        async fn invalid_challenge_before_any_payment_is_paid() {
+            for refusal in invalid_challenge_answers(&charge("charge-1", "10000")) {
+                let (client, _, provider) =
+                    paying_client([refusal, Ok(json!({"content": "paid"}))]);
+
+                let result = client.call_tool(params()).await.unwrap();
+
+                assert_eq!(result["content"], "paid");
+                assert_eq!(provider.paid(), ["charge-1"]);
+                assert_eq!(provider.commits.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn invalid_challenge_after_a_push_payment_reports_its_transaction() {
+            let [refusal, _] = invalid_challenge_answers(&charge("charge-2", "10000"));
+            let caller = TestCaller::new([Err(payment_error(true)), refusal]);
+            // Pays with a hash Credential.
+            let provider = TestProvider::new();
+            let client = McpClient::new(caller, provider.clone(), context());
+
+            let error = client.call_tool(params()).await.unwrap_err();
+
+            assert!(
+                matches!(
+                    &error,
+                    McpClientError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash })
+                        if transaction_hash == "test-proof"
+                ),
+                "{error:?}"
+            );
+            assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn invalid_challenge_ends_a_session_call_without_resending() {
+            let session = PaymentChallenge::new(
+                "session-1",
+                REALM,
+                "tempo",
+                "session",
+                Base64UrlJson::from_value(&json!({"amount": "1"})).unwrap(),
+            );
+            for opens in [false, true] {
+                // The same Challenge again, which is otherwise resent.
+                let [refusal, _] = invalid_challenge_answers(&session);
+                let caller = TestCaller::new([Err(required(vec![session.clone()])), refusal]);
+                let provider = TestProvider {
+                    opens,
+                    ..TestProvider::new()
+                };
+                let client = McpClient::new(caller.clone(), provider.clone(), context());
+
+                let result = client.call_tool(params()).await;
+
+                // An open the answer does not acknowledge is kept to reconcile.
+                assert_eq!(
+                    matches!(
+                        result,
+                        Err(McpClientError::Payment(
+                            MppError::SessionPaymentOutcomeUnknown { .. }
+                        ))
+                    ),
+                    opens
+                );
+                assert_eq!(result.is_ok(), !opens);
+                assert_eq!(caller.calls.lock().unwrap().len(), 2);
+                assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    provider.lifecycle.rollbacks.load(Ordering::SeqCst),
+                    usize::from(!opens)
+                );
+            }
+        }
+
         #[tokio::test]
         async fn server_error_after_payment_is_raised_without_paying_again() {
             let server_error = TestError {
                 challenges: Some(vec![charge("charge-2", "10000")]),
                 definitive: true,
-                server_error: true,
+                answer: Some(PaymentAnswer::ServerError),
                 message: "internal-payment-error",
             };
             let (client, caller, provider) = paying_client([
