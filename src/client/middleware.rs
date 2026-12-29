@@ -41,8 +41,8 @@ use crate::client::DEFAULT_MAX_PAYMENT_RETRIES;
 ///     .with(PaymentMiddleware::new(provider))
 ///     .build();
 ///
-/// // Explicitly authorize payment for this request
-/// let resp = client.get("https://api.example.com/paid").header("Accept-Payment", "tempo/charge").send().await?;
+/// // The provider advertises `tempo/charge`; a request `Accept-Payment` header overrides it.
+/// let resp = client.get("https://api.example.com/paid").send().await?;
 /// ```
 pub struct PaymentMiddleware<P> {
     provider: P,
@@ -56,7 +56,8 @@ pub struct PaymentMiddleware<P> {
 
 impl<P> PaymentMiddleware<P> {
     /// Create middleware with the given provider. Defaults to
-    /// [`AcceptPaymentPolicy::Explicit`].
+    /// [`AcceptPaymentPolicy::Always`]: the provider's `Accept-Payment`
+    /// preferences are sent on requests that set none.
     pub fn new(provider: P) -> Self {
         Self {
             provider,
@@ -100,8 +101,8 @@ impl<P> PaymentMiddleware<P> {
         self
     }
 
-    /// Explicitly permit provider preferences for matching URLs, or require
-    /// request-level preferences. `Disabled` prevents payment regardless of headers.
+    /// Permit provider preferences only for matching URLs, or require
+    /// request-level preferences with [`AcceptPaymentPolicy::Explicit`]. `Disabled` prevents payment regardless of headers.
     pub fn with_accept_payment_policy(mut self, policy: AcceptPaymentPolicy) -> Self {
         self.accept_payment_policy = policy;
         self
