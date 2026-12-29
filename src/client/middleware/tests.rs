@@ -1186,10 +1186,42 @@ mod integration {
     }
 
     #[tokio::test]
-    async fn test_policy_default_requires_explicit_preference() {
+    async fn test_policy_default_advertises_provider_methods() {
         let (base_url, captured) = spawn_header_capture().await;
         let client = ClientBuilder::new(reqwest::Client::new())
             .with(PaymentMiddleware::new(AdvertisingProvider))
+            .build();
+        client
+            .get(format!("{}/probe", base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(captured.lock().unwrap().as_deref(), Some("tempo/charge"));
+    }
+
+    #[tokio::test]
+    async fn test_default_policy_keeps_caller_header() {
+        let (base_url, captured) = spawn_header_capture().await;
+        let client = ClientBuilder::new(reqwest::Client::new())
+            .with(PaymentMiddleware::new(AdvertisingProvider))
+            .build();
+        client
+            .get(format!("{}/probe", base_url))
+            .header("Accept-Payment", "stripe/charge")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(captured.lock().unwrap().as_deref(), Some("stripe/charge"));
+    }
+
+    #[tokio::test]
+    async fn test_policy_explicit_requires_request_preference() {
+        let (base_url, captured) = spawn_header_capture().await;
+        let client = ClientBuilder::new(reqwest::Client::new())
+            .with(
+                PaymentMiddleware::new(AdvertisingProvider)
+                    .with_accept_payment_policy(AcceptPaymentPolicy::Explicit),
+            )
             .build();
         client
             .get(format!("{}/probe", base_url))

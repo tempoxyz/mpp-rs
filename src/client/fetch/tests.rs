@@ -2042,14 +2042,69 @@ mod integration {
     }
 
     #[tokio::test]
-    async fn test_send_with_payment_default_requires_explicit_preference() {
+    async fn test_send_with_payment_default_advertises_provider_methods() {
         let (base_url, captured) = spawn_header_capture().await;
         reqwest::Client::new()
             .get(format!("{}/probe", base_url))
             .send_with_payment(&AdvertisingProvider)
             .await
             .unwrap();
+        assert_eq!(captured.lock().unwrap().as_deref(), Some("tempo/charge"));
+    }
+
+    #[tokio::test]
+    async fn test_send_with_payment_max_retries_default_advertises_provider_methods() {
+        let (base_url, captured) = spawn_header_capture().await;
+        reqwest::Client::new()
+            .get(format!("{}/probe", base_url))
+            .send_with_payment_max_retries(&AdvertisingProvider, 1)
+            .await
+            .unwrap();
+        assert_eq!(captured.lock().unwrap().as_deref(), Some("tempo/charge"));
+    }
+
+    #[tokio::test]
+    async fn test_send_with_payment_policy_explicit_requires_request_preference() {
+        let (base_url, captured) = spawn_header_capture().await;
+        reqwest::Client::new()
+            .get(format!("{}/probe", base_url))
+            .send_with_payment_policy(&AdvertisingProvider, &AcceptPaymentPolicy::Explicit)
+            .await
+            .unwrap();
         assert_eq!(captured.lock().unwrap().as_deref(), None);
+    }
+
+    #[tokio::test]
+    async fn test_send_with_payment_default_pays_without_request_header() {
+        let header = challenge_header("t1", "tempo", "charge");
+        let app = Router::new().route(
+            "/paid",
+            get(move |req: axum::http::Request<axum::body::Body>| {
+                let header = header.clone();
+                async move {
+                    if req.headers().contains_key("authorization") {
+                        (AxumStatusCode::OK, "ok").into_response()
+                    } else {
+                        (
+                            AxumStatusCode::PAYMENT_REQUIRED,
+                            [(WWW_AUTH_NAME, header)],
+                            "pay",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let base_url = spawn_server(app).await;
+        let provider =
+            SelectiveProvider::new(vec![("tempo", "charge")]).advertising("tempo/charge");
+        let resp = reqwest::Client::new()
+            .get(format!("{}/paid", base_url))
+            .send_with_payment(&provider)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(provider.call_count(), 1);
     }
 
     #[tokio::test]

@@ -41,7 +41,7 @@ A bare `cargo test` builds only the default features and skips most of the suite
 - Compare HMACs and Challenge IDs with `constant_time_eq`, never `==` or `!=`; the `no-hmac-equality-compare` ast-grep rule enforces it.
 - Match mppx's names, defaults and errors. Behavior ported from mppx says so in the changelog (for example "as mppx does").
 - Every client payment flow (`flow.rs`, the MCP client, the Alloy WebSocket transport) signs a Credential only after a `payment_lifecycle` `Create` event is allowed and sends one only after `Send` is. Change the table together with mppx's `PaymentLifecycle.ts`, and add its row to `payment_lifecycle/tests.rs`.
-- Payment helpers pay only when a request authorizes it (`AcceptPaymentPolicy::Explicit` by default) and verification takes the route's amount; keep both when changing client or server flows.
+- Payment helpers send the provider's `Accept-Payment` preferences when a request sets none (`AcceptPaymentPolicy::Always` by default, as mppx does) and a request's own header wins; `Explicit` and `Disabled` stay available. Verification takes the route's amount; keep both when changing client or server flows.
 - Every user-visible change needs a changelog fragment in `.changelog/<random-name>.md` (`changelogs add`, or the suggestion the Changelog workflow comments on the pull request):
 
   ```markdown
