@@ -21,7 +21,7 @@ use crate::{
         payment_lifecycle::{Event, PaymentLifecycle, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
-    protocol::core::constant_time_eq,
+    protocol::core::challenge::constant_time_eq,
     MppError, PaymentChallenge, PaymentCredential, Receipt,
 };
 
@@ -519,22 +519,21 @@ where
                 Err(error) => self.caller.payment_challenges_from_error(error),
             }
             .unwrap_or_default();
-            let selected = self.payment.select(&challenges);
             // The Challenge just answered, offered again with other terms, after
-            // the last round too: its Credential doesn't pay them, and the payer
-            // never accepted them.
-            if let Ok(Some(challenge)) = &selected {
-                if let Some(previous) =
-                    previous.take_if(|previous| changes_terms(previous.challenge(), challenge))
-                {
-                    return Err(reject_changed_terms(previous, &challenges).await.into());
-                }
+            // the last round or beside other offers too: its Credential doesn't
+            // pay them, and the payer never accepted them.
+            if let Some(previous) = previous.take_if(|previous| {
+                challenges
+                    .iter()
+                    .any(|offered| changes_terms(previous.challenge(), offered))
+            }) {
+                return Err(reject_changed_terms(previous, &challenges).await.into());
             }
             // A payment requirement after the last round is final.
             if exhausted {
                 break;
             }
-            let selected = match selected {
+            let selected = match self.payment.select(&challenges) {
                 Ok(selected) => selected,
                 Err(error) => {
                     // An expired or cross-realm Challenge ends the call, so a
@@ -705,18 +704,18 @@ async fn reject_changed_terms<P: PaymentProvider>(
     challenges: &[PaymentChallenge],
 ) -> MppError {
     let credential = previous.credential();
-    let error = if already_settled(credential) {
-        // Already on chain: hand back its transaction hash to reconcile.
+    if already_settled(credential) {
+        // Already on chain: hand back its transaction hash to reconcile, even
+        // when rolling back fails.
         let hash = credential.payload.get("hash").and_then(|v| v.as_str());
-        MppError::PaymentOutcomeUnknown {
-            transaction_hash: hash.unwrap_or_default().to_owned(),
-        }
-    } else {
-        MppError::invalid_challenge(
-            &previous.challenge().id,
-            "the server offered it again with different payment terms",
-        )
-    };
+        let transaction_hash = hash.unwrap_or_default().to_owned();
+        let _ = previous.rollback().await;
+        return MppError::PaymentOutcomeUnknown { transaction_hash };
+    }
+    let error = MppError::invalid_challenge(
+        &previous.challenge().id,
+        "the server offered it again with different payment terms",
+    );
     let settled = if !opens_session(credential) {
         previous.rollback().await
     } else if acknowledges_open(challenges, credential) {
@@ -2114,6 +2113,32 @@ mod tests {
             assert_eq!(provider.paid(), ["charge-1"]);
             assert_eq!(sent_credentials(&caller).len(), DEFAULT_MAX_PAYMENT_RETRIES);
             assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+        }
+
+        /// Another payable offer beside the changed one doesn't hide it.
+        #[tokio::test]
+        async fn other_terms_beside_a_new_challenge_stop() {
+            for offers in [
+                vec![charge("charge-1", "5"), charge("charge-2", "4")],
+                vec![charge("charge-2", "4"), charge("charge-1", "5")],
+            ] {
+                let (client, caller, provider) = paying_client([
+                    Err(required(vec![charge("charge-1", "4")])),
+                    Err(required(offers)),
+                ]);
+
+                let error = client.call_tool(params()).await.unwrap_err();
+
+                assert!(
+                    matches!(
+                        error,
+                        McpClientError::Payment(MppError::InvalidChallenge { .. })
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!(provider.paid(), ["charge-1"]);
+                assert_eq!(caller.calls.lock().unwrap().len(), 2);
+            }
         }
 
         #[tokio::test]
