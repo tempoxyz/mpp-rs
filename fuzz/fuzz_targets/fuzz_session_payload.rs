@@ -19,9 +19,6 @@ use mpp_fuzz::{has_reserved_key, json_eq};
 use serde::{de::DeserializeOwned, Serialize};
 
 fuzz_target!(|json: &str| {
-    if serde_json::from_str(json).is_ok_and(|value| has_reserved_key(&value)) {
-        return;
-    }
     roundtrip::<SessionCredentialPayload>(json);
     roundtrip::<TempoSessionMethodDetails>(json);
     roundtrip::<TempoMethodDetails>(json);
@@ -41,6 +38,10 @@ fn roundtrip<T: Serialize + DeserializeOwned>(json: &str) {
         return;
     };
     let first = serde_json::to_value(&value).expect("accepted value serializes");
+    // Only a key the type keeps can stop the value from reading back.
+    if has_reserved_key(&first) {
+        return;
+    }
     let again: T = serde_json::from_value(first.clone()).expect("serialized value deserializes");
     let second = serde_json::to_value(&again).expect("accepted value serializes");
     assert!(
