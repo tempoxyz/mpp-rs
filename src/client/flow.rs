@@ -34,8 +34,8 @@ use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
 use crate::protocol::core::challenge::constant_time_eq;
 use crate::protocol::core::headers::{parse_received_authorization, MAX_AUTHORIZATION_LEN};
 use crate::protocol::core::{
-    extract_payment_scheme, format_authorization, parse_payable_challenges, PaymentChallenge,
-    PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
+    extract_payment_scheme, format_authorization, members, parse_payable_challenges,
+    PaymentChallenge, PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER, PAYMENT_SCHEME,
 };
 
 /// Sends the requests of a payment flow.
@@ -1907,43 +1907,20 @@ fn attached_unreadable_credential(headers: &HeaderMap) -> bool {
 /// strings don't separate members, and no size limit applies, so a member
 /// too large to parse is still found.
 fn payment_schemes(value: &str) -> Vec<&str> {
-    let bytes = value.as_bytes();
-    let mut schemes = Vec::new();
-    let mut start = 0;
-    let mut quoted = false;
-    let mut i = 0;
-    while i <= bytes.len() {
-        let byte = bytes.get(i).copied();
-        if quoted {
-            match byte {
-                Some(b'\\') => i += 1,
-                Some(b'"') => quoted = false,
-                _ => {}
-            }
-        } else if byte == Some(b'"') {
-            quoted = true;
-        } else if byte.is_none() || byte == Some(b',') {
-            let member = value[start..i].trim();
+    members(value)
+        .filter_map(|(_, member)| {
+            let member = member.trim();
             // `Payment = value` is another scheme's auth-param, not a credential.
             let token = member
-                .get(..PAYMENT_SCHEME_NAME.len())
-                .filter(|scheme| scheme.eq_ignore_ascii_case(PAYMENT_SCHEME_NAME))
-                .map(|_| &member[PAYMENT_SCHEME_NAME.len()..]);
-            if let Some(token) = token {
-                let rest = token.trim_start();
-                if rest.len() < token.len() && !rest.is_empty() && !rest.starts_with('=') {
-                    schemes.push(member);
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    schemes
+                .get(..PAYMENT_SCHEME.len())
+                .filter(|scheme| scheme.eq_ignore_ascii_case(PAYMENT_SCHEME))
+                .map(|_| &member[PAYMENT_SCHEME.len()..])?;
+            let rest = token.trim_start();
+            (rest.len() < token.len() && !rest.is_empty() && !rest.starts_with('='))
+                .then_some(member)
+        })
+        .collect()
 }
-
-/// The authentication scheme of a Payment credential.
-const PAYMENT_SCHEME_NAME: &str = "Payment";
 
 /// Whether two Credentials serialize identically, so sending either is the
 /// same payment.

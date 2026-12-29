@@ -1,5 +1,7 @@
 //! Header stripping for proxied requests and responses.
 
+use crate::protocol::core::{challenge_scheme, members};
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -179,73 +181,21 @@ fn is_payment_authorization(value: &str) -> bool {
             .is_none_or(char::is_whitespace)
 }
 
-fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-}
-
 /// Remove Payment challenges from a `WWW-Authenticate` value, keeping the
 /// other challenges in order. Commas inside quoted strings do not split.
 fn remove_payment_challenges(value: &str) -> String {
-    let bytes = value.as_bytes();
     // Start offset of each challenge, and whether it is a Payment challenge.
-    let mut starts: Vec<(usize, bool)> = Vec::new();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    // Last non-whitespace byte before the current position.
-    let mut previous: Option<u8> = None;
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_quotes = false;
-            }
-            previous = Some(byte);
-            index += 1;
-            continue;
-        }
-        if byte == b'"' {
-            in_quotes = true;
-            previous = Some(byte);
-            index += 1;
-            continue;
-        }
-        if byte.is_ascii_whitespace() {
-            index += 1;
-            continue;
-        }
-        // A challenge starts at the beginning or after a comma with a token
-        // that is not followed by `=` (which would make it an auth-param).
-        if previous.is_none() || previous == Some(b',') {
-            let mut end = index;
-            while end < bytes.len() && is_tchar(bytes[end]) {
-                end += 1;
-            }
-            let delimited =
-                end == bytes.len() || bytes[end].is_ascii_whitespace() || bytes[end] == b',';
-            if end > index && delimited {
-                let mut next = end;
-                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                    next += 1;
-                }
-                if bytes.get(next) != Some(&b'=') {
-                    starts.push((index, value[index..end].eq_ignore_ascii_case("payment")));
-                    previous = Some(bytes[end - 1]);
-                    index = end;
-                    continue;
-                }
-            }
-        }
-        previous = Some(byte);
-        index += 1;
-    }
+    let mut members = members(value);
+    let starts: Vec<(usize, bool)> = members
+        .by_ref()
+        .filter_map(|(offset, member)| {
+            let (lead, scheme) = challenge_scheme(member)?;
+            Some((offset + lead, scheme.eq_ignore_ascii_case("payment")))
+        })
+        .collect();
     // A value that ends inside a quoted-string is malformed, and joined with
     // the next field line it could hide a challenge: drop it.
-    if in_quotes {
+    if members.unterminated() {
         return String::new();
     }
 
