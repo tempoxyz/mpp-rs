@@ -69,6 +69,8 @@ async fn main() {
     .rpc_url(&rpc_url)
     // The demo client is funded with pathUSD by the testnet faucet.
     .currencies([PATH_USD])
+    // Charges need a replay store: in-memory suits a single-instance demo.
+    .memory_store()
     // Keep the demo runnable out-of-the-box while honoring required secret key semantics.
     .secret_key(
         &std::env::var("MPP_SECRET_KEY")

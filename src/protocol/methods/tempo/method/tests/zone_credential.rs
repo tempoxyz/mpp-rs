@@ -1032,6 +1032,7 @@ fn test_zone_credential_grace_is_refused_with_a_relay() {
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
     let relay = || crate::protocol::methods::tempo::RelayConfig::new("test-api-key");
     let error = ChargeMethod::new(provider.clone())
+        .with_memory_store()
         .with_credential_grace(std::time::Duration::from_secs(60))
         .unwrap()
         .with_relay(relay())
@@ -1039,6 +1040,7 @@ fn test_zone_credential_grace_is_refused_with_a_relay() {
         .unwrap();
     assert!(error.to_string().contains("relay"), "{error}");
     let error = ChargeMethod::new(provider)
+        .with_memory_store()
         .with_relay(relay())
         .unwrap()
         .with_credential_grace(std::time::Duration::from_secs(60))
@@ -1053,6 +1055,7 @@ fn test_credential_grace_is_at_most_five_minutes() {
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
     let error = ChargeMethod::new(provider.clone())
+        .with_memory_store()
         .with_credential_grace(std::time::Duration::from_millis(300_001))
         .err()
         .unwrap();
@@ -1063,6 +1066,7 @@ fn test_credential_grace_is_at_most_five_minutes() {
         "{error}"
     );
     ChargeMethod::new(provider)
+        .with_memory_store()
         .with_credential_grace(zone::MAX_ZONE_CREDENTIAL_GRACE)
         .unwrap();
 }

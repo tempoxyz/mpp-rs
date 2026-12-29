@@ -181,7 +181,7 @@ async fn test_verify_rejects_disallowed_submission_mode_before_rpc() {
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_mocked_client(Asserter::new());
-        let method = ChargeMethod::new(provider);
+        let method = ChargeMethod::new(provider).with_memory_store();
         method.cached_chain_id.set(42431).unwrap();
 
         let error = method.broadcast(&credential, &request).await.unwrap_err();
@@ -256,7 +256,7 @@ async fn test_rpc_and_store_failures_are_internal_errors() {
             .connect_http("http://127.0.0.1:1".parse().unwrap());
 
     // The chain ID lookup hits an unreachable RPC.
-    let method = ChargeMethod::new(provider.clone());
+    let method = ChargeMethod::new(provider.clone()).with_memory_store();
     let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert_eq!(err.to_problem_details(None).status, 500, "{err}");
 
@@ -276,7 +276,7 @@ async fn test_local_validation_rejects_invalid_credentials_before_broadcast() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
 
     let zero_request = test_charge_request_with_amount("0");
@@ -380,7 +380,7 @@ fn test_charge_method_new_has_empty_chain_id_cache() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     assert!(
         method.cached_chain_id.get().is_none(),
         "cache should be empty on construction"
@@ -392,7 +392,7 @@ fn test_charge_method_clone_shares_chain_id_cache() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     // Pre-populate the cache
     method.cached_chain_id.set(42431).unwrap();
@@ -413,7 +413,7 @@ async fn test_cached_chain_id_survives_across_verify_calls() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     // First call will fail (can't reach RPC) but the cache should remain empty
     let request = test_charge_request_with_amount("0");

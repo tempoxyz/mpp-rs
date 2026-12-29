@@ -255,7 +255,7 @@ where
                 challenge.intent
             )));
         }
-        #[cfg(feature = "tempo")]
+        #[cfg(any(feature = "tempo", feature = "stripe"))]
         self.ensure_charge_store()?;
         // Verification compares the echoed opaque with the route's alone.
         if self.config.opaque.is_none() && challenge.opaque.is_some() {
@@ -422,9 +422,8 @@ where
         self.issue_challenge(challenge)
     }
 
-    /// Refuse a charge when [`Mpp::create()`] found the default in-memory
-    /// replay store in production or on a multi-instance platform.
-    #[cfg(feature = "tempo")]
+    /// Refuse a charge when [`Mpp::create()`] found no replay store configured.
+    #[cfg(any(feature = "tempo", feature = "stripe"))]
     fn ensure_charge_store(&self) -> Result<()> {
         match &self.config.charge_store_refusal {
             Some(refusal) => Err(crate::error::MppError::InvalidConfig(refusal.clone())),

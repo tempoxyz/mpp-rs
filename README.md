@@ -103,7 +103,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .chain_id(42431) // Tempo testnet (Moderato)
         .currencies([OUSD])
-        .rpc_url("https://rpc.moderato.tempo.xyz"),
+        .rpc_url("https://rpc.moderato.tempo.xyz")
+        // Charges need a replay store. In-memory is for development: production
+        // passes a store every instance shares with .store(...).
+        .memory_store(),
     )?;
 
     let app = Router::new()
@@ -126,9 +129,12 @@ Features: `tempo,server`. `charge` issues Challenges and `verify_charge` checks 
 ```rust
 use mpp::server::{Mpp, tempo, TempoConfig};
 
-let mpp = Mpp::create(tempo(TempoConfig {
-    recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
-}))?;
+let mpp = Mpp::create(
+    tempo(TempoConfig {
+        recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+    })
+    .memory_store(), // development; production shares a store with .store(...)
+)?;
 
 // No Authorization header: answer 402 with one WWW-Authenticate header per Challenge.
 let challenges = mpp.charge("1")?; // OUSD, then USDC.e on mainnet
@@ -138,6 +144,8 @@ let credential = mpp::parse_authorization(authorization_header)?;
 let receipt = mpp.verify_charge(&credential, "1").await?;
 ```
 
+Charges refuse to issue or verify until you choose where replay claims are kept: `.store(shared)` for a backend every instance shares, `.memory_store()` for development and tests, or `.without_store()` (Tempo) when something else rejects replays.
+
 ### Server (Stripe)
 
 Features: `stripe,server`.
@@ -145,13 +153,16 @@ Features: `stripe,server`.
 ```rust
 use mpp::server::{Mpp, stripe, StripeConfig};
 
-let mpp = Mpp::create_stripe(stripe(StripeConfig {
-    secret_key: "sk_test_...",
-    network_id: "internal",
-    payment_method_types: &["card"],
-    currency: "usd",
-    decimals: 2,
-}))?;
+let mpp = Mpp::create_stripe(
+    stripe(StripeConfig {
+        secret_key: "sk_test_...",
+        network_id: "internal",
+        payment_method_types: &["card"],
+        currency: "usd",
+        decimals: 2,
+    })
+    .memory_store(), // development; production shares a store with .store(...)
+)?;
 
 let challenge = mpp.stripe_charge("1")?;
 let receipt = mpp.stripe_verify_charge(&credential, "1").await?;

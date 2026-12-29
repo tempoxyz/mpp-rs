@@ -255,6 +255,7 @@ async fn start_server(
         tempo(TempoConfig {
             recipient: &format!("{:#x}", payee.address()),
         })
+        .memory_store()
         .rpc_url(rpc)
         .chain_id(chain_id)
         // Clients refuse session Challenges whose realm is not the request host.

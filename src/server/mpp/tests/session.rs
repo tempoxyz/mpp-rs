@@ -362,6 +362,7 @@ fn sponsoring_machine_token_mpp<S>(
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .chain_id(CHAIN_ID)
         .fee_payer(true)
         .fee_payer_signer(alloy::signers::local::PrivateKeySigner::random())

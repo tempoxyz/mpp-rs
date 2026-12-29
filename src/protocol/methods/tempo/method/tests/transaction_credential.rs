@@ -1,5 +1,14 @@
 use super::*;
 
+/// Claims a replay key for good, as the ledger does for a transaction hash.
+async fn claim_replay_key<S: crate::store::AtomicStore + ?Sized>(
+    store: &S,
+    key: &str,
+    owner: Option<&str>,
+) -> Result<bool, crate::store::StoreError> {
+    crate::store::try_claim(store, key, crate::store::ReplayLedger::NEVER, owner).await
+}
+
 #[tokio::test]
 async fn test_broadcast_rejects_unbound_memo_before_rpc() {
     use alloy::providers::mock::Asserter;
@@ -29,7 +38,7 @@ async fn test_broadcast_rejects_unbound_memo_before_rpc() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(Asserter::new());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let error = method
         .broadcast_transaction(
@@ -96,7 +105,9 @@ async fn test_fee_payer_rejects_unbound_memo_before_cosign_or_rpc() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(Asserter::new());
-    let method = ChargeMethod::new(provider).with_fee_payer(fee_payer_signer);
+    let method = ChargeMethod::new(provider)
+        .with_memory_store()
+        .with_fee_payer(fee_payer_signer);
 
     let error = method
         .broadcast_transaction(
@@ -197,7 +208,7 @@ async fn test_unsponsored_simulation_classifies_node_errors() {
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_mocked_client(asserter);
-        let method = ChargeMethod::new(provider);
+        let method = ChargeMethod::new(provider).with_memory_store();
         method.cached_chain_id.set(CHAIN_ID).unwrap();
 
         let error = ChargeMethodTrait::validate(&method, &credential, &request)
@@ -326,7 +337,7 @@ async fn test_validate_binds_transaction_credential_source_to_sender() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(CHAIN_ID).unwrap();
 
     let lowercase_source = format!("did:pkh:eip155:{CHAIN_ID}:{sender:#x}");
@@ -406,10 +417,12 @@ async fn test_verify_rejects_transaction_source_mismatch_before_cosign_or_rpc() 
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_mocked_client(Asserter::new());
-        let method = ChargeMethod::new(provider).with_fee_payer(AsyncOnlySigner {
-            inner: alloy::signers::local::PrivateKeySigner::random(),
-            calls: Arc::clone(&signer_calls),
-        });
+        let method = ChargeMethod::new(provider)
+            .with_memory_store()
+            .with_fee_payer(AsyncOnlySigner {
+                inner: alloy::signers::local::PrivateKeySigner::random(),
+                calls: Arc::clone(&signer_calls),
+            });
         method.cached_chain_id.set(CHAIN_ID).unwrap();
 
         let credential = transaction_credential(&request, &tx_bytes, Some(claimed_source.clone()));
@@ -464,7 +477,7 @@ async fn test_broadcast_rejects_challenge_expired_before_send() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter.clone());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let expires = rfc3339_from_now(-time::Duration::seconds(1));
 
     let error = method
@@ -589,7 +602,7 @@ async fn test_broadcast_returns_receipt_when_expiry_crosses_send() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_client(alloy::rpc::client::RpcClient::new(transport, true));
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let expires = rfc3339_from_now(expires_in);
 
     let hash = method
@@ -1227,11 +1240,9 @@ async fn test_own_broadcast_counted_by_hash_payment_fails_verification() {
             .await
             .unwrap();
         let hash_key = format!("mpp:charge:{tx_hash:#x}");
-        assert!(
-            super::super::claim_replay_key(store.as_ref(), &hash_key, None)
-                .await
-                .unwrap()
-        );
+        assert!(claim_replay_key(store.as_ref(), &hash_key, None)
+            .await
+            .unwrap());
         let (_, result, left) = broadcast_after_lookups(
             &tx_bytes,
             RecoveryLookup::Included,
@@ -1277,11 +1288,9 @@ async fn test_send_counted_by_hash_payment_meanwhile() {
     ] {
         let store = Arc::new(crate::store::MemoryStore::new());
         let hash_key = format!("mpp:charge:{tx_hash:#x}");
-        assert!(
-            super::super::claim_replay_key(store.as_ref(), &hash_key, None)
-                .await
-                .unwrap()
-        );
+        assert!(claim_replay_key(store.as_ref(), &hash_key, None)
+            .await
+            .unwrap());
         let (_, result, left) = broadcast_after_lookups(
             &tx_bytes,
             RecoveryLookup::Missing,
@@ -1330,9 +1339,7 @@ async fn test_simulation_of_transfer_counted_by_hash_payment() {
             keys.push(format!("mpp:charge:submission:{tx_hash:#x}"));
         }
         for key in keys {
-            assert!(super::super::claim_replay_key(store.as_ref(), &key, None)
-                .await
-                .unwrap());
+            assert!(claim_replay_key(store.as_ref(), &key, None).await.unwrap());
         }
         let asserter = Asserter::new();
         asserter.push_failure_msg("nonce too low");
@@ -1900,6 +1907,7 @@ impl SponsoredServerMemoCharge {
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_mocked_client(asserter.clone());
         let method = ChargeMethod::new(provider)
+            .with_memory_store()
             .with_fee_payer(self.fee_payer.clone())
             .with_fee_payer_fee_token(fee_token)
             .with_store(store.clone());

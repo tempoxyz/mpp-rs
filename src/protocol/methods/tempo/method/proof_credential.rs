@@ -13,7 +13,7 @@ use tempo_alloy::TempoNetwork;
 
 use crate::protocol::core::PaymentCredential;
 use crate::protocol::traits::VerificationError;
-use crate::store::{AtomicStore, AtomicStoreExt, Change};
+use crate::store::{AtomicStore, AtomicStoreExt, Change, Namespace, ReplayLedger};
 
 use super::super::configurable_account::{
     get_config_commitment, ConfigurableAccountSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURE_BYTES,
@@ -315,13 +315,9 @@ where
         }
     }
 
-    /// The configured proof store, else the default one, which only
-    /// HMAC-authenticated verification uses.
+    /// The store proof claims are recorded in, if replay protection is on.
     pub(super) fn active_proof_store(&self) -> Option<&Arc<dyn AtomicStore>> {
-        self.proof_store.as_ref().or(self
-            .authenticated_proof_store
-            .as_ref()
-            .filter(|_| self.authenticated_expiry))
+        self.proof_store.as_ref()
     }
 
     pub(super) async fn reserve_proof_credential(
@@ -332,7 +328,6 @@ where
             return Ok(());
         };
         self.ensure_proof_domain().await?;
-        let key = Self::proof_replay_key(credential);
         let claim_expires = if let Some(expires) = credential
             .challenge
             .expires
@@ -368,9 +363,17 @@ where
             // A challenge that never expires requires a permanent replay claim.
             crate::store::NEVER_EXPIRES
         };
-        let reserved = crate::store::try_claim(store.as_ref(), &key, claim_expires, None)
+        // A challenge id is single-use, no matter which account or signature proves it.
+        let reserved = ReplayLedger::new(Arc::clone(store))
+            .claim(
+                Namespace::TEMPO_PROOF,
+                &credential.challenge.id,
+                None,
+                claim_expires,
+            )
             .await
-            .map_err(|e| VerificationError::internal(format!("Failed to record proof: {e}")))?;
+            .map_err(|e| VerificationError::internal(format!("Failed to record proof: {e}")))?
+            .is_claimed();
         // A concurrent authenticated verifier may have enabled expiry while we awaited insertion.
         self.ensure_proof_domain().await?;
         if !reserved {
@@ -395,11 +398,5 @@ where
             }
         }
         Ok(())
-    }
-
-    /// Replay key for a proof credential: a challenge id is single-use, no
-    /// matter which account or signature proves it.
-    pub(super) fn proof_replay_key(credential: &PaymentCredential) -> String {
-        format!("mpp:charge:proof:{}", credential.challenge.id)
     }
 }
