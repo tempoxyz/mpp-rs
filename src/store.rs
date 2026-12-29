@@ -7,6 +7,8 @@
 //!   (`Noop`, `Set` or `Delete`, each with a result for the caller).
 //! - [`try_claim`] and [`release_claim`]: replay claims built on `update`, as mppx's
 //!   `Store.tryClaim` and `Store.releaseClaim`.
+//! - [`ReplayLedger`]: the one ledger of replay claims the server methods record in a store,
+//!   with an owner, an expiry and an explicit unknown outcome that keeps a claim for recovery.
 //!
 //! [`MemoryStore`], [`FileStore`] and `SqlStore` (feature `sql-store`) implement both traits.
 
@@ -100,6 +102,9 @@ pub use atomic::{
     release_claim, try_claim, AtomicStore, AtomicStoreExt, BoxFuture, Change, ReplayMarker,
     UpdateFn, DEFAULT_MAX_UPDATE_ATTEMPTS,
 };
+
+mod ledger;
+pub use ledger::{ClaimOutcome, ClaimState, LedgerRecord, Namespace, ReplayLedger};
 
 #[cfg(feature = "sql-store")]
 mod sql;

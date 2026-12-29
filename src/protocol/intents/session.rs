@@ -1,12 +1,13 @@
 //! Session intent request type.
 //!
 //! The session intent represents a pay-as-you-go session payment request.
-//! This module provides the `SessionRequest` type with string-only fields -
-//! no typed helpers like `amount_u256()`. Those are provided by the methods layer.
+//! This module provides the `SessionRequest` type with string-only fields.
+//! Typed accessors beyond `u128` amounts are provided by the methods layer.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MppError, Result};
+use crate::protocol::core::Amount;
 
 /// Session request (for session intent).
 ///
@@ -71,21 +72,32 @@ impl SessionRequest {
     /// If `decimals` is `None`, returns `self` unchanged.
     pub fn with_base_units(mut self) -> Result<Self> {
         if let Some(decimals) = self.decimals {
-            self.amount = super::parse_units(&self.amount, decimals)?;
+            self.amount = Amount::parse_units(&self.amount, decimals)?.to_string();
             if let Some(ref deposit) = self.suggested_deposit {
-                self.suggested_deposit = Some(super::parse_units(deposit, decimals)?);
+                self.suggested_deposit = Some(Amount::parse_units(deposit, decimals)?.to_string());
             }
             self.decimals = None;
         }
         Ok(self)
     }
 
+    /// Parse the wire `amount` once into a typed [`Amount`] of atomic units.
+    ///
+    /// Like [`ChargeRequest::atomic_amount`](super::ChargeRequest::atomic_amount),
+    /// it does not know the decimals.
+    pub fn atomic_amount(&self) -> Result<Amount> {
+        Amount::parse_atomic(&self.amount).map_err(|e| {
+            MppError::InvalidAmount(format!("Invalid amount '{}': {}", self.amount, e))
+        })
+    }
+
     /// Parse the amount as u128.
     ///
     /// Returns an error if the amount is not a valid unsigned integer.
     pub fn parse_amount(&self) -> Result<u128> {
-        super::base_unit_digits(&self.amount)
-            .and_then(|amount| amount.parse().ok())
+        self.atomic_amount()
+            .ok()
+            .and_then(|amount| amount.to_u128())
             .ok_or_else(|| MppError::InvalidAmount(format!("Invalid amount: {}", self.amount)))
     }
 

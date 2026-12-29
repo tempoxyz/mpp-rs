@@ -1744,6 +1744,7 @@ mod currency_offers {
             tempo(TempoConfig {
                 recipient: RECIPIENT,
             })
+            .memory_store()
             .rpc_url("http://127.0.0.1:1")
             .chain_id(CHAIN_ID)
             .secret_key("test-secret-key-at-least-32-bytes"),
@@ -1787,6 +1788,7 @@ mod currency_offers {
             tempo(TempoConfig {
                 recipient: RECIPIENT,
             })
+            .memory_store()
             .rpc_url("http://127.0.0.1:1")
             .chain_id(CHAIN_ID)
             .trusted_hosts(["api.example.test", "other.example.test"])
@@ -1839,6 +1841,7 @@ mod currency_offers {
             tempo(TempoConfig {
                 recipient: RECIPIENT,
             })
+            .memory_store()
             .trusted_hosts(["api.example.test"])
             .secret_key("test-secret-key-at-least-32-bytes"),
         )
@@ -1858,6 +1861,7 @@ mod currency_offers {
             tempo(TempoConfig {
                 recipient: RECIPIENT,
             })
+            .memory_store()
             .realm("configured.example.test")
             .secret_key("test-secret-key-at-least-32-bytes"),
         )
@@ -1882,6 +1886,7 @@ mod currency_offers {
                 currency: "usd",
                 decimals: 2,
             })
+            .memory_store()
             .trusted_hosts(["billing.example.test"])
             .secret_key("test-secret-key-at-least-32-bytes"),
         )
@@ -1942,6 +1947,7 @@ mod currency_offers {
             tempo(TempoConfig {
                 recipient: RECIPIENT,
             })
+            .memory_store()
             .chain_id(CHAIN_ID)
             .secret_key("test-secret-key-at-least-32-bytes"),
         )
@@ -1982,6 +1988,7 @@ mod currency_offers {
                 currency: "usd",
                 decimals: 2,
             })
+            .memory_store()
             .secret_key("test-secret-key-at-least-32-bytes"),
         )
         .unwrap();
@@ -2006,6 +2013,7 @@ mod currency_offers {
             tempo(TempoConfig {
                 recipient: RECIPIENT,
             })
+            .memory_store()
             .chain_id(CHAIN_ID)
             .secret_key("test-secret-key-at-least-32-bytes"),
         )

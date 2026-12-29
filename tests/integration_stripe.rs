@@ -12,6 +12,8 @@
 //! ```
 
 #![cfg(feature = "integration-stripe")]
+// These tests exercise the deprecated `verify_charge*` shims too.
+#![allow(deprecated)]
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -369,6 +371,7 @@ async fn test_e2e_stripe_charge() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -466,6 +469,7 @@ async fn test_e2e_stripe_connect_settlement() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET)
         .connect(ConnectSettlement {
@@ -542,6 +546,7 @@ async fn test_stripe_402_challenge_format() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -599,6 +604,7 @@ async fn test_stripe_health_no_payment() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -635,6 +641,7 @@ async fn test_stripe_requires_action_rejected() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -704,6 +711,7 @@ async fn test_stripe_challenge_contains_method_details() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -760,6 +768,7 @@ async fn test_e2e_stripe_charge_with_description() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -830,6 +839,7 @@ async fn test_stripe_cheap_credential_rejected_on_premium_route() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -889,6 +899,7 @@ async fn test_stripe_error_body_parsing() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -929,6 +940,7 @@ async fn test_stripe_rejects_replayed_credential() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -970,6 +982,7 @@ async fn test_stripe_charge_via_mpp_charge_extractor() {
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(&stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -1060,6 +1073,7 @@ fn create_mock_mpp(stripe_url: &str) -> Mpp<mpp::protocol::methods::stripe::meth
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .stripe_api_base(stripe_url)
         .secret_key(TEST_SECRET),
     )
@@ -1196,6 +1210,7 @@ async fn test_stripe_charges_the_request_passed_to_broadcast() {
         "internal",
         vec!["card".to_string()],
     )
+    .with_memory_store()
     .with_api_base(&stripe_url);
 
     let challenge = create_mock_mpp(&stripe_url)
@@ -1397,6 +1412,7 @@ fn create_live_mpp(secret_key: &str) -> Mpp<mpp::protocol::methods::stripe::meth
             currency: "usd",
             decimals: 2,
         })
+        .memory_store()
         .secret_key(TEST_SECRET),
     )
     .expect("failed to create Mpp")

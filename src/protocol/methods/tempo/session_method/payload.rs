@@ -90,8 +90,9 @@ impl<P> SessionMethod<P> {
     /// Parse the base-unit amount in the payload field `field`: decimal
     /// digits only, without the sign `u128::from_str` would accept.
     pub(super) fn parse_amount(amount: &str, field: &str) -> Result<u128, VerificationError> {
-        crate::protocol::intents::base_unit_digits(amount)
-            .and_then(|digits| digits.parse().ok())
+        crate::protocol::core::Amount::parse_atomic(amount)
+            .ok()
+            .and_then(|amount| amount.to_u128())
             .ok_or_else(|| VerificationError::invalid_payload(format!("invalid {field}")))
     }
 }

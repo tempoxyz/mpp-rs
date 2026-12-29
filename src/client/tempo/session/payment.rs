@@ -795,7 +795,7 @@ impl PaymentProvider for TempoSessionProvider {
         if let Ok(request) = challenge.request.decode::<SessionRequest>() {
             if let Some(reason) = crate::client::tempo::provider::policy_rejection(
                 self.currencies.as_deref(),
-                self.max_amount.map(|max| (max, self.max_amount_decimals)),
+                self.max_amount,
                 self.max_atomic_amount,
                 &request.currency,
                 &request.amount,

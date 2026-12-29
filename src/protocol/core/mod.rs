@@ -67,6 +67,7 @@
 //! ```
 
 pub mod accept_payment;
+mod amount;
 mod auth_params;
 mod binding;
 pub mod challenge;
@@ -77,6 +78,7 @@ mod receipt;
 pub mod types;
 
 // Re-export all public types
+pub use amount::{Amount, AmountError};
 #[cfg(all(feature = "server", any(feature = "tempo", feature = "stripe")))]
 pub(crate) use auth_params::validate_realm;
 pub(crate) use auth_params::{any_release_finds_payment_scheme, challenge_scheme, members};

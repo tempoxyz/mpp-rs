@@ -1049,61 +1049,113 @@ async fn management_context_uses_the_callers_redirect_policy() {
 #[tokio::test]
 async fn opaque_client_defaults_cannot_authorize_payment() {
     for via in BOTH {
-        for default in ["tempo/charge;q=0", "tempo/charge"] {
-            for preference in [
-                None,
-                Some("tempo/charge;q=0"),
-                Some("tempo/charge"),
-                Some("garbage"),
-                Some("tempo/charge;q=invalid"),
-            ] {
-                let app = Router::new().route(
-                    "/",
-                    get(|request: Request<Body>| async move {
-                        if request.headers().contains_key("authorization") {
-                            StatusCode::OK.into_response()
-                        } else {
-                            payment_required("default-header", "charge")
-                        }
-                    }),
-                );
-                let url = spawn_server(app).await;
-                let mut defaults = reqwest::header::HeaderMap::new();
-                defaults.insert("Accept-Payment", default.parse().unwrap());
-                let client = reqwest::Client::builder()
-                    .default_headers(defaults)
-                    .build()
-                    .unwrap();
-                let mut request = client.get(&url);
-                if let Some(preference) = preference {
-                    request = request.header("Accept-Payment", preference);
-                }
-                let provider = TestProvider::default();
-                let result = match via {
-                    Via::Fetch => request
-                        .send_with_payment(&provider)
-                        .await
-                        .map(|r| r.status())
-                        .map_err(|e| e.to_string()),
-                    Via::Middleware => ClientBuilder::new(client)
-                        .with(PaymentMiddleware::new(provider.clone()))
+        for explicit in [true, false] {
+            for default in ["tempo/charge;q=0", "tempo/charge"] {
+                for preference in [
+                    None,
+                    Some("tempo/charge;q=0"),
+                    Some("tempo/charge"),
+                    Some("garbage"),
+                    Some("tempo/charge;q=invalid"),
+                ] {
+                    let app = Router::new().route(
+                        "/",
+                        get(|request: Request<Body>| async move {
+                            if request.headers().contains_key("authorization") {
+                                StatusCode::OK.into_response()
+                            } else {
+                                payment_required("default-header", "charge")
+                            }
+                        }),
+                    );
+                    let url = spawn_server(app).await;
+                    let mut defaults = reqwest::header::HeaderMap::new();
+                    defaults.insert("Accept-Payment", default.parse().unwrap());
+                    let client = reqwest::Client::builder()
+                        .default_headers(defaults)
                         .build()
-                        .execute(request.build().unwrap())
-                        .await
-                        .map(|r| r.status())
-                        .map_err(|e| e.to_string()),
-                };
-                let permitted = preference == Some("tempo/charge");
-                assert_eq!(
-                    provider.paid().len(),
-                    usize::from(permitted),
-                    "{via:?}, {default}, {preference:?}: {result:?}"
-                );
-                if permitted {
-                    assert_eq!(result.unwrap(), StatusCode::OK);
+                        .unwrap();
+                    let mut request = client.get(&url);
+                    if let Some(preference) = preference {
+                        request = request.header("Accept-Payment", preference);
+                    }
+                    let provider = TestProvider::default();
+                    // The default policy sends the provider's preferences over an
+                    // opaque client default; `Explicit` pays only on a request preference.
+                    let policy = if explicit {
+                        AcceptPaymentPolicy::Explicit
+                    } else {
+                        AcceptPaymentPolicy::default()
+                    };
+                    let result = match via {
+                        Via::Fetch => request
+                            .send_with_payment_policy(&provider, &policy)
+                            .await
+                            .map(|r| r.status())
+                            .map_err(|e| e.to_string()),
+                        Via::Middleware => ClientBuilder::new(client)
+                            .with(
+                                PaymentMiddleware::new(provider.clone())
+                                    .with_accept_payment_policy(policy),
+                            )
+                            .build()
+                            .execute(request.build().unwrap())
+                            .await
+                            .map(|r| r.status())
+                            .map_err(|e| e.to_string()),
+                    };
+                    let permitted =
+                        preference == Some("tempo/charge") || (!explicit && preference.is_none());
+                    assert_eq!(
+                        provider.paid().len(),
+                        usize::from(permitted),
+                        "{via:?}, explicit: {explicit}, {default}, {preference:?}: {result:?}"
+                    );
+                    if permitted {
+                        assert_eq!(result.unwrap(), StatusCode::OK);
+                    }
                 }
             }
         }
+    }
+}
+
+/// With the default policy, `send_with_payment` and the middleware pay a request
+/// that sets no `Accept-Payment` header, as mppx does.
+#[tokio::test]
+async fn default_policy_pays_without_a_request_header() {
+    for via in BOTH {
+        let app = Router::new().route(
+            "/",
+            get(|request: Request<Body>| async move {
+                if request.headers().contains_key("authorization") {
+                    StatusCode::OK.into_response()
+                } else {
+                    payment_required("no-header", "charge")
+                }
+            }),
+        );
+        let url = spawn_server(app).await;
+        let provider = TestProvider::default();
+        let client = reqwest::Client::new();
+        let status = match via {
+            Via::Fetch => client
+                .get(&url)
+                .send_with_payment(&provider)
+                .await
+                .unwrap()
+                .status(),
+            Via::Middleware => ClientBuilder::new(client.clone())
+                .with(PaymentMiddleware::new(provider.clone()))
+                .build()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+        };
+        assert_eq!(status, StatusCode::OK, "{via:?}");
+        assert_eq!(provider.paid().len(), 1, "{via:?}");
     }
 }
 

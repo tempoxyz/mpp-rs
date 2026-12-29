@@ -230,7 +230,10 @@ where
             settlement_recipient: None,
             settlement_token: None,
             operator: None,
-            session_protocol: None,
+            // Clients that only speak the precompile protocol need the marker
+            // to pick this Challenge; legacy escrows omit it, which means v1.
+            session_protocol: precompile::is_precompile(self.config.escrow_contract)
+                .then(|| super::session::SESSION_PROTOCOL_TIP1034.to_string()),
             session_snapshot: None,
         };
         let mut details = serde_json::to_value(details).ok()?;

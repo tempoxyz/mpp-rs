@@ -35,7 +35,7 @@ async fn test_zero_amount_proof_accepted() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let receipt = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(receipt.to_string().contains("Failed to fetch chain ID") || receipt.retryable);
@@ -645,7 +645,7 @@ fn keychain_method(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     method
 }
@@ -688,7 +688,7 @@ async fn test_keychain_proof_for_another_account_is_rejected() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(err
@@ -777,7 +777,7 @@ fn mocked_method(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     method
 }
@@ -981,11 +981,11 @@ async fn test_store_claims_proofs() {
     assert!(method.broadcast(&credential, &request).await.is_err());
 }
 
-/// `ChargeMethod::new` keeps no proof replay store: proofs become single-use
+/// A method without a store keeps no proof replay store: proofs become single-use
 /// only through `with_store`, so direct verification stores nothing per
-/// Challenge ID by default.
+/// Challenge ID.
 #[tokio::test]
-async fn test_new_keeps_no_proof_store_by_default() {
+async fn test_without_store_keeps_no_proof_store() {
     let signer = alloy::signers::local::PrivateKeySigner::random();
     let request = test_charge_request_with_amount("0");
     let challenge = test_proof_challenge(&request);
@@ -1004,7 +1004,7 @@ async fn test_new_keeps_no_proof_store_by_default() {
         crate::protocol::core::PaymentPayload::proof(signature),
     );
 
-    let method = ChargeMethod::new(mock_zero_commitment_provider(4));
+    let method = ChargeMethod::new(mock_zero_commitment_provider(4)).without_store();
     method.cached_chain_id.set(42431).unwrap();
     assert!(method.proof_store.is_none());
     method.broadcast(&credential, &request).await.unwrap();
@@ -1020,11 +1020,11 @@ async fn test_new_keeps_no_proof_store_by_default() {
     );
 }
 
-/// Without `with_store`, HMAC-authenticated proofs are still single-use in a
-/// private default store whose reservations expire, while direct verification
-/// on a clone stores nothing and is not blocked by it.
+/// HMAC-authenticated proofs are single-use in the configured store with
+/// reservations that expire, and once it holds them a clone that verifies
+/// directly fails closed instead of reading them.
 #[tokio::test]
-async fn test_new_rejects_replayed_authenticated_proof_by_default() {
+async fn test_authenticated_proof_replay_is_rejected_in_the_configured_store() {
     let request = test_charge_request_with_amount("0");
     let mut challenge = test_proof_challenge(&request);
     challenge.expires = Some(
@@ -1040,7 +1040,7 @@ async fn test_new_rejects_replayed_authenticated_proof_by_default() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let direct = ChargeMethod::new(provider);
+    let direct = ChargeMethod::new(provider).with_memory_store();
     let mut authenticated = direct.clone();
     authenticated.authenticated_expiry = true;
 
@@ -1056,10 +1056,17 @@ async fn test_new_rejects_replayed_authenticated_proof_by_default() {
         err.code,
         Some(crate::protocol::traits::ErrorCode::CredentialReplayed)
     );
-    // The clone that verifies directly keeps no proof store.
-    direct.reserve_proof_credential(&credential).await.unwrap();
+    // The expiring claims are only safe to read for the authenticated path.
+    let err = direct
+        .reserve_proof_credential(&credential)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        Some(crate::protocol::traits::ErrorCode::InvalidChallenge)
+    );
 
-    // `without_store` removes the default proof store too.
+    // `without_store` turns proof replay protection off.
     let mut bare = authenticated.without_store();
     bare.authenticated_expiry = true;
     bare.reserve_proof_credential(&credential).await.unwrap();
@@ -1091,7 +1098,7 @@ async fn test_proof_root_key_accepted_on_empty_commitment_output() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
 
     let receipt = method.broadcast(&credential, &request).await.unwrap();
@@ -1122,7 +1129,7 @@ async fn test_proof_rejected_for_request_with_out_of_bound_splits() {
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_mocked_client(alloy::providers::mock::Asserter::new());
-        let method = ChargeMethod::new(provider);
+        let method = ChargeMethod::new(provider).with_memory_store();
         method.cached_chain_id.set(42431).unwrap();
 
         let err = method.broadcast(&credential, &request).await.unwrap_err();
@@ -1160,7 +1167,7 @@ async fn test_proof_root_key_rejected_when_account_has_config_commitment() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
 
     let err = method.broadcast(&credential, &request).await.unwrap_err();
@@ -1194,7 +1201,7 @@ async fn test_proof_root_key_fails_closed_on_commitment_rpc_error() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
 
     let err = method.broadcast(&credential, &request).await.unwrap_err();
@@ -1232,7 +1239,7 @@ async fn test_proof_keychain_envelope_wrapping_root_key_rejected() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
 
     let err = method.broadcast(&credential, &request).await.unwrap_err();
@@ -1269,7 +1276,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, challenge.id);
@@ -1280,7 +1287,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(
@@ -1290,7 +1297,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
     );
 
     // Rejected when on-chain commitment is zero for a non-zero version.
-    let method = ChargeMethod::new(mock_zero_commitment_provider(1));
+    let method = ChargeMethod::new(mock_zero_commitment_provider(1)).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(
@@ -1303,7 +1310,7 @@ async fn test_proof_configurable_account_signature_verified_against_commitment()
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let err = method.broadcast(&credential, &request).await.unwrap_err();
     assert!(err.retryable, "expected retryable RPC error, got: {err}");
@@ -1330,7 +1337,7 @@ async fn test_proof_configurable_account_v0_counterfactual_and_local_rejections(
     );
 
     // Accepted for version-0 counterfactual account when stored commitment is zero.
-    let method = ChargeMethod::new(mock_zero_commitment_provider(1));
+    let method = ChargeMethod::new(mock_zero_commitment_provider(1)).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let receipt = method.broadcast(&credential, &request).await.unwrap();
     assert_eq!(receipt.reference, challenge.id);
@@ -1341,7 +1348,7 @@ async fn test_proof_configurable_account_v0_counterfactual_and_local_rejections(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let err = method.broadcast(&wrong_source, &request).await.unwrap_err();
     assert!(
@@ -1367,7 +1374,7 @@ async fn test_proof_configurable_account_v0_counterfactual_and_local_rejections(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(alloy::providers::mock::Asserter::new());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(42431).unwrap();
     let err = method
         .broadcast(&bad_credential, &request)

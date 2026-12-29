@@ -48,7 +48,7 @@ pub struct TempoBuilder {
     pub(crate) remote_fee_payer: Option<TempoRemoteFeePayer>,
     pub(crate) store: Option<std::sync::Arc<dyn crate::store::AtomicStore>>,
     /// Whether [`store`](Self::store) or [`without_store`](Self::without_store)
-    /// was called, so `store` is not the default in-memory one.
+    /// was called: replay protection is never chosen silently.
     pub(crate) store_configured: bool,
     pub(crate) relay: Option<TempoRelayConfig>,
     pub(crate) requires_auth: bool,
@@ -227,31 +227,35 @@ impl TempoBuilder {
         self
     }
 
-    /// Set the replay-protection store (default: in-memory).
+    /// Set the replay-protection store. Required for charges.
     ///
     /// Provide a shared backend (Redis, SQL, etc.) so consumed hashes and proofs
-    /// are visible across all server instances. The store, the default one
-    /// included, also makes zero-amount proof credentials single-use per
-    /// challenge.
+    /// are visible across all server instances. The store also makes
+    /// zero-amount proof credentials single-use per challenge.
     ///
     /// If omitted, a handler from [`Mpp::create()`](super::Mpp::create)
-    /// logs a warning and refuses to issue or verify charges (mppx refuses to
-    /// start) when `MPP_ENV` or `NODE_ENV` is `production` or one of these
-    /// platform variables is set: `AWS_LAMBDA_FUNCTION_NAME`,
-    /// `DENO_DEPLOYMENT_ID`, `DYNO`, `FLY_APP_NAME`, `K_SERVICE`, `NETLIFY`,
-    /// `RAILWAY_ENVIRONMENT`, `RENDER` or `VERCEL`, unless a relay is
-    /// configured. Sessions, whose method has its own store, are unaffected.
-    /// Otherwise it falls back to an in-memory store, so other multi-instance
-    /// deployments, such as Kubernetes replicas, are not detected and must
-    /// pass a shared store themselves. Pass `Arc::new(MemoryStore::new())`
-    /// explicitly to accept replay protection scoped to one instance.
+    /// logs a warning and refuses to issue or verify charges, unless a relay is
+    /// configured: there is no in-memory default, which would let a credential
+    /// accepted by one instance be accepted again by another. Sessions, whose
+    /// method has its own store, are unaffected. Pass
+    /// `Arc::new(MemoryStore::new())` explicitly for development and tests, to
+    /// accept replay protection scoped to one instance.
     pub fn store(mut self, store: std::sync::Arc<dyn crate::store::AtomicStore>) -> Self {
         self.store = Some(store);
         self.store_configured = true;
         self
     }
 
-    /// Disable replay-protection storage (removes the default in-memory store).
+    /// Keep replay claims in a new in-memory store, for development and tests:
+    /// `store(Arc::new(MemoryStore::new()))`. Claims are shared only by this
+    /// handler and its clones, so a deployment with several instances needs
+    /// [`store`](Self::store) with a shared backend.
+    pub fn memory_store(self) -> Self {
+        self.store(std::sync::Arc::new(crate::store::MemoryStore::new()))
+    }
+
+    /// Disable replay-protection storage, for a server where something else
+    /// rejects replays.
     pub fn without_store(mut self) -> Self {
         self.store = None;
         self.store_configured = true;
@@ -398,9 +402,8 @@ pub fn tempo(config: TempoConfig<'_>) -> TempoBuilder {
         fee_payer_allowed_fee_tokens: None,
         fee_payer_fee_token: None,
         remote_fee_payer: None,
-        // Default in-memory store; replay protection on by default.
-        // Charges refuse it in production (see `default_store_refusal`).
-        store: Some(std::sync::Arc::new(crate::store::MemoryStore::new())),
+        // No default store: charges refuse until one is chosen (see `default_store_refusal`).
+        store: None,
         store_configured: false,
         relay: None,
         requires_auth: false,
@@ -492,15 +495,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tempo_builder_defaults_to_a_store() {
-        // Replay protection must be active on the default server path.
+    fn tempo_builder_has_no_store_until_one_is_chosen() {
+        // Replay protection is never chosen silently.
         let builder = tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         });
-        assert!(
-            builder.store.is_some(),
-            "default builder should configure a replay-protection store"
-        );
+        assert!(builder.store.is_none() && !builder.store_configured);
+
+        let builder = builder.memory_store();
+        assert!(builder.store.is_some() && builder.store_configured);
     }
 
     #[test]

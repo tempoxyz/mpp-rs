@@ -156,7 +156,9 @@ impl StripeBuilder {
     }
 
     /// Record each Credential's Stripe charge in this store, as mppx's
-    /// `store` option does (default: an in-memory store for this server).
+    /// `store` option does. Required: [`Mpp::create_stripe`](super::Mpp::create_stripe)
+    /// still creates a handler without one, but it refuses to issue or verify
+    /// charges. Pass `Arc::new(MemoryStore::new())` for development and tests.
     ///
     /// A charge whose outcome is unknown (no response from Stripe, a Stripe
     /// 5xx, or a PaymentIntent still `processing`) is answered with a 500 and
@@ -167,6 +169,14 @@ impl StripeBuilder {
     pub fn store(mut self, store: Arc<dyn AtomicStore>) -> Self {
         self.store = Some(store);
         self
+    }
+
+    /// Record charges in a new in-memory store, for development and tests:
+    /// `store(Arc::new(MemoryStore::new()))`. Its records are shared only by this
+    /// handler and its clones, so a deployment with several instances needs
+    /// [`store`](Self::store) with a shared backend.
+    pub fn memory_store(self) -> Self {
+        self.store(Arc::new(crate::store::MemoryStore::new()))
     }
 }
 

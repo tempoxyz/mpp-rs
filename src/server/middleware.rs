@@ -15,7 +15,7 @@
 //! # fn main() -> mpp::Result<()> {
 //! let mpp = Mpp::create(tempo(TempoConfig {
 //!     recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
-//! }))?;
+//! }).memory_store())?;
 //!
 //! let app: Router = Router::new()
 //!     .route("/premium", get(|| async { "paid content" }))

@@ -1,0 +1,269 @@
+name: Conformance (daily)
+
+# Runs the cross-SDK conformance suite from tempoxyz/mpp-tools against this
+# repository's main, once a day. The suite's Rust adapter normally tests a
+# pinned mpp release; here it is built against the checkout instead. A failing
+# run opens one issue (label conformance) and comments on it while the failure
+# lasts; a passing run comments and closes it.
+
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  ADAPTER: rust
+  SDK_PATH: ${{ github.workspace }}/sdk
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  conformance:
+    name: Conformance against main
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write # secure-runner
+      issues: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - name: Checkout SDK
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A manual run from another branch still tests main.
+          ref: main
+          path: sdk
+          persist-credentials: false
+      - name: Checkout conformance suite
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tempoxyz/mpp-tools
+          ref: main
+          path: mpp-tools
+          persist-credentials: false
+
+      - name: Record commits
+        id: commits
+        run: |
+          {
+            echo "sdk=$(git -C sdk rev-parse HEAD)"
+            echo "suite=$(git -C mpp-tools rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          # Logs and the failure summary live outside both checkouts.
+          echo "RESULTS_DIR=$RUNNER_TEMP/conformance" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/conformance"
+
+      - name: Setup conformance adapter
+        uses: ./mpp-tools/.github/actions/setup-conformance # zizmor: ignore[self-repository] This action runs from the conformance suite checkout.
+        with:
+          adapter: rust
+          conformance-directory: mpp-tools/conformance
+          setup-node: "true"
+          ruby-bundler-cache: "false"
+          rust-cache-save: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install conformance runner dependencies
+        working-directory: mpp-tools/conformance
+        run: make install-runner
+
+      # use_local_sdk.py replaces the adapter's pinned mpp dependency with a
+      # path to the checkout, and aligns the adapter's reqwest and axum
+      # requirements with the SDK's so both resolve to the same crates.
+      - name: Point adapter at SDK checkout
+        working-directory: mpp-tools/conformance
+        run: uv run --locked python scripts/use_local_sdk.py --adapter "$ADAPTER" --sdk-path "$SDK_PATH"
+
+      - name: Build adapter
+        working-directory: mpp-tools/conformance/adapters/rust
+        run: |
+          # Start from the versions the SDK tests, not the adapter's older pins.
+          cp "$SDK_PATH/Cargo.lock" Cargo.lock
+          cargo fetch
+          cargo build --release
+
+      # Fail here, rather than pass against the released crate, if the adapter
+      # resolved mpp from the registry instead of the checkout.
+      - name: Check adapter builds the SDK checkout
+        working-directory: mpp-tools/conformance/adapters/rust
+        run: |
+          sdk_manifest="$(realpath "$SDK_PATH")/Cargo.toml"
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          if ! jq -e --arg manifest "$sdk_manifest" '
+            [.packages[] | select(.name == "mpp")]
+            | length == 1 and .[0].source == null and .[0].manifest_path == $manifest
+          ' "$RUNNER_TEMP/metadata.json" > /dev/null; then
+            echo "The adapter's mpp dependency is not the SDK checkout at $sdk_manifest:" >&2
+            jq -c '.packages[] | select(.name == "mpp") | {version, source, manifest_path}' "$RUNNER_TEMP/metadata.json" >&2
+            exit 1
+          fi
+          jq -r '.packages[] | select(.name == "mpp") | "Adapter builds mpp \(.version) from \(.manifest_path)"' "$RUNNER_TEMP/metadata.json"
+
+      # Every target runs even when an earlier one fails, so one run reports
+      # all of them. The pair run allows expected failures that now pass, as
+      # mpp-tools' reusable SDK workflow does.
+      - name: Run conformance
+        working-directory: mpp-tools/conformance
+        run: |
+          set +e
+          export MPP_COVERAGE=1 CONFORMANCE_PREBUILT="$ADAPTER"
+          : > "$RESULTS_DIR/targets.tsv"
+
+          run_target() {
+            local name=$1
+            shift
+            echo "::group::$name"
+            uv run --locked python "$@" 2>&1 | tee "$RESULTS_DIR/$name.log"
+            local status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            printf '%s\t%s\n' "$name" "$status" >> "$RESULTS_DIR/targets.tsv"
+          }
+
+          # --tempo-node starts a local Tempo dev node in docker for the client
+          # transaction vectors the adapter declares.
+          run_target vectors scripts/vector_runner.py --adapter "$ADAPTER" --tempo-node
+          run_target flows scripts/flow_runner.py --adapter "$ADAPTER"
+          run_target pairs scripts/pair_runner.py --adapter "$ADAPTER" --allow-xpass
+
+          if jq -e '.capabilities | index("server.verify") != null' "adapters/$ADAPTER/adapter.json" > /dev/null; then
+            run_target server-verify scripts/server_verify_runner.py --adapter "$ADAPTER"
+          else
+            echo "$ADAPTER does not declare server.verify; skipping server verification."
+          fi
+
+          ! awk -F'\t' '$2 != 0 { found = 1 } END { exit !found }' "$RESULTS_DIR/targets.tsv"
+
+      - name: Summarize results
+        if: ${{ !cancelled() }}
+        env:
+          SDK_SHA: ${{ steps.commits.outputs.sdk }}
+          SUITE_SHA: ${{ steps.commits.outputs.suite }}
+        run: |
+          results="${RESULTS_DIR:-$RUNNER_TEMP/conformance}"
+          mkdir -p "$results"
+          {
+            echo "- SDK: \`tempoxyz/mpp-rs@${SDK_SHA:-unknown}\` (main)"
+            echo "- Conformance suite: \`tempoxyz/mpp-tools@${SUITE_SHA:-unknown}\` (main), \`$ADAPTER\` adapter built from the SDK checkout"
+            echo
+            if [ ! -s "$results/targets.tsv" ]; then
+              echo "The run failed before any conformance target started (checkout, setup or adapter build). See the run log."
+            else
+              echo "| Target | Result | Summary |"
+              echo "| --- | --- | --- |"
+              while IFS=$'\t' read -r name status; do
+                result=passed
+                [ "$status" = 0 ] || result="failed (exit $status)"
+                last=$(grep -E '^(PASSED|FAILED|Pair scenarios)' "$results/$name.log" | tail -n 1)
+                echo "| $name | $result | ${last:-none} |"
+              done < "$results/targets.tsv"
+              while IFS=$'\t' read -r name status; do
+                [ "$status" = 0 ] && continue
+                echo
+                echo "<details><summary>$name failures</summary>"
+                echo
+                echo '```text'
+                # The runners list failed checks after their FAILED line; keep
+                # the issue small and fall back to the log tail.
+                details=$(sed -n '/^FAILED/,$p' "$results/$name.log" | head -n 60 | cut -c1-300)
+                echo "${details:-$(tail -n 40 "$results/$name.log" | cut -c1-300)}"
+                echo '```'
+                echo
+                echo "</details>"
+              done < "$results/targets.tsv"
+            fi
+          } > "$results/summary.md"
+          {
+            echo "### Conformance (daily)"
+            echo
+            cat "$results/summary.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # GITHUB_TOKEN with issues: write is enough: the run only opens,
+      # comments on and closes issues in this repository.
+      - name: Open, update or close the issue
+        if: ${{ !cancelled() }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          JOB_STATUS: ${{ job.status }}
+        with:
+          script: |
+            const fs = require('node:fs')
+            const path = require('node:path')
+            const title = 'Daily conformance check failing on main'
+            const label = 'conformance'
+            const { owner, repo } = context.repo
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`
+            const results = process.env.RESULTS_DIR || path.join(process.env.RUNNER_TEMP, 'conformance')
+            let summary = 'No summary was written. See the run log.'
+            try {
+              summary = fs.readFileSync(path.join(results, 'summary.md'), 'utf8')
+            } catch {}
+            // Issue bodies and comments are capped at 65536 characters.
+            if (summary.length > 50000) summary = `${summary.slice(0, 50000)}\n\n(truncated)`
+
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              labels: label,
+              per_page: 100,
+            })
+            const existing = open.filter((issue) => !issue.pull_request && issue.title === title)
+
+            if (process.env.JOB_STATUS === 'success') {
+              for (const issue of existing) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: `Conformance passes on main again: ${run}\n\n${summary}`,
+                })
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  state: 'closed',
+                  state_reason: 'completed',
+                })
+                core.info(`Closed #${issue.number}`)
+              }
+              return
+            }
+
+            if (existing.length > 0) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing[0].number,
+                body: `Still failing: ${run}\n\n${summary}`,
+              })
+              core.info(`Commented on #${existing[0].number}`)
+              return
+            }
+
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: label })
+            } catch (error) {
+              if (error.status !== 404) throw error
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: label,
+                color: 'B60205',
+                description: 'Daily conformance check against main',
+              })
+            }
+            const { data } = await github.rest.issues.create({
+              owner,
+              repo,
+              title,
+              body: `The daily conformance suite from tempoxyz/mpp-tools fails against main.\n\nRun: ${run}\n\n${summary}`,
+              labels: [label],
+            })
+            core.info(`Opened #${data.number}`)

@@ -42,7 +42,7 @@ fn test_validate_transaction_transfers_rejects_unexpected_fee_payer_calls() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -83,7 +83,7 @@ fn test_validate_transaction_transfers_rejects_fee_payer_with_too_many_transfers
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -116,7 +116,7 @@ fn test_validate_transaction_transfers_accepts_fee_payer_approve_swap_prefix() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -158,7 +158,7 @@ fn test_validate_transaction_transfers_rejects_noncanonical_sponsored_swap() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let token_in = Address::repeat_byte(0x11);
@@ -229,7 +229,7 @@ fn test_validate_transaction_transfers_accepts_exact_machine_token_route() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let expected = vec![Transfer {
         amount: U256::from(100u64),
@@ -274,7 +274,7 @@ fn test_validate_transaction_transfers_checks_challenge_bound_memo() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let amount = U256::from(100u64);
@@ -374,7 +374,7 @@ fn test_validate_transaction_transfers_rejects_conflicting_attribution() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let split_recipient = Address::repeat_byte(0x44);
@@ -457,7 +457,7 @@ fn test_machine_token_route_checks_challenge_binding() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let expected = vec![Transfer {
         amount: U256::from(100),
@@ -513,7 +513,7 @@ fn test_server_memo_does_not_disable_challenge_binding() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let amount = U256::from(100);
@@ -555,7 +555,7 @@ fn test_validate_transaction_transfers_accepts_fee_payer_approve_swap_prefix_wit
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let primary_recipient = Address::repeat_byte(0x33);
@@ -610,7 +610,7 @@ fn test_validate_transaction_transfers_rejects_fee_payer_swap_without_approve() 
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -652,7 +652,7 @@ fn test_validate_transaction_transfers_rejects_fee_payer_wrong_approve_spender()
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -696,7 +696,7 @@ fn test_validate_transaction_transfers_rejects_fee_payer_wrong_approve_target() 
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -742,7 +742,7 @@ fn test_validate_transaction_transfers_rejects_fee_payer_wrong_swap_target() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -788,7 +788,7 @@ fn test_validate_transaction_transfers_rejects_fee_payer_unbound_swap_prefix() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -887,7 +887,7 @@ fn test_validate_transaction_transfers_rejects_fee_payer_gas_limit_above_max() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
 
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
@@ -932,7 +932,7 @@ fn test_policy_override_adjusts_fee_payer_gas_limit() {
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_http("http://127.0.0.1:1".parse().unwrap());
-        ChargeMethod::new(provider)
+        ChargeMethod::new(provider).with_memory_store()
     };
 
     // Lower ceiling: default (2M) would accept 2.5M, override (500k) rejects.
@@ -1033,10 +1033,12 @@ fn test_key_authorization_raises_default_fee_payer_gas_limit() {
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_http("http://127.0.0.1:1".parse().unwrap());
-        ChargeMethod::new(provider).with_fee_payer_policy_override(FeePayerPolicyOverride {
-            max_gas,
-            ..Default::default()
-        })
+        ChargeMethod::new(provider)
+            .with_memory_store()
+            .with_fee_payer_policy_override(FeePayerPolicyOverride {
+                max_gas,
+                ..Default::default()
+            })
     };
     let validate = |max_gas: Option<u64>,
                     gas_limit: u64,
@@ -1086,7 +1088,7 @@ fn test_server_memo_unsponsored_pull_needs_challenge_attribution() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let split = Address::repeat_byte(0x34);
@@ -1154,7 +1156,7 @@ fn test_sponsored_pull_without_requested_memo_rejects_other_attribution() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let bound = attribution::encode("challenge-123", "api.example.com", None);
@@ -1251,7 +1253,7 @@ fn test_stock_client_server_memo_transaction_meets_the_verifier() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency: Address = "0x20c0000000000000000000000000000000000020"
         .parse()
         .unwrap();
@@ -1327,7 +1329,7 @@ fn test_older_client_attribution_memo_does_not_replace_server_memo() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let older_client_memo = attribution::encode("challenge-123", "api.example.com", Some("my-app"));
@@ -1397,7 +1399,7 @@ fn test_padded_transfer_with_memo_call_is_never_matched() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_http("http://127.0.0.1:1".parse().unwrap());
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     let currency = Address::repeat_byte(0x20);
     let recipient = Address::repeat_byte(0x33);
     let bound = attribution::encode("challenge-123", "api.example.com", None);

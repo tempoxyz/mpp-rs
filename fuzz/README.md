@@ -19,7 +19,7 @@ panics.
 | `fuzz_receipt` | text, as header and as receipt JSON | `parse_receipt` never panics; accepted receipts are successful with an RFC 3339 timestamp and round-trip with their extension fields; `Receipt::success` round-trips |
 | `fuzz_base64url_json` | bytes | encode/decode round trip; the lenient decoder agrees with the strict engines and has one canonical spelling per input; `Base64UrlJson::from_value` is idempotent |
 | `fuzz_accept_payment` | text | `parse` never panics; `parse(serialize(e)) == e`; `rank` matches a reference implementation of the ranking rule |
-| `fuzz_amount` | amount strings, splits | the amount parsers agree; `parse_units` returns canonical integers and scales by ten; split transfers sum to the total |
+| `fuzz_amount` | amount strings, splits | the amount parsers agree; `Amount::parse_units` returns canonical integers and scales by ten; split transfers sum to the total |
 | `fuzz_mcp` | structured challenge and credential, JSON mutation | challenges, credentials and receipts survive the MCP helpers unchanged; the extractors never panic on mutated metadata |
 | `fuzz_sse_event` | text | `parse_event` never panics; message, need-voucher and receipt events round-trip with any content |
 | `fuzz_fee_payer_envelope` | bytes | `decode_envelope` never panics; decode → encode → decode is stable |

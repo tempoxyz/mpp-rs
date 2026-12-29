@@ -99,7 +99,7 @@ fn node(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter.clone());
-    (ChargeMethod::new(provider), asserter)
+    (ChargeMethod::new(provider).with_memory_store(), asserter)
 }
 
 fn resolved(remote: RemoteFeePayer) -> HostedFeePayer {

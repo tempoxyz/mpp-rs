@@ -44,15 +44,6 @@ pub use payment_request::{
 };
 pub use session::SessionRequest;
 
-/// Return `amount` if it is a base-unit integer: one or more ASCII digits.
-///
-/// Integer parsers are more lenient than the protocol (`u128` accepts `+1`;
-/// `U256` accepts `0x10`, `1_000` and the empty string), so amounts are
-/// checked here before they are parsed. Leading zeros are accepted, as in mppx.
-pub(crate) fn base_unit_digits(amount: &str) -> Option<&str> {
-    (!amount.is_empty() && amount.bytes().all(|b| b.is_ascii_digit())).then_some(amount)
-}
-
 /// Convert a human-readable amount to base units by scaling with `10^decimals`.
 ///
 /// Mirrors the TypeScript SDK's `parseUnits(amount, decimals)` from viem.
@@ -62,57 +53,13 @@ pub(crate) fn base_unit_digits(amount: &str) -> Option<&str> {
 /// - `parse_units("1.5", 6)` → `"1500000"`
 /// - `parse_units("100", 6)` → `"100000000"`
 /// - `parse_units("0.001", 18)` → `"1000000000000000"`
+#[deprecated(note = "use `Amount::parse_units`, which returns a typed `Amount`")]
 pub fn parse_units(amount: &str, decimals: u8) -> crate::error::Result<String> {
-    if amount.is_empty() {
-        return Err(crate::error::MppError::InvalidAmount(
-            "Amount cannot be empty".to_string(),
-        ));
-    }
-
-    let parts: Vec<&str> = amount.split('.').collect();
-    if parts.len() > 2 {
-        return Err(crate::error::MppError::InvalidAmount(format!(
-            "Invalid amount format: {}",
-            amount
-        )));
-    }
-
-    let integer_part = parts[0];
-    let fraction_part = if parts.len() == 2 { parts[1] } else { "" };
-
-    if (integer_part.is_empty() && fraction_part.is_empty())
-        || !integer_part.chars().all(|c| c.is_ascii_digit())
-        || !fraction_part.chars().all(|c| c.is_ascii_digit())
-    {
-        return Err(crate::error::MppError::InvalidAmount(format!(
-            "Invalid amount format: {}",
-            amount
-        )));
-    }
-
-    if fraction_part.len() > decimals as usize {
-        return Err(crate::error::MppError::InvalidAmount(format!(
-            "Amount {} has more than {} decimal places",
-            amount, decimals
-        )));
-    }
-
-    // Pad fraction to `decimals` digits
-    let padded_fraction = format!("{:0<width$}", fraction_part, width = decimals as usize);
-
-    // Combine integer + padded fraction
-    let combined = format!("{}{}", integer_part, padded_fraction);
-
-    // Strip leading zeros (but keep at least one digit)
-    let result = combined.trim_start_matches('0');
-    if result.is_empty() {
-        Ok("0".to_string())
-    } else {
-        Ok(result.to_string())
-    }
+    Ok(crate::protocol::core::Amount::parse_units(amount, decimals)?.to_string())
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
