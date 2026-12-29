@@ -26,7 +26,7 @@ A bare `cargo test` builds only the default features and skips most of the suite
 - `src/protocol/core/`: Challenge, Credential and Receipt types, header parsing and formatting, `Accept-Payment`, and Challenge ID binding (`binding.rs`: `compute_challenge_id`, `constant_time_eq`).
 - `src/protocol/intents/`, `src/protocol/methods/{tempo,stripe}/`, `src/protocol/traits/`: intent requests, method schemas (Tempo transactions, vouchers, fee payers, proofs) and the `ChargeMethod`/session traits.
 - `src/server/`: the `Mpp` server (`mpp/issue.rs`, `mpp/verify.rs`, `mpp/session.rs`), Tempo and Stripe methods, Axum extractors, Tower middleware, SSE, metering and WebSocket sessions.
-- `src/client/`: `PaymentProvider`s for Tempo and Stripe, the `Fetch` extension, reqwest `PaymentMiddleware`, Challenge selection, `AcceptPaymentPolicy`, the forward proxy and the WebSocket client.
+- `src/client/`: `PaymentProvider`s for Tempo and Stripe, the `Fetch` extension, reqwest `PaymentMiddleware`, Challenge selection, `AcceptPaymentPolicy`, the forward proxy and the WebSocket client. `src/client/payment_lifecycle.rs` is the pure transition table (mppx's `PaymentLifecycle.ts`) that decides when a client may sign, send again or stop.
 - `src/mcp.rs`, `src/mcp/`: the MCP transport. `src/proxy/`: the paid-API proxy service. `src/store.rs`, `src/store/`: the key-value stores (see Stores below); the client session store, with SQLite behind `sqlite`, is in `src/client/tempo/session/store.rs`.
 - `crates/alloy-transport-mpp/`: Alloy HTTP and WebSocket transports that pay for RPC (`publish = false`).
 - `examples/`: workspace example crates (basic, axum-extractor, catalog-client, charge-relay, session, stripe, ws).
@@ -40,6 +40,7 @@ A bare `cargo test` builds only the default features and skips most of the suite
 - Features gate everything beyond the core types: `client`, `server`, `tempo` (implies `evm`), `stripe`, `middleware`, `tower`, `axum`, `ws`, `sqlite`, `utils`, `forward-proxy`, `identity`, `identity-tempo-id`, `identity-attestation`, `identity-email-otp` and the `reqwest-*-tls` backends. New code compiles under every pairing of features (`cargo hack` above); put it behind the narrowest feature that needs it.
 - Compare HMACs and Challenge IDs with `constant_time_eq`, never `==` or `!=`; the `no-hmac-equality-compare` ast-grep rule enforces it.
 - Match mppx's names, defaults and errors. Behavior ported from mppx says so in the changelog (for example "as mppx does").
+- Every client payment flow (`flow.rs`, the MCP client, the Alloy WebSocket transport) signs a Credential only after a `payment_lifecycle` `Create` event is allowed and sends one only after `Send` is. Change the table together with mppx's `PaymentLifecycle.ts`, and add its row to `payment_lifecycle/tests.rs`.
 - Payment helpers pay only when a request authorizes it (`AcceptPaymentPolicy::Explicit` by default) and verification takes the route's amount; keep both when changing client or server flows.
 - Every user-visible change needs a changelog fragment in `.changelog/<random-name>.md` (`changelogs add`, or the suggestion the Changelog workflow comments on the pull request):
 
