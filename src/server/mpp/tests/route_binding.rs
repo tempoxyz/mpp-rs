@@ -477,3 +477,245 @@ async fn route_rejects_other_terms_before_the_method_runs() {
         .unwrap();
     assert!(seen.lock().unwrap().is_some());
 }
+
+// ── Completion of the route's request ──────────────────────────────
+
+#[cfg(feature = "tempo")]
+#[derive(Clone)]
+struct TempoRecorder(Arc<Mutex<Option<ChargeRequest>>>);
+
+#[cfg(feature = "tempo")]
+#[allow(clippy::manual_async_fn)]
+impl ChargeMethod for TempoRecorder {
+    fn method(&self) -> &str {
+        "tempo"
+    }
+
+    fn broadcast(
+        &self,
+        _credential: &PaymentCredential,
+        request: &ChargeRequest,
+    ) -> impl Future<Output = std::result::Result<Receipt, VerificationError>> + Send {
+        let seen = self.0.clone();
+        let request = request.clone();
+        async move {
+            *seen.lock().unwrap() = Some(request);
+            Ok(Receipt::success("tempo", "0xtxhash"))
+        }
+    }
+}
+
+/// A handler like `success_mpp_from(builder)` whose method records the
+/// request it settles.
+#[cfg(feature = "tempo")]
+fn recording_tempo_mpp(
+    builder: crate::server::TempoBuilder,
+) -> (Mpp<TempoRecorder>, Arc<Mutex<Option<ChargeRequest>>>) {
+    let seen = Arc::new(Mutex::new(None));
+    let created = Mpp::create(builder).unwrap();
+    let mpp = Mpp {
+        method: Arc::new(TempoRecorder(seen.clone())),
+        session_method: None,
+        config: created.config,
+        events: created.events,
+    };
+    (mpp, seen)
+}
+
+#[cfg(feature = "tempo")]
+fn tempo_request_with(details: serde_json::Value) -> ChargeRequest {
+    ChargeRequest {
+        amount: "100000".into(),
+        currency: CURRENCY.into(),
+        recipient: Some(RECIPIENT.into()),
+        method_details: Some(details),
+        ..Default::default()
+    }
+}
+
+/// The route a challenge was issued for, with `member` left out of its
+/// `methodDetails`.
+#[cfg(feature = "tempo")]
+fn route_without(
+    challenge: &crate::protocol::core::PaymentChallenge,
+    member: &str,
+) -> ChargeRoute<'static> {
+    let mut request: ChargeRequest = challenge.request.decode().unwrap();
+    request
+        .method_details
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+        .unwrap()
+        .remove(member);
+    ChargeRoute::new(request)
+}
+
+/// A route that leaves `chainId` unset takes the handler's, and a Credential
+/// echoing another chain is refused.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn tempo_route_without_chain_id_holds_the_echo_to_the_pinned_chain() {
+    let currency = CURRENCY;
+    let builder = |chain_id| offers_builder().chain_id(chain_id).currencies([currency]);
+    let moderato = success_mpp_from(builder(42431));
+    let mainnet = success_mpp_from(builder(4217));
+
+    // A sibling handler's Challenge for another chain.
+    let foreign = moderato.charge("0.10").unwrap().remove(0);
+    let error = mainnet
+        .verify_route(
+            &tempo_credential(&foreign),
+            &route_without(&foreign, "chainId"),
+        )
+        .await
+        .unwrap_err();
+    assert_binding_error(&error, "chainId");
+
+    let own = mainnet.charge("0.10").unwrap().remove(0);
+    mainnet
+        .verify_route(&tempo_credential(&own), &route_without(&own, "chainId"))
+        .await
+        .unwrap();
+}
+
+/// A handler without a chain pin settles the chain its own Challenge named
+/// when the route leaves it unset.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn tempo_route_without_chain_id_settles_the_challenges_chain_when_unpinned() {
+    use crate::protocol::methods::tempo::charge::TempoChargeExt;
+
+    let seen = Arc::new(Mutex::new(None));
+    let mpp = Mpp::new_with_config(
+        TempoRecorder(seen.clone()),
+        "MPP Payment",
+        TEST_SECRET,
+        CURRENCY,
+        RECIPIENT,
+    );
+    let challenge = mpp
+        .charge_challenge_with_options(
+            &tempo_request_with(serde_json::json!({ "chainId": 42431 })),
+            None,
+            None,
+        )
+        .unwrap();
+    let route = ChargeRoute::new(tempo_request_with(serde_json::json!({})));
+
+    mpp.verify_route(&tempo_credential(&challenge), &route)
+        .await
+        .unwrap();
+    let settled = seen.lock().unwrap().take().unwrap();
+    assert_eq!(settled.chain_id(), Some(42431));
+}
+
+/// A route built by hand without `machineTokenEnabled` settles with the
+/// handler's flag, as its Challenges carry it.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn tempo_route_settles_with_the_handlers_machine_token_flag() {
+    use crate::protocol::methods::tempo::charge::TempoChargeExt;
+
+    let (mpp, seen) = recording_tempo_mpp(
+        offers_builder()
+            .chain_id(4217)
+            .currencies([CURRENCY])
+            .machine_token_enabled(true),
+    );
+    let challenge = mpp.charge("0.10").unwrap().remove(0);
+    assert!(challenge
+        .request
+        .decode::<ChargeRequest>()
+        .unwrap()
+        .machine_token_enabled());
+
+    mpp.verify_route(
+        &tempo_credential(&challenge),
+        &route_without(&challenge, "machineTokenEnabled"),
+    )
+    .await
+    .unwrap();
+    assert!(seen.lock().unwrap().take().unwrap().machine_token_enabled());
+}
+
+/// A primary leg and a memo-less split to the same recipient are not
+/// interchangeable; splits still match in any order.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn tempo_route_rejects_a_primary_leg_swapped_with_a_split() {
+    let mpp = tempo_mpp();
+    let memo = format!("0x{}", "11".repeat(32));
+    let route = ChargeRoute::new(tempo_request_with(serde_json::json!({
+        "feePayer": true,
+        "memo": memo,
+        "splits": [{ "amount": "30000", "recipient": RECIPIENT }],
+    })));
+    // The same two legs with the roles traded.
+    let swapped = mpp
+        .charge_challenge_with_options(
+            &tempo_request_with(serde_json::json!({
+                "feePayer": true,
+                "splits": [{ "amount": "70000", "recipient": RECIPIENT, "memo": memo }],
+            })),
+            None,
+            None,
+        )
+        .unwrap();
+    let error = mpp
+        .verify_route(&tempo_credential(&swapped), &route)
+        .await
+        .unwrap_err();
+    assert_binding_error(&error, "memo or splits");
+
+    let issued = mpp
+        .charge_challenge_with_options(&route.expected().clone(), None, None)
+        .unwrap();
+    mpp.verify_route(&tempo_credential(&issued), &route)
+        .await
+        .unwrap();
+}
+
+/// A caller-built Stripe route request that carries only `metadata` is
+/// completed with the Challenge's `networkId` and `paymentMethodTypes`.
+#[cfg(feature = "stripe")]
+#[test]
+fn stripe_route_with_only_metadata_settles_with_complete_details() {
+    use crate::protocol::methods::stripe::StripeMethodDetails;
+    use crate::server::mpp::binding::ChargeBinding;
+    use crate::server::StripeChargeOptions;
+
+    let mpp = super::stripe::test_stripe_mpp();
+    let metadata = std::collections::HashMap::from([("plan".to_string(), "pro".to_string())]);
+    let challenge = mpp
+        .stripe_charge_with_options(
+            "0.10",
+            StripeChargeOptions {
+                metadata: Some(&metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let credential = PaymentCredential::new(
+        challenge.to_echo(),
+        serde_json::json!({ "spt": "spt_test_partial" }),
+    );
+    let mut expected = mpp
+        .stripe_expected_charge_request(
+            "0.10",
+            StripeChargeOptions {
+                metadata: Some(&metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    expected.method_details = Some(serde_json::json!({ "metadata": { "plan": "pro" } }));
+
+    let request = mpp
+        .bind_charge_credential(&credential, ChargeBinding::Route(&expected), None)
+        .unwrap();
+    let details: StripeMethodDetails =
+        serde_json::from_value(request.method_details.unwrap()).unwrap();
+    assert_eq!(details.network_id, "test-net");
+    assert_eq!(details.payment_method_types, ["card"]);
+    assert_eq!(details.metadata.unwrap()["plan"], "pro");
+}

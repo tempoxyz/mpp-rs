@@ -541,7 +541,32 @@ where
         if _credential.challenge.method.as_str() == crate::protocol::methods::tempo::METHOD_NAME {
             self.complete_tempo_route_request(&mut request, echoed, expected);
         }
+        #[cfg(feature = "stripe")]
+        if _credential.challenge.method.as_str() == crate::protocol::methods::stripe::METHOD_NAME {
+            Self::complete_stripe_route_request(&mut request, echoed);
+        }
         request
+    }
+
+    /// Fill the members of a Stripe route request's `methodDetails` that the
+    /// route leaves unset, so a caller-built request that carries only
+    /// `metadata` still settles. `networkId` is the one the route binding
+    /// already held equal to the route's (or the handler's own) and
+    /// `paymentMethodTypes` is the Challenge's, which this handler issued.
+    #[cfg(feature = "stripe")]
+    fn complete_stripe_route_request(request: &mut ChargeRequest, echoed: &ChargeRequest) {
+        let Some(serde_json::Value::Object(details)) = &mut request.method_details else {
+            return;
+        };
+        for key in ["networkId", "paymentMethodTypes"] {
+            if let Some(value) = echoed
+                .method_details
+                .as_ref()
+                .and_then(|echoed| echoed.get(key))
+            {
+                details.entry(key).or_insert_with(|| value.clone());
+            }
+        }
     }
 
     /// Fill a Tempo route request's `methodDetails` as issuance does: the
@@ -572,10 +597,17 @@ where
             Some(_) => return,
             None => serde_json::Map::new(),
         };
-        if let Some(chain_id) = self.config.chain_id {
+        // An unpinned handler takes the chain its own Challenge named, which
+        // `verify_route_binding` holds to the route's when the route sets it.
+        if let Some(chain_id) = self.config.chain_id.or_else(|| echoed.chain_id()) {
             details
                 .entry("chainId")
                 .or_insert_with(|| serde_json::json!(chain_id));
+        }
+        if self.config.machine_token_enabled {
+            details
+                .entry("machineTokenEnabled")
+                .or_insert(serde_json::Value::Bool(true));
         }
         if let Some(zones) = &self.config.zones {
             details.entry("zones").or_insert_with(|| zones.clone());
@@ -653,8 +685,8 @@ where
             use crate::protocol::methods::tempo::charge::TempoChargeExt;
             // The chain ID the route names binds the Credential to it, as in
             // mppx's `chargeBinding`. A route that leaves it unset takes the
-            // handler's, which `verify_pinned_fields` holds the Credential to.
-            if let Some(expected_chain_id) = expected.chain_id() {
+            // handler's, which the Credential's echo must name too.
+            if let Some(expected_chain_id) = expected.chain_id().or(self.config.chain_id) {
                 if request.chain_id() != Some(expected_chain_id) {
                     return Err(VerificationError::with_code(
                         format!(
@@ -683,13 +715,19 @@ where
                         )
                     })?;
 
+            // The primary leg is compared in place: a split to the same
+            // recipient with another memo is not the primary. Only the order
+            // of the splits is free.
             let mut unmatched = req_transfers;
-            let same_transfers = unmatched.len() == expected_transfers.len()
-                && expected_transfers.into_iter().all(|expected| {
-                    unmatched
+            let mut expected_transfers = expected_transfers;
+            let same_primary = unmatched.first() == expected_transfers.first();
+            let same_transfers = same_primary
+                && unmatched.len() == expected_transfers.len()
+                && expected_transfers.drain(1..).all(|expected| {
+                    unmatched[1..]
                         .iter()
                         .position(|actual| *actual == expected)
-                        .map(|index| unmatched.swap_remove(index))
+                        .map(|index| unmatched.swap_remove(index + 1))
                         .is_some()
                 });
             if !same_transfers {
