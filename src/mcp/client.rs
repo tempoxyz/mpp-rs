@@ -479,12 +479,16 @@ where
     /// [`MppError::SessionPaymentOutcomeUnknown`] when it opens a channel and
     /// the answer does not acknowledge the open, which is then kept.
     /// A Challenge offered again gets the same Credential resent, never a new
-    /// payment. Only a payment requirement starts a round
-    /// ([`ToolCaller::payment_answer_from_output`]): any other answer, one
-    /// without a challenge the provider can pay, or a refused Credential whose
-    /// payment already settled ends the call with the server's answer. A server
-    /// failure may have settled the payment, so it is neither rolled back nor
-    /// committed.
+    /// payment. One offered again with other terms, such as another amount, is
+    /// neither paid nor answered with the Credential, which pays the terms it
+    /// was created for: the call fails with [`MppError::InvalidChallenge`]
+    /// naming it, or with [`MppError::PaymentOutcomeUnknown`] when the
+    /// Credential's payment was already on chain. Only a payment requirement
+    /// starts a round ([`ToolCaller::payment_answer_from_output`]): any other
+    /// answer, one without a challenge the provider can pay, or a refused
+    /// Credential whose payment already settled ends the call with the server's
+    /// answer. A server failure may have settled the payment, so it is neither
+    /// rolled back nor committed.
     pub async fn call_tool(
         &self,
         params: C::Params,
@@ -537,11 +541,28 @@ where
                 return Err(MppError::from(error).into());
             }
             let key = challenge.id.clone();
+            // The Challenge just answered, offered again with other terms: its
+            // Credential doesn't pay them, and nothing says the payer accepts
+            // them, so the call stops.
+            let conflict = previous
+                .as_ref()
+                .filter(|previous| {
+                    previous.challenge().id == challenge.id
+                        && !same_terms(previous.challenge(), &challenge)
+                })
+                .map(|previous| {
+                    MppError::invalid_challenge(
+                        &previous.challenge().id,
+                        "the server offered it again with different payment terms",
+                    )
+                });
 
             let (pending, resent) = match previous.take() {
                 // The same Challenge again: resend its Credential rather than
                 // paying it twice.
-                Some(previous) if previous.challenge().id == challenge.id => (previous, true),
+                Some(previous) if conflict.is_none() && previous.challenge().id == challenge.id => {
+                    (previous, true)
+                }
                 // A session Credential answered with a new Challenge is final,
                 // as in the HTTP client: paying it would authorize another
                 // voucher increment for the same call.
@@ -564,7 +585,10 @@ where
                     } else {
                         previous.rollback().await?;
                     }
-                    return response.map_err(McpClientError::Transport);
+                    return match conflict {
+                        Some(conflict) => Err(conflict.into()),
+                        None => response.map_err(McpClientError::Transport),
+                    };
                 }
                 Some(previous) => {
                     // A refused hash or Zone credential's payment is already
@@ -581,6 +605,9 @@ where
                     previous.rollback().await?;
                     if settled {
                         return Err(MppError::PaymentOutcomeUnknown { transaction_hash }.into());
+                    }
+                    if let Some(conflict) = conflict {
+                        return Err(conflict.into());
                     }
                     let management = McpManagement::new(&self.caller, params.clone());
                     let pending = self
@@ -665,6 +692,14 @@ where
             Err(error) => self.caller.payment_answer_from_error(error),
         }
     }
+}
+
+/// Whether `offered`, which has the ID of `paid`, asks for the payment `paid`'s
+/// Credential makes. The description is for display, so servers may reword it.
+fn same_terms(paid: &PaymentChallenge, offered: &PaymentChallenge) -> bool {
+    let mut offered = offered.clone();
+    offered.description = paid.description.clone();
+    paid.is_same_payment(&offered)
 }
 
 /// The selection of `challenge`, which expires as it says. A Credential kept from
@@ -1954,8 +1989,8 @@ mod tests {
         async fn reoffered_challenge_resends_the_same_credential() {
             for reoffered in [charge("proof-1", "0"), charge("charge-1", "10000")] {
                 let id = reoffered.id.clone();
-                // The same Challenge is identified by its id, not by display
-                // fields such as its description.
+                // Display fields such as its description don't make it another
+                // Challenge.
                 let relabeled = reoffered.clone().with_description("try again");
                 let outcomes = std::iter::once(Err(required(vec![reoffered.clone()]))).chain(
                     (0..DEFAULT_MAX_PAYMENT_RETRIES)
@@ -1979,6 +2014,117 @@ mod tests {
                 );
                 assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
                 assert_eq!(provider.commits.load(Ordering::SeqCst), 0);
+            }
+        }
+
+        /// The Credential for amount 4 doesn't answer the same Challenge ID
+        /// asking for 5, or paying someone else: it isn't resent, and the new
+        /// terms aren't paid.
+        #[tokio::test]
+        async fn reoffered_challenge_with_other_terms_stops() {
+            let paid = charge("charge-1", "4");
+            let mut recipient = paid.clone();
+            let mut request = recipient.request.decode_value().unwrap();
+            request["recipient"] = json!("0x0000000000000000000000000000000000000001");
+            recipient.request = Base64UrlJson::from_value(&request).unwrap();
+            for offer in [charge("charge-1", "5"), recipient] {
+                for as_error in [false, true] {
+                    let refusal = || {
+                        if as_error {
+                            Err(required(vec![offer.clone()]))
+                        } else {
+                            Ok(required_result(vec![offer.clone()]))
+                        }
+                    };
+                    let (client, caller, provider) = paying_client([
+                        Err(required(vec![paid.clone()])),
+                        refusal(),
+                        refusal(),
+                        refusal(),
+                    ]);
+
+                    let error = client.call_tool(params()).await.unwrap_err();
+
+                    assert!(
+                        matches!(
+                            &error,
+                            McpClientError::Payment(MppError::InvalidChallenge {
+                                id: Some(id),
+                                reason: Some(reason),
+                            }) if id == "charge-1" && reason.contains("different payment terms")
+                        ),
+                        "{error:?}"
+                    );
+                    assert_eq!(provider.paid(), ["charge-1"]);
+                    assert_eq!(sent_credentials(&caller).len(), 1);
+                    assert_eq!(caller.calls.lock().unwrap().len(), 2);
+                    assert_eq!(provider.commits.load(Ordering::SeqCst), 0);
+                    assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn reoffered_push_paid_challenge_with_other_terms_reports_its_transaction() {
+            let caller = TestCaller::new([
+                Err(required(vec![charge("charge-1", "4")])),
+                Err(required(vec![charge("charge-1", "5")])),
+            ]);
+            // Pays with a hash Credential.
+            let provider = TestProvider::new();
+            let client = McpClient::new(caller.clone(), provider.clone(), context());
+
+            let error = client.call_tool(params()).await.unwrap_err();
+
+            assert!(
+                matches!(
+                    &error,
+                    McpClientError::Payment(MppError::PaymentOutcomeUnknown { transaction_hash })
+                        if transaction_hash == "test-proof"
+                ),
+                "{error:?}"
+            );
+            assert_eq!(caller.calls.lock().unwrap().len(), 2);
+            assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn reoffered_session_challenge_with_other_terms_stops() {
+            let session = |amount: &str, snapshot: &str| {
+                PaymentChallenge::new(
+                    "session-1",
+                    REALM,
+                    "tempo",
+                    "session",
+                    Base64UrlJson::from_value(&json!({
+                        "amount": amount,
+                        "methodDetails": {"sessionSnapshot": {"acceptedCumulative": snapshot}}
+                    }))
+                    .unwrap(),
+                )
+            };
+            // The session snapshot advances between offers of one Challenge.
+            for (offer, resent) in [(session("1", "7"), true), (session("2", "0"), false)] {
+                let caller = TestCaller::new([
+                    Err(required(vec![session("1", "0")])),
+                    Err(required(vec![offer])),
+                    Ok(json!({"content": "paid"})),
+                ]);
+                let provider = TestProvider::new();
+                let client = McpClient::new(caller.clone(), provider.clone(), context());
+
+                let result = client.call_tool(params()).await;
+
+                assert_eq!(result.is_ok(), resent);
+                assert_eq!(
+                    matches!(
+                        result,
+                        Err(McpClientError::Payment(MppError::InvalidChallenge { .. }))
+                    ),
+                    !resent
+                );
+                assert_eq!(sent_credentials(&caller).len(), 1 + usize::from(resent));
+                assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
             }
         }
 
