@@ -56,8 +56,6 @@ impl Namespace {
     pub const TEMPO_SUBMISSION: Self = Self("mpp:charge:submission:");
     /// A zero-amount proof (`mpp:charge:proof:<challenge id>`), one per challenge.
     pub const TEMPO_PROOF: Self = Self("mpp:charge:proof:");
-    /// A Stripe charge (`mppx:stripe:charge:0x<digest>`), as mppx's `chargeKey`.
-    pub const STRIPE_CHARGE: Self = Self("mppx:stripe:charge:");
 
     /// A namespace with its own prefix, for a method this crate doesn't know.
     ///
@@ -271,6 +269,8 @@ impl ReplayLedger {
 
     /// Where the claim at `key` stands, or `None` when there is none or it expired.
     /// A value another writer left, that is not a replay marker, reads as committed.
+    /// Only for keys written as replay markers: records of another format (Stripe
+    /// charges) are read with [`update`](Self::update) and their [`LedgerRecord`].
     pub async fn state(
         &self,
         namespace: Namespace,
