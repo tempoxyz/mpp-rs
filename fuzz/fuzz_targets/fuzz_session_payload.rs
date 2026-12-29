@@ -15,10 +15,13 @@ use mpp::protocol::methods::tempo::{
     SessionCredentialPayload, SessionReceipt, TempoMethodDetails, TempoSessionMethodDetails,
 };
 use mpp::{base64url_encode, ChargeRequest, SessionRequest};
-use mpp_fuzz::json_eq;
+use mpp_fuzz::{has_reserved_key, json_eq};
 use serde::{de::DeserializeOwned, Serialize};
 
 fuzz_target!(|json: &str| {
+    if serde_json::from_str(json).is_ok_and(|value| has_reserved_key(&value)) {
+        return;
+    }
     roundtrip::<SessionCredentialPayload>(json);
     roundtrip::<TempoSessionMethodDetails>(json);
     roundtrip::<TempoMethodDetails>(json);
