@@ -525,7 +525,7 @@ fn text(value: &str) -> SqlParam {
 }
 
 fn serialize(value: &serde_json::Value) -> Result<String, StoreError> {
-    serde_json::to_string(value).map_err(|e| StoreError::Serialization(e.to_string()))
+    super::serialize_readable(value)
 }
 
 fn parse(raw: &str) -> Result<serde_json::Value, StoreError> {

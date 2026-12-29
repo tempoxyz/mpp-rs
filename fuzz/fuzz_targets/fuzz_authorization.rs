@@ -17,7 +17,7 @@
 use libfuzzer_sys::fuzz_target;
 use mpp::protocol::core::extract_payment_scheme;
 use mpp::{base64url_encode, format_authorization, parse_authorization};
-use mpp_fuzz::{assert_same, is_well_formed_echo, wire_header};
+use mpp_fuzz::{assert_same, has_reserved_key, is_well_formed_echo, wire_header};
 
 /// Matches `parse_authorization`'s raw-header limit (mppx's 64 KiB).
 const MAX_AUTHORIZATION_LEN: usize = 64 * 1024;
@@ -49,7 +49,7 @@ fn check(header: &str) {
 
     let formatted = format_authorization(&credential).expect("parsed credential formats");
     // Re-serialization can grow the JSON (`1e2` becomes `100.0`).
-    if formatted.len() <= MAX_AUTHORIZATION_LEN {
+    if formatted.len() <= MAX_AUTHORIZATION_LEN && !has_reserved_key(&credential.payload) {
         let reparsed = parse_authorization(&formatted).expect("formatted credential parses");
         assert_same(&reparsed, &credential);
     }

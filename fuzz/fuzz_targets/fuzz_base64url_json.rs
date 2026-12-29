@@ -15,7 +15,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use base64::Engine as _;
 use libfuzzer_sys::fuzz_target;
 use mpp::{base64url_decode, base64url_encode, Base64UrlJson};
-use mpp_fuzz::json_eq;
+use mpp_fuzz::{has_reserved_key, json_eq};
 use serde_json::Value;
 
 fuzz_target!(|data: &[u8]| {
@@ -77,19 +77,6 @@ fn has_unsafe_integer(value: &Value) -> bool {
         }
         Value::Array(items) => items.iter().any(has_unsafe_integer),
         Value::Object(object) => object.values().any(has_unsafe_integer),
-        _ => false,
-    }
-}
-
-fn has_reserved_key(value: &Value) -> bool {
-    match value {
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            matches!(
-                key.as_str(),
-                "$serde_json::private::RawValue" | "$serde_json::private::Number"
-            ) || has_reserved_key(value)
-        }),
-        Value::Array(items) => items.iter().any(has_reserved_key),
         _ => false,
     }
 }

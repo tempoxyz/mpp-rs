@@ -1565,11 +1565,14 @@ mod tests {
         };
         let doc = generate_openapi(&config);
         let paths = doc["paths"].as_object().unwrap();
+        // OpenAPI gives the order of `paths` no meaning.
+        let mut path_keys: Vec<_> = paths.keys().collect();
+        path_keys.sort();
         assert_eq!(
-            paths.keys().collect::<Vec<_>>(),
+            path_keys,
             [
-                "/api/proxy/stripe/v1/customers/{id}/charges/{charge}",
                 "/api/proxy/stripe/v1/customers/{id}",
+                "/api/proxy/stripe/v1/customers/{id}/charges/{charge}",
             ]
         );
 

@@ -228,8 +228,7 @@ impl MemoryStore {
         value: &serde_json::Value,
         ttl: Option<Duration>,
     ) -> Result<(), StoreError> {
-        let raw =
-            serde_json::to_string(value).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let raw = serialize_readable(value)?;
         let ttl_deadline = ttl
             .map(|ttl| {
                 std::time::SystemTime::now()
@@ -273,6 +272,15 @@ impl MemoryStore {
         data.expire(std::time::SystemTime::now());
         data
     }
+}
+
+/// The JSON text of `value`. Fails for a value that would not read back, such as one
+/// nested past serde_json's recursion limit or holding a key serde_json reserves.
+fn serialize_readable(value: &serde_json::Value) -> Result<String, StoreError> {
+    let invalid = |e: serde_json::Error| StoreError::Serialization(e.to_string());
+    let raw = serde_json::to_string(value).map_err(invalid)?;
+    serde_json::from_str::<serde_json::Value>(&raw).map_err(invalid)?;
+    Ok(raw)
 }
 
 impl Store for MemoryStore {
