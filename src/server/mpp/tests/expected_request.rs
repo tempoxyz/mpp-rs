@@ -482,7 +482,7 @@ async fn binding_hook_runs_before_broadcast_without_validation() {
 }
 
 #[tokio::test]
-async fn method_without_binding_override_keeps_accepting_additional_fields() {
+async fn method_without_binding_override_accepts_additional_fields_but_never_sees_them() {
     for entry in EntryPoint::ALL {
         let seen_request = Arc::new(Mutex::new(None));
         let payment = Mpp::new(
@@ -507,6 +507,8 @@ async fn method_without_binding_override_keeps_accepting_additional_fields() {
             assert!(seen_request.lock().unwrap().is_none());
         } else {
             result.unwrap();
+            // The extra echoed fields are accepted but the method settles the
+            // route's request, which does not carry them.
             assert_eq!(
                 seen_request
                     .lock()
@@ -514,7 +516,7 @@ async fn method_without_binding_override_keeps_accepting_additional_fields() {
                     .as_ref()
                     .unwrap()
                     .method_details,
-                request.method_details
+                expected.method_details
             );
         }
     }

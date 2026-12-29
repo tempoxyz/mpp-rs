@@ -21,17 +21,22 @@ use std::{
 };
 
 #[cfg(feature = "tempo")]
+#[allow(deprecated)]
 mod binding;
 mod body_digest;
+#[allow(deprecated)]
 mod charge;
+#[allow(deprecated)]
 mod core_spec;
 #[cfg(feature = "tempo")]
 mod currencies;
 mod expected_request;
 mod gate;
 mod lifecycle;
+mod route_binding;
 mod session;
 #[cfg(feature = "stripe")]
+#[allow(deprecated)]
 mod stripe;
 mod verify;
 
