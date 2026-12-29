@@ -1293,7 +1293,8 @@ async fn test_unsponsored_simulation_rejects_unfunded_sender() {
     let method = mpp::tempo::TempoChargeMethod::new(
         ProviderBuilder::new_with_network::<TempoNetwork>()
             .connect_http(server_rpc.parse().unwrap()),
-    );
+    )
+    .with_memory_store();
     let error = method
         .validate(&credential, &request)
         .await
