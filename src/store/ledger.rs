@@ -37,7 +37,12 @@ use super::{
 };
 
 /// A prefix that scopes the keys of one kind of claim, so keys of different
-/// kinds never collide in a shared store. [`Namespace::key`] builds a key from it.
+/// kinds do not collide in a shared store. [`Namespace::key`] builds a key from it.
+///
+/// The built-in namespaces do not collide: their IDs are hashes, challenge IDs
+/// and portal and sender tags, never a string that continues another prefix.
+/// A key is the prefix followed by the ID with nothing between them, to keep
+/// stored keys as released versions and mppx write them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Namespace(&'static str);
 
@@ -55,6 +60,10 @@ impl Namespace {
     pub const STRIPE_CHARGE: Self = Self("mppx:stripe:charge:");
 
     /// A namespace with its own prefix, for a method this crate doesn't know.
+    ///
+    /// The key is the prefix and the ID joined as they are, so end the prefix
+    /// with a separator and pick one that no other prefix in the store, and no ID,
+    /// continues: `"pay:"` with ID `"card:1"` and `"pay:card:"` with ID `"1"` are one key.
     pub const fn new(prefix: &'static str) -> Self {
         Self(prefix)
     }
@@ -244,7 +253,8 @@ impl ReplayLedger {
 
     /// Takes over an [`Unknown`](ClaimState::Unknown) claim for `owner`, who then
     /// settles it again and commits, releases or marks it unknown. Returns whether
-    /// there was one: a pending or committed claim is not taken.
+    /// there was one: a pending or committed claim is not taken, and neither is
+    /// one when `expires` has already passed, as [`claim`](Self::claim) refuses it.
     pub async fn recover(
         &self,
         namespace: Namespace,
@@ -253,7 +263,7 @@ impl ReplayLedger {
         expires: u64,
     ) -> Result<bool, StoreError> {
         self.transition(namespace, key, move |record| {
-            (record.state == ClaimState::Unknown)
+            (record.state == ClaimState::Unknown && expires as f64 > now_ms())
                 .then(|| ReplayRecord::new(ClaimState::Pending, expires, Some(owner.to_owned())))
         })
         .await

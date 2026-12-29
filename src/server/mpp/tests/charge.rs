@@ -344,6 +344,52 @@ async fn test_mpp_create_refuses_charges_without_a_store() {
     assert!(stored.charge("1.00").is_ok());
 }
 
+/// A handler built with `Mpp::new_with_config` around a Tempo method that has no
+/// replay store refuses to issue a charge, as `Mpp::create` does, because the
+/// method would refuse every Credential.
+#[cfg(feature = "tempo")]
+#[test]
+fn test_mpp_new_refuses_to_issue_for_a_method_without_a_store() {
+    use crate::protocol::methods::tempo::{ChargeMethod as TempoChargeMethod, RelayConfig};
+
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(alloy::providers::mock::Asserter::new());
+    let new_mpp = |method| {
+        Mpp::new_with_config(
+            method,
+            "api.example.com",
+            TEST_SECRET,
+            crate::protocol::methods::tempo::OUSD,
+            TEST_RECIPIENT,
+        )
+    };
+
+    let refused = new_mpp(TempoChargeMethod::new(provider.clone()));
+    let err = refused
+        .charge_with_options("0.10", ChargeOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(&err, crate::error::MppError::InvalidConfig(msg)
+            if msg.starts_with("No replay store is configured for the Tempo charge method")),
+        "{err}"
+    );
+
+    // A store, no store by choice, or a relay each let it issue.
+    let methods = [
+        TempoChargeMethod::new(provider.clone()).with_memory_store(),
+        TempoChargeMethod::new(provider.clone()).without_store(),
+        TempoChargeMethod::new(provider)
+            .with_relay(RelayConfig::new("test-api-key"))
+            .unwrap(),
+    ];
+    for method in methods {
+        assert!(new_mpp(method)
+            .charge_with_options("0.10", ChargeOptions::default())
+            .is_ok());
+    }
+}
+
 /// The refusal is logged when the handler is created, so an operator sees it
 /// before the first charge fails.
 #[cfg(feature = "tempo")]
@@ -1644,6 +1690,7 @@ fn test_mpp_new_honors_the_method_zone_settings() {
 
     let grace = std::time::Duration::from_secs(60);
     let method = TempoChargeMethod::new(provider.clone())
+        .with_memory_store()
         .with_credential_grace(grace)
         .unwrap();
     let mpp = new_mpp(method);
@@ -1653,7 +1700,7 @@ fn test_mpp_new_honors_the_method_zone_settings() {
         .unwrap();
     assert!(has_expiry_grace(challenges[0].opaque.as_ref()));
 
-    let mpp = new_mpp(TempoChargeMethod::new(provider.clone()));
+    let mpp = new_mpp(TempoChargeMethod::new(provider.clone()).with_memory_store());
     assert!(mpp.config.credential_grace.is_zero());
     let challenges = mpp
         .charge_with_options("0.10", ChargeOptions::default())

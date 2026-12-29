@@ -425,8 +425,10 @@ where
     /// Refuse a charge when [`Mpp::create()`] found no replay store configured.
     #[cfg(any(feature = "tempo", feature = "stripe"))]
     fn ensure_charge_store(&self) -> Result<()> {
-        match &self.config.charge_store_refusal {
-            Some(refusal) => Err(crate::error::MppError::InvalidConfig(refusal.clone())),
+        let refusal = (self.config.charge_store_refusal.clone())
+            .or_else(|| self.method.replay_store_refusal());
+        match refusal {
+            Some(refusal) => Err(crate::error::MppError::InvalidConfig(refusal)),
             None => Ok(()),
         }
     }

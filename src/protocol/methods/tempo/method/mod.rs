@@ -764,6 +764,12 @@ where
         self.relay.is_none()
     }
 
+    fn replay_store_refusal(&self) -> Option<String> {
+        self.ensure_replay_store()
+            .err()
+            .map(|refusal| refusal.message)
+    }
+
     fn validate(
         &self,
         credential: &PaymentCredential,

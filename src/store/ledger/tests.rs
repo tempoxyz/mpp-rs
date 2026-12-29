@@ -204,6 +204,31 @@ async fn recovery_finds_nothing_in_a_claim_that_is_not_unknown() {
 }
 
 #[tokio::test]
+async fn recovery_refuses_a_deadline_that_has_passed() {
+    let (ledger, _) = ledger();
+    ledger
+        .claim(NS, "k", Some("a"), ReplayLedger::NEVER)
+        .await
+        .unwrap();
+    ledger
+        .mark_unknown(NS, "k", "a", in_ms(60_000))
+        .await
+        .unwrap();
+
+    // A caller whose deadline is behind it is not told it owns the claim, and
+    // the unknown claim is left as it was.
+    assert!(!ledger.recover(NS, "k", "b", 1).await.unwrap());
+    assert_eq!(
+        ledger.state(NS, "k").await.unwrap(),
+        Some(ClaimState::Unknown)
+    );
+    assert!(ledger
+        .recover(NS, "k", "b", ReplayLedger::NEVER)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn an_unknown_claim_lapses_with_its_expiry() {
     let (ledger, _) = ledger();
     ledger
