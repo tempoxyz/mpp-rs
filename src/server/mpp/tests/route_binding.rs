@@ -610,10 +610,10 @@ async fn tempo_route_without_chain_id_settles_the_challenges_chain_when_unpinned
 }
 
 /// A route built by hand without `machineTokenEnabled` settles with the
-/// handler's flag, as its Challenges carry it.
+/// Challenge's flag.
 #[cfg(feature = "tempo")]
 #[tokio::test]
-async fn tempo_route_settles_with_the_handlers_machine_token_flag() {
+async fn tempo_route_settles_with_the_challenges_machine_token_flag() {
     use crate::protocol::methods::tempo::charge::TempoChargeExt;
 
     let (mpp, seen) = recording_tempo_mpp(
@@ -636,6 +636,36 @@ async fn tempo_route_settles_with_the_handlers_machine_token_flag() {
     .await
     .unwrap();
     assert!(seen.lock().unwrap().take().unwrap().machine_token_enabled());
+}
+
+/// A route that leaves the flag unset settles as the Challenge was issued,
+/// whichever way the handler's setting has changed since.
+#[cfg(feature = "tempo")]
+#[tokio::test]
+async fn tempo_route_keeps_the_challenges_machine_token_flag_across_config_changes() {
+    use crate::protocol::methods::tempo::charge::TempoChargeExt;
+
+    let handler = |enabled| {
+        recording_tempo_mpp(
+            offers_builder()
+                .chain_id(4217)
+                .currencies([CURRENCY])
+                .machine_token_enabled(enabled),
+        )
+    };
+    for issued_with in [true, false] {
+        let (issuer, _) = handler(issued_with);
+        let challenge = issuer.charge("0.10").unwrap().remove(0);
+
+        let (verifier, seen) = handler(!issued_with);
+        let route = route_without(&challenge, "machineTokenEnabled");
+        verifier
+            .verify_route(&tempo_credential(&challenge), &route)
+            .await
+            .unwrap();
+        let settled = seen.lock().unwrap().take().unwrap();
+        assert_eq!(settled.machine_token_enabled(), issued_with);
+    }
 }
 
 /// A primary leg and a memo-less split to the same recipient are not

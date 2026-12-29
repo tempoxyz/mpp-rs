@@ -573,10 +573,10 @@ where
     }
 
     /// Fill a Tempo route request's `methodDetails` as issuance does: the
-    /// handler's chain ID and Zones when the route leaves them unset, and
-    /// fee sponsorship only when both the route and the Credential's
-    /// Challenge have it, so a route never sponsors a transaction the payer
-    /// did not build for a sponsor.
+    /// handler's chain ID and Zones and the Challenge's machine-token flag
+    /// when the route leaves them unset, and fee sponsorship only when both
+    /// the route and the Credential's Challenge have it, so a route never
+    /// sponsors a transaction the payer did not build for a sponsor.
     #[cfg(feature = "tempo")]
     fn complete_tempo_route_request(
         &self,
@@ -607,7 +607,9 @@ where
                 .entry("chainId")
                 .or_insert_with(|| serde_json::json!(chain_id));
         }
-        if self.config.machine_token_enabled {
+        // The payer paid the route its Challenge offered, so the flag stays the
+        // Challenge's when the handler's setting has changed since issuance.
+        if echoed.machine_token_enabled() {
             details
                 .entry("machineTokenEnabled")
                 .or_insert(serde_json::Value::Bool(true));
