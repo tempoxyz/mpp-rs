@@ -234,7 +234,9 @@ impl ReplayLedger {
     /// may have settled (a broadcast that got no answer): the claim becomes
     /// [`Unknown`](ClaimState::Unknown) until `expires`, with no owner, so it
     /// cannot be released, and only [`recover`](Self::recover) moves it on.
-    /// Returns whether `owner` held the claim.
+    /// Returns whether `owner` held the claim. An `expires` that has already
+    /// passed changes nothing and returns `false`: the claim stays pending, as
+    /// an unknown claim that had already lapsed would leave the key free.
     pub async fn mark_unknown(
         &self,
         namespace: Namespace,
@@ -243,8 +245,10 @@ impl ReplayLedger {
         expires: u64,
     ) -> Result<bool, StoreError> {
         self.transition(namespace, key, move |record| {
-            (record.state == ClaimState::Pending && record.owner.as_deref() == Some(owner))
-                .then(|| ReplayRecord::new(ClaimState::Unknown, expires, None))
+            (record.state == ClaimState::Pending
+                && record.owner.as_deref() == Some(owner)
+                && expires as f64 > now_ms())
+            .then(|| ReplayRecord::new(ClaimState::Unknown, expires, None))
         })
         .await
     }

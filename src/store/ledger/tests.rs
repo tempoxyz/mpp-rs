@@ -229,6 +229,34 @@ async fn recovery_refuses_a_deadline_that_has_passed() {
 }
 
 #[tokio::test]
+async fn marking_unknown_refuses_an_expiry_that_has_passed() {
+    let (ledger, _) = ledger();
+    ledger
+        .claim(NS, "k", Some("a"), ReplayLedger::NEVER)
+        .await
+        .unwrap();
+
+    // The owner keeps its pending claim, and the key stays claimed.
+    assert!(!ledger.mark_unknown(NS, "k", "a", 1).await.unwrap());
+    assert_eq!(
+        ledger.state(NS, "k").await.unwrap(),
+        Some(ClaimState::Pending)
+    );
+    let again = ledger.claim(NS, "k", Some("b"), ReplayLedger::NEVER).await;
+    assert_eq!(again.unwrap(), ClaimOutcome::Already);
+
+    // A deadline still ahead marks it unknown.
+    assert!(ledger
+        .mark_unknown(NS, "k", "a", in_ms(60_000))
+        .await
+        .unwrap());
+    assert_eq!(
+        ledger.state(NS, "k").await.unwrap(),
+        Some(ClaimState::Unknown)
+    );
+}
+
+#[tokio::test]
 async fn an_unknown_claim_lapses_with_its_expiry() {
     let (ledger, _) = ledger();
     ledger
