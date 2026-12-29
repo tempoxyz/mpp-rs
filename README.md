@@ -174,7 +174,7 @@ Features: `tempo,client`. `send_with_payment` answers a `402` by paying one of i
 ```rust
 use mpp::client::{Fetch, ReceiptExt, TempoProvider};
 use mpp::protocol::methods::tempo::{OUSD, PATH_USD};
-use mpp::PrivateKeySigner;
+use mpp::{Amount, PrivateKeySigner};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -182,7 +182,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let signer: PrivateKeySigner = std::env::var("MPP_PRIVATE_KEY")?.parse()?;
     let provider = TempoProvider::new(signer, "https://rpc.moderato.tempo.xyz")? // Tempo testnet (Moderato)
         .with_currencies([OUSD, PATH_USD]) // Stablecoins this client pays with
-        .with_max_amount("0.10", 6)?; // Pay at most 0.10 per request
+        .with_max_charge(Amount::parse_units("0.10", 6)?); // Pay at most 0.10 per request
 
     let response = reqwest::Client::new()
         .get("https://mpp.dev/api/ping/paid")

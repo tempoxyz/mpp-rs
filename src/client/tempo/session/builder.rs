@@ -20,7 +20,7 @@ use crate::client::tempo::autoswap::AutoswapConfig;
 use crate::client::tempo::signing::TempoPrimitiveSigner;
 use crate::client::{ClientEvent, ClientEvents, DepositContext, PaymentProvider};
 use crate::error::{MppError, ResultExt};
-use crate::protocol::core::{PaymentChallenge, PaymentCredential};
+use crate::protocol::core::{Amount, PaymentChallenge, PaymentCredential};
 use crate::protocol::intents::SessionRequest;
 
 impl TempoSessionProvider {
@@ -74,7 +74,6 @@ impl TempoSessionProvider {
             currencies: None,
             expected_recipients: None,
             max_amount: None,
-            max_amount_decimals: 0,
             max_atomic_amount: None,
             channels: Arc::new(Mutex::new(HashMap::new())),
             channel_store: Arc::new(OriginBoundChannelStore::with_wallet(
@@ -404,7 +403,7 @@ impl TempoSessionProvider {
     /// Offers in other currencies are skipped during challenge selection and
     /// rejected before signing a credential or topping up a channel; an empty
     /// list rejects all. Explicit closes are exempt. Required with
-    /// [`with_max_amount`](Self::with_max_amount) and
+    /// [`with_max_unit_amount`](Self::with_max_unit_amount) and
     /// [`with_max_atomic_amount`](Self::with_max_atomic_amount), which are
     /// denominated in the challenge currency.
     pub fn with_currencies<I, S>(mut self, currencies: I) -> Self
@@ -431,29 +430,40 @@ impl TempoSessionProvider {
         self
     }
 
-    /// Cap the per-unit session amount (the challenge `amount`) at
-    /// `max_amount` in display units (e.g. `"1.5"`), parsed with the currency's
-    /// `decimals`.
+    /// Cap the per-unit session amount (the challenge `amount`) at `max`, a
+    /// typed [`Amount`] such as `Amount::parse_units("1.5", 6)`. Give it the
+    /// currency's decimals to read errors in display units.
     ///
     /// Larger offers are skipped during selection and rejected before signing
     /// a credential or topping up a channel. Explicit closes are exempt.
     /// Requires [`with_currencies`](Self::with_currencies).
+    pub fn with_max_unit_amount(mut self, max: Amount) -> Self {
+        self.max_amount = Some(max);
+        self
+    }
+
+    /// Cap the per-unit session amount (the challenge `amount`) at
+    /// `max_amount` in display units (e.g. `"1.5"`), parsed with the currency's
+    /// `decimals`.
     ///
     /// # Errors
     ///
     /// Returns an error if `max_amount` is malformed or has more fractional
     /// digits than `decimals` allow (it is never rounded).
-    pub fn with_max_amount(mut self, max_amount: &str, decimals: u8) -> Result<Self, MppError> {
-        self.max_amount = Some(crate::client::tempo::provider::parse_max_amount(
-            "session", max_amount, decimals,
-        )?);
-        self.max_amount_decimals = decimals;
-        Ok(self)
+    #[deprecated(
+        note = "parse the cap once with `Amount::parse_units` and pass it to `with_max_unit_amount`"
+    )]
+    pub fn with_max_amount(self, max_amount: &str, decimals: u8) -> Result<Self, MppError> {
+        Ok(
+            self.with_max_unit_amount(crate::client::tempo::provider::parse_max_amount(
+                "session", max_amount, decimals,
+            )?),
+        )
     }
 
     /// Cap the per-unit session amount at `max_atomic_amount` raw base units of
     /// the challenge currency. Checked like
-    /// [`with_max_amount`](Self::with_max_amount). Requires
+    /// [`with_max_unit_amount`](Self::with_max_unit_amount). Requires
     /// [`with_currencies`](Self::with_currencies).
     pub fn with_max_atomic_amount(mut self, max_atomic_amount: alloy::primitives::U256) -> Self {
         self.max_atomic_amount = Some(max_atomic_amount);
@@ -471,7 +481,7 @@ impl TempoSessionProvider {
     pub(super) fn price_within_caps(&self, price: u128) -> bool {
         let price = alloy::primitives::U256::from(price);
         self.max_atomic_amount.is_none_or(|max| price <= max)
-            && self.max_amount.is_none_or(|max| price <= max)
+            && self.max_amount.is_none_or(|max| price <= max.atomic())
     }
 
     pub(super) fn check_policy(&self, challenge: &PaymentChallenge) -> Result<(), MppError> {
@@ -522,13 +532,13 @@ impl TempoSessionProvider {
         if self.max_amount.is_none() && self.max_atomic_amount.is_none() {
             return Ok(());
         }
-        let amount = crate::evm::parse_amount(&request.amount)?;
+        let amount = request.atomic_amount()?.atomic();
         if self.max_atomic_amount.is_some_and(|max| amount > max) {
             return Err(reject(
                 "Tempo session amount exceeds max_atomic_amount".to_string(),
             ));
         }
-        if self.max_amount.is_some_and(|max| amount > max) {
+        if self.max_amount.is_some_and(|max| amount > max.atomic()) {
             return Err(reject(
                 "Tempo session amount exceeds max_amount".to_string(),
             ));

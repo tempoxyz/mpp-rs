@@ -3055,7 +3055,10 @@ async fn test_withdrawal_fee_counts_against_client_caps() {
             |p| p.with_max_atomic_amount(U256::from(1_000_004u64)),
             "max_atomic_amount",
         ),
-        (|p| p.with_max_amount("1.000004", 6).unwrap(), "max_amount"),
+        (
+            |p| p.with_max_charge(crate::Amount::parse_units("1.000004", 6).unwrap()),
+            "max_amount",
+        ),
     ];
     for (caps, name) in over {
         let (provider, sent) = fee_provider(caps).await;
@@ -3081,7 +3084,7 @@ async fn test_withdrawal_fee_counts_against_client_caps() {
 
     let at: [Caps; 2] = [
         |p| p.with_max_atomic_amount(U256::from(1_000_005u64)),
-        |p| p.with_max_amount("1.000005", 6).unwrap(),
+        |p| p.with_max_charge(crate::Amount::parse_units("1.000005", 6).unwrap()),
     ];
     for caps in at {
         let (provider, sent) = fee_provider(caps).await;

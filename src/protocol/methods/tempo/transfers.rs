@@ -8,7 +8,8 @@ use alloy::primitives::{Address, U256};
 use super::charge::{parse_split_memo_bytes, TempoChargeExt};
 use super::types::Split;
 use crate::error::MppError;
-use crate::evm::{parse_address, parse_amount};
+use crate::evm::parse_address;
+use crate::protocol::core::Amount;
 use crate::protocol::intents::ChargeRequest;
 
 /// Maximum number of splits allowed (primary + splits ≤ 11 calls).
@@ -115,9 +116,14 @@ pub fn get_transfers(
     let mut split_transfers = Vec::with_capacity(splits.len());
 
     for split in splits {
-        let amount = parse_amount(&split.amount).map_err(|_| {
-            MppError::invalid_challenge_reason(format!("Invalid split amount: {}", split.amount))
-        })?;
+        let amount = Amount::parse_atomic(&split.amount)
+            .map(|amount| amount.atomic())
+            .map_err(|_| {
+                MppError::invalid_challenge_reason(format!(
+                    "Invalid split amount: {}",
+                    split.amount
+                ))
+            })?;
 
         if amount.is_zero() {
             return Err(MppError::invalid_challenge_reason(

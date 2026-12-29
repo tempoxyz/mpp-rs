@@ -1,146 +1,42 @@
 //! Dollar amount to base unit conversion.
 //!
-//! Converts human-readable dollar amounts (e.g., `"0.10"`, `"1.50"`) to
-//! base units (e.g., `"100000"`, `"1500000"`) using integer arithmetic only.
+//! Superseded by [`Amount::parse_units`](crate::Amount::parse_units), which returns a
+//! typed amount. [`parse_dollar_amount`] stays as a deprecated wrapper.
 
-use std::fmt;
-
-/// Errors from dollar amount parsing.
-#[derive(Debug)]
-pub enum AmountError {
-    Empty,
-    InvalidFormat(String),
-    TooManyDecimals { given: usize, max: u32 },
-    ZeroOrNegative,
-    Overflow,
-}
-
-impl fmt::Display for AmountError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AmountError::Empty => write!(f, "amount cannot be empty"),
-            AmountError::InvalidFormat(s) => write!(f, "invalid amount format: {}", s),
-            AmountError::TooManyDecimals { given, max } => {
-                write!(
-                    f,
-                    "too many decimal places: {} given, max {} for this token",
-                    given, max
-                )
-            }
-            AmountError::ZeroOrNegative => write!(f, "amount must be greater than zero"),
-            AmountError::Overflow => write!(f, "amount too large"),
-        }
-    }
-}
-
-impl std::error::Error for AmountError {}
-
-impl From<AmountError> for crate::error::MppError {
-    fn from(e: AmountError) -> Self {
-        crate::error::MppError::InvalidAmount(e.to_string())
-    }
-}
+use crate::protocol::core::Amount;
+pub use crate::protocol::core::AmountError;
 
 /// Parse a dollar amount string to base units.
 ///
 /// Converts human-readable amounts like `"0.10"` or `"1.50"` to base unit
 /// strings like `"100000"` or `"1500000"` (with 6 decimals).
 ///
-/// Uses pure integer arithmetic — no floating point.
+/// Uses pure integer arithmetic — no floating point. Surrounding whitespace is
+/// trimmed. As before, amounts above `u128::MAX` and more than 38 decimals are
+/// an [`AmountError::Overflow`].
 ///
 /// # Arguments
 ///
 /// * `amount` - Dollar amount string (e.g., `"0.10"`, `"1"`, `"100.50"`)
 /// * `decimals` - Number of decimal places for the token (e.g., 6 for pathUSD)
 ///
-/// # Examples
-///
-/// ```
-/// use mpp::server::parse_dollar_amount;
-///
-/// assert_eq!(parse_dollar_amount("0.10", 6).unwrap(), "100000");
-/// assert_eq!(parse_dollar_amount("1", 6).unwrap(), "1000000");
-/// assert_eq!(parse_dollar_amount("1.50", 6).unwrap(), "1500000");
-/// assert_eq!(parse_dollar_amount("0.001", 6).unwrap(), "1000");
-/// assert_eq!(parse_dollar_amount("1.000001", 6).unwrap(), "1000001");
-/// ```
+#[deprecated(note = "use `Amount::parse_units`, which returns a typed `Amount`")]
 pub fn parse_dollar_amount(
     amount: &str,
     decimals: u32,
 ) -> std::result::Result<String, AmountError> {
-    let amount = amount.trim();
-    if amount.is_empty() {
-        return Err(AmountError::Empty);
-    }
-
-    if amount.starts_with('-') {
-        return Err(AmountError::ZeroOrNegative);
-    }
-
-    let (integer_part, frac_part) = match amount.split_once('.') {
-        Some((int, frac)) => {
-            if frac.is_empty() {
-                (int, "")
-            } else {
-                (int, frac)
-            }
-        }
-        None => (amount, ""),
-    };
-
-    if integer_part.is_empty() && frac_part.is_empty() {
-        return Err(AmountError::InvalidFormat(amount.to_string()));
-    }
-
-    if !integer_part.is_empty() && !integer_part.chars().all(|c| c.is_ascii_digit()) {
-        return Err(AmountError::InvalidFormat(amount.to_string()));
-    }
-    if !frac_part.is_empty() && !frac_part.chars().all(|c| c.is_ascii_digit()) {
-        return Err(AmountError::InvalidFormat(amount.to_string()));
-    }
-
-    let frac_len = frac_part.len();
-    if frac_len > decimals as usize {
-        return Err(AmountError::TooManyDecimals {
-            given: frac_len,
-            max: decimals,
-        });
-    }
-
-    let int_val: u128 = if integer_part.is_empty() {
-        0
-    } else {
-        integer_part
-            .parse()
-            .map_err(|_| AmountError::InvalidFormat(amount.to_string()))?
-    };
-
-    let frac_val: u128 = if frac_part.is_empty() {
-        0
-    } else {
-        frac_part
-            .parse()
-            .map_err(|_| AmountError::InvalidFormat(amount.to_string()))?
-    };
-
-    if decimals > 38 {
+    let decimals = u8::try_from(decimals)
+        .ok()
+        .filter(|decimals| *decimals <= 38)
+        .ok_or(AmountError::Overflow)?;
+    let amount = Amount::parse_units(amount.trim(), decimals)?;
+    if amount.to_u128().is_none() {
         return Err(AmountError::Overflow);
     }
-
-    let scale: u128 = 10u128.pow(decimals);
-    let frac_scale: u128 = 10u128.pow(decimals - frac_len as u32);
-
-    let base_units = int_val
-        .checked_mul(scale)
-        .and_then(|v| v.checked_add(frac_val.checked_mul(frac_scale)?))
-        .ok_or(AmountError::Overflow)?;
-
-    // Zero-amount charges are valid for identity/proof flows.
-    // Negative amounts are caught by the leading '-' check above.
-
-    Ok(base_units.to_string())
+    Ok(amount.to_string())
 }
 
+#[allow(deprecated)]
 #[cfg(test)]
 mod tests {
     use super::*;

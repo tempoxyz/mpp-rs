@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::protocol::core::{PaymentCredential, Receipt};
+use crate::protocol::core::{Amount, PaymentCredential, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ChargeMethod as ChargeMethodTrait, VerificationError};
 use crate::store::{AtomicStore, AtomicStoreExt, Change, MemoryStore, PutOptions};
@@ -90,9 +90,10 @@ impl PaymentIntentResponse {
         let amount = self
             .amount
             .as_u64()
-            .or_else(|| self.amount.as_str()?.parse().ok());
+            .map(Amount::from)
+            .or_else(|| Amount::parse_atomic(self.amount.as_str()?).ok());
         amount.is_some()
-            && request.amount.trim().parse::<u64>().ok() == amount
+            && Amount::parse_atomic(request.amount.trim()).ok() == amount
             && self
                 .currency
                 .as_str()
@@ -1241,9 +1242,12 @@ impl ChargeMethod {
         amount: &str,
         settlement: &ConnectSettlement,
     ) -> Result<(), VerificationError> {
-        let payment_amount: u64 = amount
-            .parse()
-            .map_err(|_| VerificationError::new("Stripe amount must be a non-negative integer."))?;
+        let payment_amount = Amount::parse_atomic(amount)
+            .ok()
+            .and_then(|amount| amount.to_u64())
+            .ok_or_else(|| {
+                VerificationError::new("Stripe amount must be a non-negative integer.")
+            })?;
         let non_empty = |value: Option<&str>, name: &str| match value {
             Some("") => Err(VerificationError::new(format!(
                 "Stripe Connect {name} must be non-empty."
@@ -1417,6 +1421,15 @@ impl ChargeMethod {
                         "credential externalId does not match this route request",
                     ));
                 }
+            }
+
+            // The amount is sent to Stripe as given and matched again as
+            // atomic digits when a pending charge is read, so one that is not
+            // digits is refused before Stripe is called.
+            if Amount::parse_atomic(&charge_request.amount).is_err() {
+                return Err(VerificationError::new(
+                    "Stripe amount must be a non-negative integer.",
+                ));
             }
 
             // Server-side Connect settlement, validated before Stripe is
@@ -3614,6 +3627,27 @@ mod tests {
                 "pi_1"
             );
             assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn refuses_an_amount_that_is_not_digits_before_calling_stripe() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            for amount in ["+1000", "-1000", "10.5", ""] {
+                let err =
+                    ChargeMethodTrait::broadcast(&method, &credential, &connect_request(amount))
+                        .await
+                        .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Stripe amount must be a non-negative integer."),
+                    "{amount}: {err}"
+                );
+            }
+            assert!(mock.creates_seen().is_empty());
+            assert!(record(&store, "spt_1").await.is_none());
         }
 
         #[tokio::test]

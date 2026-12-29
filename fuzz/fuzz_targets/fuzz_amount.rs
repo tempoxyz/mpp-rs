@@ -1,8 +1,9 @@
 //! Amount parsing.
 //!
 //! - `ChargeRequest::parse_amount` and `SessionRequest::parse_amount` agree.
-//! - `parse_units` never panics, returns a canonical base-unit integer
-//!   (`0|[1-9][0-9]*`), and one more decimal multiplies the result by ten.
+//! - `Amount::parse_units` never panics, returns a canonical base-unit integer
+//!   (`0|[1-9][0-9]*`), and one more decimal multiplies the result by ten, or
+//!   overflows 256 bits.
 //! - With `--features tempo`: the `u128` and `U256` parsers agree, and `get_transfers` conserves the amount: the transfers sum to
 //!   the total, none is zero, and the primary recipient comes first.
 //! - With `--features strict-amounts`: every parser rejects anything but
@@ -11,7 +12,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use mpp::{parse_units, ChargeRequest, SessionRequest};
+use mpp::{Amount, AmountError, ChargeRequest, SessionRequest};
 
 fuzz_target!(|input: (&str, u8, Vec<(&str, [u8; 20])>)| {
     let (amount, decimals, splits) = input;
@@ -36,18 +37,21 @@ fuzz_target!(|input: (&str, u8, Vec<(&str, [u8; 20])>)| {
     }
 
     let decimals = decimals.min(u8::MAX - 1);
-    if let Ok(units) = parse_units(amount, decimals) {
+    if let Ok(units) = Amount::parse_units(amount, decimals).map(|units| units.to_string()) {
         assert!(is_canonical(&units), "{units:?}");
         if decimals == 0 && digits {
             assert_eq!(units.parse::<u128>().ok(), parsed);
         }
-        let scaled = parse_units(amount, decimals + 1).expect("one more decimal still fits");
         let expected = if units == "0" {
             units
         } else {
             format!("{units}0")
         };
-        assert_eq!(scaled, expected);
+        match Amount::parse_units(amount, decimals + 1) {
+            Ok(scaled) => assert_eq!(scaled.to_string(), expected),
+            // One more decimal can leave 256 bits, and nothing else.
+            Err(error) => assert!(matches!(error, AmountError::Overflow), "{error}"),
+        }
     }
 
     #[cfg(feature = "tempo")]
