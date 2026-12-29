@@ -70,7 +70,7 @@ pub use events::{
 };
 #[allow(unused_imports)]
 pub(crate) use mpp::CredentialGate;
-pub use mpp::{Mpp, SessionVerifyResult};
+pub use mpp::{ChargeRoute, Mpp, SessionVerifyResult};
 
 // Re-export tempo types at server level for backward compatibility
 #[cfg(feature = "tempo")]

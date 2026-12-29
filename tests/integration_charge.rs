@@ -12,6 +12,8 @@
 //! ```
 
 #![cfg(feature = "integration")]
+// These tests exercise the deprecated `verify_charge*` shims too.
+#![allow(deprecated)]
 
 use std::num::NonZeroU64;
 use std::sync::Arc;

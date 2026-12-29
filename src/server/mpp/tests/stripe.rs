@@ -3,7 +3,7 @@ use super::*;
 // ==================== Stripe tests ====================
 
 #[cfg(feature = "stripe")]
-fn test_stripe_mpp() -> Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
+pub(super) fn test_stripe_mpp() -> Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
     use crate::server::{stripe, StripeConfig};
 
     Mpp::create_stripe(

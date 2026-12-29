@@ -684,6 +684,19 @@ where
         Ok(request)
     }
 
+    /// The [`ChargeRoute`](crate::server::ChargeRoute) for a route that
+    /// charges `amount` with [`charge_with_options()`](Self::charge_with_options):
+    /// what [`verify_route()`](Self::verify_route) holds a credential to.
+    #[cfg(feature = "tempo")]
+    pub fn charge_route(
+        &self,
+        amount: &str,
+        options: crate::server::ChargeOptions<'_>,
+    ) -> Result<crate::server::ChargeRoute<'static>> {
+        self.expected_charge_request(amount, options)
+            .map(crate::server::ChargeRoute::new)
+    }
+
     #[cfg(any(feature = "tempo", feature = "stripe"))]
     fn with_body_digest(&self, mut challenge: PaymentChallenge, body: &[u8]) -> PaymentChallenge {
         let digest = crate::body_digest::compute(body);
@@ -841,5 +854,18 @@ impl<S> Mpp<crate::protocol::methods::stripe::method::ChargeMethod, S> {
         self.stripe_charge_for(amount, options, false)?
             .request
             .decode()
+    }
+
+    /// The [`ChargeRoute`](crate::server::ChargeRoute) for a route that
+    /// charges `amount` with
+    /// [`stripe_charge_with_options()`](Self::stripe_charge_with_options):
+    /// what [`verify_route()`](Self::verify_route) holds a credential to.
+    pub fn stripe_charge_route(
+        &self,
+        amount: &str,
+        options: crate::server::StripeChargeOptions<'_>,
+    ) -> Result<crate::server::ChargeRoute<'static>> {
+        self.stripe_expected_charge_request(amount, options)
+            .map(crate::server::ChargeRoute::new)
     }
 }

@@ -11,6 +11,7 @@ use mpp::protocol::core::extract_payment_scheme;
 use mpp::protocol::methods::tempo::PATH_USD;
 use mpp::server::{
     tempo, ChargeOptions, Mpp, TempoChargeMethod, TempoConfig, TempoProvider, TempoRelayConfig,
+    VerificationError,
 };
 use mpp::{format_www_authenticate_many, parse_authorization, PrivateKeySigner};
 use std::sync::Arc;
@@ -77,10 +78,11 @@ async fn photo(State(payment): State<Arc<Payment>>, headers: HeaderMap) -> impl 
             .and_then(|value| extract_payment_scheme(value).ok_or(()))
             .and_then(|value| parse_authorization(value).map_err(|_| ()))
         {
-            match payment
-                .verify_charge_with_options(&credential, "0.01", photo_charge())
-                .await
-            {
+            let verified = match payment.charge_route("0.01", photo_charge()) {
+                Ok(route) => payment.verify_route(&credential, &route).await,
+                Err(e) => Err(VerificationError::new(e.to_string())),
+            };
+            match verified {
                 Ok(receipt) => {
                     return (
                         StatusCode::OK,
