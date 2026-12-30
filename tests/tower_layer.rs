@@ -3,15 +3,21 @@
 
 #![cfg(all(feature = "tower", feature = "tempo"))]
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, Response, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
-use mpp::server::middleware::{PaymentBodyLayer, PaymentLayer};
+use mpp::server::middleware::{PaymentBodyLayer, PaymentLayer, PaymentVerifier};
 use mpp::server::Mpp;
 use mpp::{
-    format_authorization, parse_www_authenticate, ChargeMethod, ChargeRequest, PaymentCredential,
-    PaymentPayload, Receipt, VerificationError, PAYMENT_RECEIPT_HEADER, WWW_AUTHENTICATE_HEADER,
+    format_authorization, parse_www_authenticate, ChargeMethod, ChargeRequest, MppError,
+    PaymentCredential, PaymentPayload, Receipt, VerificationError, PAYMENT_RECEIPT_HEADER,
+    WWW_AUTHENTICATE_HEADER,
 };
 use tower::ServiceExt;
 
@@ -144,4 +150,97 @@ async fn payment_body_layer_gates_axum_route() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+}
+
+/// Fails every credential with the error it builds.
+struct Refusing(fn() -> MppError);
+
+impl PaymentVerifier for Refusing {
+    fn challenge(&self) -> Result<String, String> {
+        Ok(
+            r#"Payment id="fresh", realm="r", method="tempo", intent="charge", request="e30""#
+                .to_string(),
+        )
+    }
+
+    fn verify(
+        &self,
+        _credential: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+        unreachable!("the layers verify through verify_credential")
+    }
+
+    fn verify_credential(
+        &self,
+        _credential: &str,
+        _body: Option<&[u8]>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, MppError>> + Send>> {
+        let error = (self.0)();
+        Box::pin(async move { Err(error) })
+    }
+}
+
+#[tokio::test]
+async fn verifier_can_deny_access_without_a_challenge() {
+    let denied: fn() -> MppError = || MppError::access_denied("payer is not allowed");
+    let replayed: fn() -> MppError = || MppError::CredentialReplayed(None);
+    for (error, status, problem_type) in [
+        (denied, StatusCode::FORBIDDEN, "access-denied"),
+        (replayed, StatusCode::PAYMENT_REQUIRED, "invalid-challenge"),
+    ] {
+        for body_layer in [false, true] {
+            let label = format!("{problem_type}, body layer: {body_layer}");
+            let handled = Arc::new(AtomicUsize::new(0));
+            let counter = handled.clone();
+            let app = Router::new().route(
+                "/premium",
+                post(move || async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    "paid"
+                }),
+            );
+            let app = if body_layer {
+                let layer = PaymentBodyLayer::new(Refusing(error));
+                app.route_layer(layer.with_problem_details(Body::from))
+            } else {
+                let layer = PaymentLayer::new(Refusing(error));
+                app.route_layer(layer.with_problem_details(Body::from))
+            };
+
+            let response = app
+                .oneshot(request("POST", "/premium", Some("Payment e30"), "query"))
+                .await
+                .unwrap();
+
+            assert_eq!(handled.load(Ordering::SeqCst), 0, "{label}");
+            assert_eq!(response.status(), status, "{label}");
+            assert_eq!(
+                response.headers().contains_key(WWW_AUTHENTICATE_HEADER),
+                status == StatusCode::PAYMENT_REQUIRED,
+                "{label}"
+            );
+            assert!(!response.headers().contains_key(PAYMENT_RECEIPT_HEADER));
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                problem["type"],
+                format!("https://paymentauth.org/problems/{problem_type}"),
+                "{label}"
+            );
+            if status == StatusCode::FORBIDDEN {
+                assert_eq!(
+                    problem,
+                    serde_json::json!({
+                        "type": "https://paymentauth.org/problems/access-denied",
+                        "title": "Access Denied",
+                        "status": 403,
+                        "detail": "Access denied: payer is not allowed.",
+                        "code": "access_denied",
+                    }),
+                    "{label}"
+                );
+            }
+        }
+    }
 }
