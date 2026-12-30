@@ -304,10 +304,10 @@ pub enum PaymentAnswer {
 /// [`PAYMENT_REQUIRED_CODE`] is payment required, and so is
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] when its `data.httpStatus` is 402 or
 /// absent. Either is [`PaymentAnswer::InvalidChallenge`] when its problem is
-/// `invalid-challenge`, and [`PaymentAnswer::CredentialFailed`] when it has any
-/// other problem but `payment-required`, `payment-expired` or
-/// `payment-action-required`, which don't say that the payment failed, or is a
-/// verification failure without a problem.
+/// `invalid-challenge`, and [`PaymentAnswer::CredentialFailed`] when its problem
+/// says that the Credential was rejected (`verification-failed`,
+/// `malformed-credential`, `invalid-payload`, `payment-insufficient` or
+/// `method-unsupported`), or it is a verification failure without a problem.
 /// Anything else is a rejection.
 pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
     let code = error.get("code").and_then(serde_json::Value::as_i64);
@@ -364,12 +364,17 @@ fn problem_answer(data: &serde_json::Value) -> Option<PaymentAnswer> {
     data.get("problem")?.get("type")?.as_str()?;
     Some(match core_problem(data) {
         Some("invalid-challenge") => PaymentAnswer::InvalidChallenge,
-        // The payment may still go through: it may have settled before it
-        // expired, or await the payer (such as 3D Secure).
-        Some("payment-required" | "payment-expired" | "payment-action-required") => {
-            PaymentAnswer::PaymentRequired
-        }
-        _ => PaymentAnswer::CredentialFailed,
+        Some(
+            "verification-failed"
+            | "malformed-credential"
+            | "invalid-payload"
+            | "payment-insufficient"
+            | "method-unsupported",
+        ) => PaymentAnswer::CredentialFailed,
+        // Any other problem doesn't prove that the payment failed: it may have
+        // settled before it expired, await the payer (such as 3D Secure), or be
+        // a problem this SDK doesn't know. Paying again could pay twice.
+        _ => PaymentAnswer::PaymentRequired,
     })
 }
 
@@ -1079,9 +1084,20 @@ mod tests {
                 CredentialFailed,
             ),
             (
+                PaymentErrorDetails::core("payment-insufficient"),
+                CredentialFailed,
+                CredentialFailed,
+            ),
+            // An unknown problem doesn't say that the payment failed.
+            (
                 PaymentErrorDetails::core("credit_insufficient"),
-                CredentialFailed,
-                CredentialFailed,
+                PaymentRequired,
+                PaymentRequired,
+            ),
+            (
+                PaymentErrorDetails::new("https://example.test/try-again").with_status(402),
+                PaymentRequired,
+                PaymentRequired,
             ),
             // It doesn't say whether the payment settled.
             (

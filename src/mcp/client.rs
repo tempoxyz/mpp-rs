@@ -445,8 +445,9 @@ impl<C: ToolCaller> ManagementTransport for McpManagement<'_, C> {
 /// While either is set, a charge Challenge offered again with an answer saying
 /// that its Credential failed ([`PaymentAnswer::CredentialFailed`]) is paid
 /// anew instead of getting the same Credential again, unless the payment is
-/// already on chain. A payment that a server calls failed while it still
-/// settles is therefore paid again: with `max_payments` 1 the call ends instead.
+/// already on chain. Any other answer gets the same Credential again. A payment
+/// that a server calls failed while it still settles is therefore paid again:
+/// with `max_payments` 1 the call ends instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallLimits {
