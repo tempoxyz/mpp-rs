@@ -740,7 +740,15 @@ where
                     if !replace && constant_time_eq(&previous.challenge().id, &challenge.id) =>
                 {
                     if limits.max_resends.is_some_and(|max| resends >= max) {
-                        let cause = refuse_resend(previous, &challenges).await;
+                        let failed = answer == Some(PaymentAnswer::CredentialFailed);
+                        let cause = if failed || previous.challenge().intent.as_str() == "session" {
+                            refuse_resend(previous, &challenges).await
+                        } else {
+                            // The server neither took the payment nor said that it
+                            // failed, so it may still settle: dropping it keeps
+                            // the provider's state, as for a lost response.
+                            Some(unknown_outcome(&previous))
+                        };
                         return Err(limit_exceeded(
                             PaymentLimit::MaxResends,
                             challenge,
@@ -2383,9 +2391,14 @@ mod tests {
                 assert_eq!(credential.challenge.id, sent[0]["challenge"]["id"]);
                 assert_eq!(credential.payload, sent[0]["payload"]);
                 assert_eq!(challenge, "charge-1");
-                assert!(cause.is_none());
+                // The server never said that the payment failed.
+                assert!(matches!(
+                    cause,
+                    Some(MppError::UnknownPaymentOutcome { reference: Some(id) }) if id == "charge-1"
+                ));
                 assert_eq!(provider.paid(), ["charge-1"]);
-                assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+                assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(provider.abandons.load(Ordering::SeqCst), 1);
             }
         }
 

@@ -684,7 +684,9 @@ pub enum MppError {
         credential: Option<SentCredential>,
         /// The Challenge the server's last answer asked to pay.
         challenge: Box<crate::protocol::core::PaymentChallenge>,
-        /// Why the payment already sent may still settle, when it may.
+        /// Why the payment already sent may still settle, when it may: set for
+        /// a charge that `max_resends` stopped without the server saying that
+        /// it failed. Reconcile it before paying again.
         #[source]
         cause: Option<Box<MppError>>,
     },
