@@ -178,18 +178,25 @@ pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
 /// is taken from `problem.status`. A `payment-outcome-unknown` problem
 /// offers no challenge, as in mppx: the payment may still settle. Neither does
 /// one with status 403, such as [`MppError::AccessDenied`]: paying again would
-/// not help. Nor does one with a delay set with [`MppError::with_retry_after`],
-/// such as a payment still settling: paying a new Challenge could pay twice.
+/// not help. A problem with a delay set with [`MppError::with_retry_after`],
+/// such as a payment still settling, is sent as `payment-outcome-unknown`,
+/// keeping its detail: clients neither pay again nor roll the payment back.
 #[allow(deprecated)]
 pub fn payment_required_error_with_problem(
     challenge: &PaymentChallenge,
     mut problem: crate::error::PaymentErrorDetails,
 ) -> McpPaymentError {
     problem.challenge_id = Some(challenge.id.clone());
-    let challenges = if problem.status == 403
-        || problem.retry_after.is_some()
-        || is_outcome_unknown_type(&problem.problem_type)
-    {
+    if problem.retry_after.is_some() {
+        problem.problem_type = format!(
+            "{}/{}",
+            crate::error::CORE_PROBLEM_TYPE_BASE,
+            crate::error::PAYMENT_OUTCOME_UNKNOWN_SUFFIX
+        );
+        problem.title = "Payment Outcome Unknown".to_string();
+        problem.status = 402;
+    }
+    let challenges = if problem.status == 403 || is_outcome_unknown_type(&problem.problem_type) {
         Vec::new()
     } else {
         vec![challenge.clone()]
@@ -858,6 +865,22 @@ mod tests {
                 !error["data"]["challenges"].as_array().unwrap().is_empty(),
                 offers_challenge
             );
+            // A payment still settling is an unknown outcome: no new payment
+            // and no rollback.
+            let answer = if offers_challenge {
+                PaymentAnswer::CredentialFailed
+            } else {
+                assert_eq!(
+                    error["data"]["problem"]["type"],
+                    "https://paymentauth.org/problems/payment-outcome-unknown"
+                );
+                assert!(error["data"]["problem"]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("settlement pending"));
+                PaymentAnswer::ServerError
+            };
+            assert_eq!(error_payment_answer(&error), answer);
         }
         // As mpp 0.32.0 servers sent a payment still settling.
         assert_eq!(
