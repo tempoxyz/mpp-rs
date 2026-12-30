@@ -787,7 +787,7 @@ pub(crate) struct PaymentTerms {
     method: String,
     intent: String,
     request: StableValue,
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     digest: Option<String>,
     header: Option<String>,
     opaque: Option<StableValue>,

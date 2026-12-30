@@ -699,10 +699,14 @@ fn changes_terms(
     if !constant_time_eq(&paid.id, &offered.id) {
         return false;
     }
-    let paid_terms = paid_terms.get_or_insert_with(|| paid.payment_terms());
-    let mut offered = offered.clone();
-    offered.description = paid.description.clone();
-    *paid_terms != offered.payment_terms()
+    let paid_terms = paid_terms.get_or_insert_with(|| {
+        let mut terms = paid.payment_terms();
+        terms.description = None;
+        terms
+    });
+    let mut offered = offered.payment_terms();
+    offered.description = None;
+    *paid_terms != offered
 }
 
 /// Settles a Credential whose Challenge the server offered again with other
