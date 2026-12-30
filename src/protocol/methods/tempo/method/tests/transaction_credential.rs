@@ -305,6 +305,89 @@ async fn test_unsponsored_simulation_answers_a_used_transaction_as_replayed() {
     }
 }
 
+/// As mppx's own-broadcast retry: a transaction this server sent for this
+/// Challenge, whose outcome was unknown, fails simulation once it lands.
+/// Validation then passes it on to be settled from its receipt, and answers
+/// one that reverted as such. Another Challenge's record is a replay, and a
+/// receipt for another transaction proves nothing.
+#[tokio::test]
+async fn test_validation_of_landed_own_broadcast() {
+    use crate::protocol::traits::ErrorCode;
+    use alloy::providers::mock::Asserter;
+
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    let request = challenge_bound_request(
+        Address::repeat_byte(0x20),
+        Address::repeat_byte(0x33),
+        U256::from(100u64),
+    );
+    let credential = transaction_credential(&request, &tx_bytes, None);
+    let key = format!("mpp:charge:own-broadcast:{tx_hash:#x}");
+    for (label, challenge_id, receipt_hash, status, expected) in [
+        ("landed", "challenge-123", tx_hash, "0x1", None),
+        (
+            "reverted",
+            "challenge-123",
+            tx_hash,
+            "0x0",
+            Some(Some(ErrorCode::TransactionFailed)),
+        ),
+        (
+            "another Challenge",
+            "challenge-456",
+            tx_hash,
+            "0x1",
+            Some(Some(ErrorCode::CredentialReplayed)),
+        ),
+        (
+            "another receipt",
+            "challenge-123",
+            B256::repeat_byte(0xaa),
+            "0x0",
+            Some(None),
+        ),
+    ] {
+        let store = Arc::new(crate::store::MemoryStore::new());
+        store
+            .put(
+                &key,
+                serde_json::json!({
+                    "challengeId": challenge_id,
+                    // 2100-01-01, in milliseconds.
+                    "expires": 4_102_444_800_000u64,
+                }),
+                crate::store::PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("nonce too low");
+        asserter.push_success(&serde_json::json!({
+            "transactionHash": receipt_hash,
+            "status": status,
+        }));
+        let provider =
+            alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+                .connect_mocked_client(asserter);
+        let method = ChargeMethod::new(provider).with_store(store.clone());
+        method.cached_chain_id.set(CHAIN_ID).unwrap();
+
+        let result = ChargeMethodTrait::validate(&method, &credential, &request).await;
+        match expected {
+            None => assert!(result.is_ok(), "{label}: {:?}", result.err()),
+            Some(code) => {
+                let error = result.expect_err(label);
+                assert_eq!(error.code, code, "{label}: {error}");
+            }
+        }
+        assert!(
+            store.get(&key).await.unwrap().is_some(),
+            "{label}: validation keeps the record"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_validate_binds_transaction_credential_source_to_sender() {
     use alloy::eips::Decodable2718;

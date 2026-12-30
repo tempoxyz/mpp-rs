@@ -726,7 +726,7 @@ where
     /// effort: it is written without a store TTL. The delete is conditional
     /// on the record still being lapsed, so it never removes a fresh record
     /// written in between.
-    async fn is_own_broadcast(
+    pub(super) async fn is_own_broadcast(
         &self,
         tx_hash: B256,
         challenge_id: &str,
