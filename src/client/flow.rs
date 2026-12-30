@@ -162,10 +162,12 @@ enum Prepaid {
 /// failures are returned as [`FlowError::Send`] with the exchange's own error,
 /// so callers keep its retry and delivery classification.
 ///
-/// A payment flow never pays inside another one's [`Exchange::send`]: for a
-/// request it could pay, it fails with [`MppError::InvalidConfig`] before
-/// anything is sent, whatever the request, since it would pay with its own provider and limits before the
-/// enclosing flow saw the `402`. This covers a `PaymentMiddleware` later in the
+/// A payment flow never pays inside the [`Exchange::send`] of another flow
+/// that could pay that send's request: for a request it could pay, it fails
+/// with [`MppError::InvalidConfig`] before anything is sent, whatever the
+/// request, since it would pay with its own provider and limits before the
+/// enclosing flow saw the `402`. A flow whose policy never pays its request
+/// leaves payment to flows below it. This covers a `PaymentMiddleware` later in the
 /// same chain, and any request a middleware or exchange below the flow pays
 /// while it waits on that send, such as a handler called in process that pays
 /// an upstream API. Pay such a request from a task spawned with
@@ -230,7 +232,12 @@ tokio::task_local! {
     /// runs there in the same task is part of that request, so no payment
     /// flow there may pay: it would pay before the enclosing flow saw the `402`,
     /// outside its provider's limits and callbacks.
-    static ENCLOSING_FLOW: ();
+    static ENCLOSING_FLOW: bool;
+}
+
+/// Whether this runs inside the send of a flow that could pay its request.
+fn enclosed() -> bool {
+    ENCLOSING_FLOW.try_with(|marked| *marked).unwrap_or(false)
 }
 
 /// Error of a payment flow that runs inside another flow's send.
@@ -240,8 +247,10 @@ fn nested_flow_error() -> HttpError {
     ))
 }
 
-/// An exchange whose sends are marked as enclosed by a payment flow.
-struct Enclosed<'a, X>(&'a mut X);
+/// An exchange whose sends are marked as enclosed by a payment flow when the
+/// flow could pay the request (the `bool`). A flow that never pays it leaves
+/// payment to a flow below it.
+struct Enclosed<'a, X>(&'a mut X, bool);
 
 impl<X: Exchange> Exchange for Enclosed<'_, X> {
     type Error = X::Error;
@@ -282,7 +291,9 @@ impl<X: Exchange> Exchange for Enclosed<'_, X> {
         &mut self,
         request: Request,
     ) -> impl Future<Output = Result<Response, Self::Error>> + Send {
-        ENCLOSING_FLOW.scope((), self.0.send(request))
+        // A flow that never pays keeps the mark of a flow around it.
+        let marked = self.1 || enclosed();
+        ENCLOSING_FLOW.scope(marked, self.0.send(request))
     }
 }
 
@@ -295,8 +306,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         mut request: Request,
         initial_response: Option<Response>,
     ) -> Result<Response, FlowError<X::Error>> {
-        let mut exchange = Enclosed(exchange);
-        let exchange = &mut exchange;
         // Snapshot any caller-set Accept-Payment header before injection.
         let caller_accept = request
             .headers()
@@ -316,10 +325,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 self.policy.allows(request.url())
             };
         // A request this flow could pay, sent inside another flow's send. One
-        // it never pays is sent as before.
-        if payment_allowed && ENCLOSING_FLOW.try_with(|()| ()).is_ok() {
+        // it never pays, or a response the caller already has that asks for no
+        // payment, goes through as before.
+        if payment_allowed
+            && enclosed()
+            && initial_response
+                .as_ref()
+                .is_none_or(|response| response.status() == StatusCode::PAYMENT_REQUIRED)
+        {
             return Err(FlowError::Payment(nested_flow_error()));
         }
+        let mut exchange = Enclosed(exchange, payment_allowed && self.max_payment_retries > 0);
+        let exchange = &mut exchange;
         let provider_accept = self.provider.accept_payment_header();
 
         // Inject only if the caller didn't set their own header AND the

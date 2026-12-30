@@ -28,8 +28,8 @@ use crate::protocol::core::PaymentChallenge;
 /// receives is not paid, so add middleware that rewrites the body before it.
 ///
 /// Only one payment flow pays a request: this middleware fails before sending
-/// anything when it runs inside another payment flow's send, such as a second
-/// `PaymentMiddleware` later in the same chain. See
+/// anything when it runs inside the send of another payment flow that could pay
+/// the request, such as a second `PaymentMiddleware` later in the same chain. See
 /// [`send_with_exchange`](crate::client::send_with_exchange).
 ///
 /// Payment failures are returned as [`HttpError`](crate::client::HttpError) inside

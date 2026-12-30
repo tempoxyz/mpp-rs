@@ -5473,3 +5473,37 @@ async fn payment_flow_inside_another_flows_send_is_refused() {
         }
     }
 }
+
+/// A payment flow that never pays a request, by its policy, leaves it to a
+/// flow below it; a non-402 response the caller already has is returned as is.
+#[tokio::test]
+async fn flow_that_never_pays_leaves_payment_below_it() {
+    let app = Router::new().route(
+        "/paid",
+        get(|request: Request<Body>| async move {
+            if is_paid(&request) {
+                StatusCode::OK.into_response()
+            } else {
+                payment_required("challenge-1", "charge")
+            }
+        }),
+    );
+    let url = spawn_server(app).await;
+    let outer = TestProvider::default();
+    let inner = TestProvider::default();
+    let response = ClientBuilder::new(reqwest::Client::new())
+        .with(
+            PaymentMiddleware::new(outer.clone()).with_accept_payment_policy(
+                AcceptPaymentPolicy::Origins(vec!["https://other.example".to_owned()]),
+            ),
+        )
+        .with(PaymentMiddleware::new(inner.clone()))
+        .build()
+        .get(format!("{url}/paid"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(outer.paid().is_empty());
+    assert_eq!(inner.paid(), ["challenge-1"]);
+}
