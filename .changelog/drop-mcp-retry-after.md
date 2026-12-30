@@ -2,4 +2,4 @@
 mpp: minor
 ---
 
-Removed `McpPaymentErrorData::retry_after`: MCP payment errors no longer carry `data.retryAfter`, which mppx does not send or read. The MCP client now treats a `verification-failed` answer as a failed Credential whether or not it carries `retryAfter`, as mppx does. Struct literals that set `retry_after` need updating.
+Stopped sending `data.retryAfter` in MCP payment errors, which mppx neither sends nor reads: an answer with a retry delay, such as a payment still settling, now offers no Challenge, so no client pays twice. `McpPaymentErrorData::retry_after` is deprecated and only read, from mpp 0.32.0 servers.

@@ -122,6 +122,14 @@ pub struct McpPaymentErrorData {
     /// RFC 9457 Problem Details for rich error context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<crate::error::PaymentErrorDetails>,
+    /// `retryAfter` as mpp 0.32.0 servers sent it. Read but never sent: an
+    /// answer with a retry delay now offers no Challenge instead.
+    #[deprecated(
+        since = "0.33.0",
+        note = "never sent; a problem with a retry delay offers no Challenge"
+    )]
+    #[serde(rename = "retryAfter", default, skip_serializing)]
+    pub retry_after: Option<u64>,
 }
 
 // ==================== Server-side helpers ====================
@@ -144,6 +152,7 @@ pub fn extract_credential(meta: &serde_json::Value) -> Option<PaymentCredential>
 }
 
 /// Create an MCP payment-required error response.
+#[allow(deprecated)]
 pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
     McpPaymentError {
         code: PAYMENT_REQUIRED_CODE,
@@ -152,6 +161,7 @@ pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
             http_status: 402,
             challenges: vec![challenge.clone()],
             problem: None,
+            retry_after: None,
         }),
     }
 }
@@ -168,13 +178,18 @@ pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
 /// is taken from `problem.status`. A `payment-outcome-unknown` problem
 /// offers no challenge, as in mppx: the payment may still settle. Neither does
 /// one with status 403, such as [`MppError::AccessDenied`]: paying again would
-/// not help.
+/// not help. Nor does one with a delay set with [`MppError::with_retry_after`],
+/// such as a payment still settling: paying a new Challenge could pay twice.
+#[allow(deprecated)]
 pub fn payment_required_error_with_problem(
     challenge: &PaymentChallenge,
     mut problem: crate::error::PaymentErrorDetails,
 ) -> McpPaymentError {
     problem.challenge_id = Some(challenge.id.clone());
-    let challenges = if problem.status == 403 || is_outcome_unknown_type(&problem.problem_type) {
+    let challenges = if problem.status == 403
+        || problem.retry_after.is_some()
+        || is_outcome_unknown_type(&problem.problem_type)
+    {
         Vec::new()
     } else {
         vec![challenge.clone()]
@@ -185,6 +200,7 @@ pub fn payment_required_error_with_problem(
         data: Some(McpPaymentErrorData {
             http_status: problem.status,
             challenges,
+            retry_after: None,
             problem: Some(problem),
         }),
     }
@@ -319,7 +335,9 @@ pub enum PaymentAnswer {
 /// `invalid-challenge`, and [`PaymentAnswer::CredentialFailed`] when its problem
 /// says that the Credential was rejected (`verification-failed`,
 /// `malformed-credential`, `invalid-payload`, `payment-insufficient` or
-/// `method-unsupported`), or it is a verification failure without a problem.
+/// `method-unsupported`), or it is a verification failure without a problem,
+/// unless `data.retryAfter`, as mpp 0.32.0 servers sent it, says that the
+/// failure is temporary.
 /// Anything else is a rejection.
 pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
     let code = error.get("code").and_then(serde_json::Value::as_i64);
@@ -334,7 +352,9 @@ pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
     {
         match data.and_then(problem_answer) {
             Some(answer) => answer,
-            None if code == Some(PAYMENT_VERIFICATION_FAILED_CODE.into()) => {
+            None if code == Some(PAYMENT_VERIFICATION_FAILED_CODE.into())
+                && !data.is_some_and(is_temporary) =>
+            {
                 PaymentAnswer::CredentialFailed
             }
             None => PaymentAnswer::PaymentRequired,
@@ -415,12 +435,18 @@ fn problem_answer(data: &serde_json::Value) -> Option<PaymentAnswer> {
             | "invalid-payload"
             | "payment-insufficient"
             | "method-unsupported",
-        ) => PaymentAnswer::CredentialFailed,
+        ) if !is_temporary(data) => PaymentAnswer::CredentialFailed,
         // Any other problem doesn't prove that the payment failed: it may have
         // settled before it expired, await the payer (such as 3D Secure), or be
         // a problem this SDK doesn't know. Paying again could pay twice.
         _ => PaymentAnswer::PaymentRequired,
     })
+}
+
+/// Whether a payment-required payload says when to send the same Credential
+/// again, so the payment it answers may still settle.
+fn is_temporary(data: &serde_json::Value) -> bool {
+    data.get("retryAfter").is_some_and(|value| !value.is_null())
 }
 
 /// The name of the core problem a payment-required payload carries, such as
@@ -812,24 +838,31 @@ mod tests {
     }
 
     #[test]
-    fn test_retry_after_is_not_sent_over_mcp() {
+    fn test_temporary_failure_is_not_a_failed_credential() {
         use crate::error::PaymentError as _;
 
-        let problem = MppError::verification_failed("settlement pending")
-            .with_retry_after(std::time::Duration::from_secs(5))
-            .to_problem_details(None);
-        let error = payment_required_error_with_problem(&test_challenge(), problem);
-        let error = serde_json::to_value(&error).unwrap();
-        assert!(error["data"].get("retryAfter").is_none());
-        assert!(error["data"]["problem"].get("retryAfter").is_none());
+        let settling = MppError::verification_failed("settlement pending");
+        for (error, offers_challenge) in [
+            (
+                settling.with_retry_after(std::time::Duration::from_secs(5)),
+                false,
+            ),
+            (MppError::verification_failed("amount mismatch"), true),
+        ] {
+            let problem = error.to_problem_details(None);
+            let error = payment_required_error_with_problem(&test_challenge(), problem);
+            let error = serde_json::to_value(&error).unwrap();
+            assert!(error["data"].get("retryAfter").is_none());
+            assert!(error["data"]["problem"].get("retryAfter").is_none());
+            assert_eq!(
+                !error["data"]["challenges"].as_array().unwrap().is_empty(),
+                offers_challenge
+            );
+        }
+        // As mpp 0.32.0 servers sent a payment still settling.
         assert_eq!(
-            error_payment_answer(&error),
-            PaymentAnswer::CredentialFailed
-        );
-        let meta = json!({PAYMENT_REQUIRED_META_KEY: error["data"]});
-        assert_eq!(
-            result_payment_answer(&meta),
-            Some(PaymentAnswer::CredentialFailed)
+            error_payment_answer(&json!({"code": -32043, "data": {"retryAfter": 1}})),
+            PaymentAnswer::PaymentRequired
         );
     }
 

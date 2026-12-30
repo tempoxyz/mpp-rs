@@ -447,8 +447,10 @@ impl<C: ToolCaller> ManagementTransport for McpManagement<'_, C> {
 /// While either is set, a charge Challenge offered again with an answer saying
 /// that its Credential failed ([`PaymentAnswer::CredentialFailed`]) is paid
 /// anew instead of getting the same Credential again, unless the payment is
-/// already on chain. Any other answer gets the same Credential again. With
-/// `max_payments` 1, a failed one ends the call instead.
+/// already on chain. Any other answer gets the same Credential again, as does a
+/// failure with a `retryAfter` delay, which mpp 0.32.0 servers sent for a payment
+/// still settling. One reported as failed without it is paid again: with
+/// `max_payments` 1 the call ends instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallLimits {
