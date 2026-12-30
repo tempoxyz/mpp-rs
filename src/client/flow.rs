@@ -171,8 +171,8 @@ enum Prepaid {
 /// same chain, and any request a middleware or exchange below the flow pays
 /// while it waits on that send, such as a handler called in process that pays
 /// an upstream API. Pay such a request from a task spawned with
-/// `tokio::spawn`, which does not inherit the flow. Provider and event callbacks
-/// run outside `send` and are not affected.
+/// `tokio::spawn`, which does not inherit the flow. Provider and event
+/// callbacks and identity provers run outside the mark and are not affected.
 pub async fn send_with_exchange<P: PaymentProvider, X: Exchange>(
     exchange: &mut X,
     request: Request,
@@ -232,11 +232,19 @@ tokio::task_local! {
     /// runs there in the same task is part of that request, so no payment
     /// flow there may pay: it would pay before the enclosing flow saw the `402`,
     /// outside its provider's limits and callbacks.
-    static ENCLOSING_FLOW: bool;
+    pub(crate) static ENCLOSING_FLOW: bool;
+}
+
+/// Starts and runs a future outside any enclosing flow's mark: hooks the
+/// client owns, such as identity provers, run there, so a request they pay is
+/// their own.
+pub(crate) fn unenclosed<F: Future>(start: impl FnOnce() -> F) -> impl Future<Output = F::Output> {
+    let future = ENCLOSING_FLOW.sync_scope(false, start);
+    ENCLOSING_FLOW.scope(false, future)
 }
 
 /// Whether this runs inside the send of a flow that could pay its request.
-fn enclosed() -> bool {
+pub(crate) fn enclosed() -> bool {
     ENCLOSING_FLOW.try_with(|marked| *marked).unwrap_or(false)
 }
 
@@ -293,7 +301,9 @@ impl<X: Exchange> Exchange for Enclosed<'_, X> {
     ) -> impl Future<Output = Result<Response, Self::Error>> + Send {
         // A flow that never pays keeps the mark of a flow around it.
         let marked = self.1 || enclosed();
-        ENCLOSING_FLOW.scope(marked, self.0.send(request))
+        // Marked while the exchange builds its future too, not only while it runs.
+        let send = ENCLOSING_FLOW.sync_scope(marked, || self.0.send(request));
+        ENCLOSING_FLOW.scope(marked, send)
     }
 }
 

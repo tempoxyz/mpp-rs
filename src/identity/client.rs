@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Request, Response, StatusCode, Url};
 
 use super::{requirements, BoxFuture, Requirement};
-use crate::client::flow::{Exchange, Waiting};
+use crate::client::flow::{unenclosed, Exchange, Waiting};
 use crate::client::HttpError;
 use crate::error::MppError;
 use crate::protocol::core::headers::{extract_payment_scheme, parse_received_authorization};
@@ -521,7 +521,8 @@ where
         }
         let context = ProveContext::create(challenge);
         for prover in &scoped {
-            if let Err(error) = prover.prove(&mut request, &context).await {
+            // Provers run outside the enclosing flow's mark, like other client hooks.
+            if let Err(error) = unenclosed(|| prover.prove(&mut request, &context)).await {
                 self.unsent = true;
                 return Err(X::Error::from(prover_failed(error)));
             }
@@ -547,7 +548,8 @@ async fn resend_headers(
     let mut resend = false;
     let mut combined: Vec<(HeaderName, Vec<u8>)> = Vec::new();
     for prover in identity.in_scope(request.url()) {
-        let Some(headers) = prover.retry(&parts, RetryContext { request }).await else {
+        let Some(headers) = unenclosed(|| prover.retry(&parts, RetryContext { request })).await
+        else {
             continue;
         };
         resend = true;
@@ -1066,6 +1068,48 @@ mod tests {
         assert!(!exchange.unsent());
         assert_eq!(exchange.inner.sent.len(), 1);
         assert_eq!(response.text().await.unwrap(), "token expired");
+    }
+
+    /// Records whether its hooks ran inside an enclosing flow's send.
+    struct SeesMark(Mutex<Vec<bool>>);
+
+    impl Prover for SeesMark {
+        fn scope(&self) -> &Scope {
+            &Scope::Any
+        }
+
+        fn prove<'a>(
+            &'a self,
+            _request: &'a mut Request,
+            _context: &'a ProveContext,
+        ) -> BoxFuture<'a, Result<(), ProverError>> {
+            self.0.lock().unwrap().push(crate::client::flow::enclosed());
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn retry<'a>(
+            &'a self,
+            _response: &'a ResponseParts,
+            _context: RetryContext<'a>,
+        ) -> BoxFuture<'a, Option<HeaderMap>> {
+            self.0.lock().unwrap().push(crate::client::flow::enclosed());
+            Box::pin(std::future::ready(None))
+        }
+    }
+
+    /// Prover hooks run outside a payment flow's mark, so a request they pay,
+    /// such as buying an attestation, is not refused as nested.
+    #[tokio::test]
+    async fn provers_run_outside_an_enclosing_flow() {
+        let prover = Arc::new(SeesMark(Mutex::default()));
+        let identity = IdentityClient::new(vec![prover.clone() as Arc<dyn Prover>]).unwrap();
+        let mut exchange = IdentityExchange::new(answering(401, Vec::new()), &identity);
+        let send = exchange.send(paid_get("https://api.example/paid", 300));
+        crate::client::flow::ENCLOSING_FLOW
+            .scope(true, send)
+            .await
+            .unwrap();
+        assert_eq!(*prover.0.lock().unwrap(), [false, false]);
     }
 
     /// Answers with a 401 whose body is past the copy's bound.
