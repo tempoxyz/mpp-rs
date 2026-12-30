@@ -5528,3 +5528,52 @@ async fn nested_flow_without_retries_sends_its_request() {
     assert!(outer.paid().is_empty());
     assert!(inner.paid().is_empty());
 }
+
+/// A flow with no retries that sends a prepaid credential pays the request, so
+/// a flow below its send is refused.
+#[tokio::test]
+async fn prepaid_send_without_retries_refuses_nested_payment() {
+    let app = Router::new()
+        .route("/paid", get(|| async { StatusCode::OK }))
+        .route(
+            "/upstream",
+            get(|request: Request<Body>| async move {
+                if is_paid(&request) {
+                    StatusCode::OK.into_response()
+                } else {
+                    payment_required("challenge-2", "charge")
+                }
+            }),
+        );
+    let url = spawn_server(app).await;
+    let outer = TestProvider {
+        prepaid: true,
+        ..TestProvider::default()
+    };
+    let upstream = TestProvider::default();
+    let client = reqwest::Client::new();
+    let request = client.get(format!("{url}/paid")).build().unwrap();
+    let mut exchange = PaysUpstream {
+        client,
+        upstream: format!("{url}/upstream"),
+        provider: upstream.clone(),
+        policy: AcceptPaymentPolicy::Always,
+        spawn: false,
+    };
+    let result = send_with_exchange(
+        &mut exchange,
+        request,
+        &outer,
+        &AcceptPaymentPolicy::Always,
+        &ClientEvents::default(),
+        0,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(FlowError::Send(HttpError::Payment(
+            MppError::InvalidConfig(_)
+        )))
+    ));
+    assert!(upstream.paid().is_empty());
+}

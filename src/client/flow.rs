@@ -444,6 +444,10 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 true
             }
         });
+        // A request sent with a prepaid credential is paid by this flow.
+        if prepaid.is_some() {
+            exchange.1 = true;
+        }
         let mut resp = match (initial_response, prepaid, &payment_context) {
             (Some(response), _, _) => response,
             (None, Some((challenge, credential)), Some(context)) => match self
