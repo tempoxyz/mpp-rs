@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.32.0 (2026-12-30)
+
+### Minor Changes
+
+- Added `McpClient::with_max_payments` and `with_max_resends`, and `call_tool_with_limits` to override them for one call, limiting how many new Credentials an MCP tool call may create and how often it may send one again, as mppx's `maxPayments` and `maxResends` do; a call over a limit fails with the new `MppError::PaymentLimitExceeded`. `PaymentAnswer` gains `CredentialFailed` and `McpPaymentErrorData` gains `retry_after`, so exhaustive matches on `MppError` or `PaymentAnswer` and struct literals need updating. (by @brendanjryan, [#944](https://github.com/tempoxyz/mpp-rs/pull/944))
+- Added `MppError::AccessDenied`, which a `PaymentVerifier` returns to deny access after checking a payment: `PaymentLayer` and `PaymentBodyLayer` answer it with a `403` `access-denied` problem and no Challenge, so clients do not pay again. Exhaustive matches on `MppError` need the new variant. (by @brendanjryan, [#944](https://github.com/tempoxyz/mpp-rs/pull/944))
+- Added an optional async `with_on_challenge` callback to `ClientEvents` (for `Fetch` and `PaymentMiddleware`), `ChargeClient` and `McpClient` that can decline a selected Challenge before anything is paid, as mppx's `onChallenge` does: HTTP clients then return the server's `402` response and MCP clients fail with the new `MppError::PaymentDeclined`. A callback error fails with the new `MppError::OnChallengeFailed`; exhaustive matches on `MppError` need both variants. (by @brendanjryan, [#944](https://github.com/tempoxyz/mpp-rs/pull/944))
+
+### Patch Changes
+
+- Added `server::accept_payment::negotiate`, which orders Challenges a server built itself by a request's `Accept-Payment` header, as mppx's `AcceptPayment.negotiate` and this crate's `server::compose` do. (by @brendanjryan, [#944](https://github.com/tempoxyz/mpp-rs/pull/944))
+
 ## 0.31.0 (2026-12-30)
 
 ### Minor Changes
