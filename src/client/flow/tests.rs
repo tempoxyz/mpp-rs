@@ -5577,3 +5577,79 @@ async fn prepaid_send_without_retries_refuses_nested_payment() {
     ));
     assert!(upstream.paid().is_empty());
 }
+
+/// Pays upstream only for a request that carries no credential.
+struct PaysUpstreamWhenUnpaid(PaysUpstream);
+
+impl Exchange for PaysUpstreamWhenUnpaid {
+    type Error = HttpError;
+
+    async fn send(&mut self, request: reqwest::Request) -> Result<reqwest::Response, HttpError> {
+        if request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION)
+        {
+            return self
+                .0
+                .client
+                .execute(request)
+                .await
+                .map_err(HttpError::request);
+        }
+        Box::pin(self.0.send(request)).await
+    }
+}
+
+/// After a prepaid credential is refused, the request sent again without it
+/// is not paid by the flow, so a payment below it is not refused.
+#[tokio::test]
+async fn unpaid_send_after_a_refused_prepaid_credential_leaves_payment_below_it() {
+    let app = Router::new()
+        .route(
+            "/paid",
+            get(|request: Request<Body>| async move {
+                if is_paid(&request) {
+                    StatusCode::GONE
+                } else {
+                    StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/upstream",
+            get(|request: Request<Body>| async move {
+                if is_paid(&request) {
+                    StatusCode::OK.into_response()
+                } else {
+                    payment_required("challenge-2", "charge")
+                }
+            }),
+        );
+    let url = spawn_server(app).await;
+    let outer = TestProvider {
+        prepaid: true,
+        ..TestProvider::default()
+    };
+    let upstream = TestProvider::default();
+    let client = reqwest::Client::new();
+    let request = client.get(format!("{url}/paid")).build().unwrap();
+    let mut exchange = PaysUpstreamWhenUnpaid(PaysUpstream {
+        client,
+        upstream: format!("{url}/upstream"),
+        provider: upstream.clone(),
+        policy: AcceptPaymentPolicy::Always,
+        spawn: false,
+    });
+    let resp = send_with_exchange(
+        &mut exchange,
+        request,
+        &outer,
+        &AcceptPaymentPolicy::Always,
+        &ClientEvents::default(),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(upstream.paid().len(), 1);
+}

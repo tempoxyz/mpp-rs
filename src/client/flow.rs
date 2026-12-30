@@ -299,8 +299,10 @@ impl<X: Exchange> Exchange for Enclosed<'_, X> {
         &mut self,
         request: Request,
     ) -> impl Future<Output = Result<Response, Self::Error>> + Send {
-        // A flow that never pays keeps the mark of a flow around it.
-        let marked = self.1 || enclosed();
+        // A request that carries a credential is paid, even by a flow that
+        // answers no 402 (a prepaid one); a flow that never pays keeps the mark
+        // of a flow around it.
+        let marked = self.1 || carries_payment_credential(request.headers()) || enclosed();
         // Marked while the exchange builds its future too, not only while it runs.
         let send = ENCLOSING_FLOW.sync_scope(marked, || self.0.send(request));
         ENCLOSING_FLOW.scope(marked, send)
@@ -454,10 +456,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 true
             }
         });
-        // A request sent with a prepaid credential is paid by this flow.
-        if prepaid.is_some() {
-            exchange.1 = true;
-        }
         let mut resp = match (initial_response, prepaid, &payment_context) {
             (Some(response), _, _) => response,
             (None, Some((challenge, credential)), Some(context)) => match self
