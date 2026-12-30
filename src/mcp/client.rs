@@ -4,7 +4,7 @@
 //! [`ToolCaller`] adapts a concrete MCP SDK. The wrapper deliberately knows
 //! nothing about one SDK's request, result, or error types.
 
-use std::{future::Future, sync::Mutex};
+use std::{future::Future, pin::pin, sync::Mutex};
 
 use time::OffsetDateTime;
 
@@ -17,7 +17,7 @@ use crate::{
         challenge_selection::{
             expired_payment_error, select_supported_challenge, ChallengeSelectionError,
         },
-        on_challenge::{allows_payment, ChallengeDecision, OnChallenge},
+        on_challenge::{approve, ChallengeDecision, OnChallenge},
         payment_lifecycle::{Event, PaymentLifecycle, ProblemKind, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
@@ -151,7 +151,9 @@ impl<P> McpPayment<P> {
     /// [`ChallengeDecision::Decline`] pays nothing and fails with
     /// [`MppError::PaymentDeclined`]; an error pays nothing and fails with
     /// [`MppError::OnChallengeFailed`]. Neither tries another offer. It is not
-    /// asked about a Credential sent again. Replaces a callback set before.
+    /// asked about a Credential sent again, or a payment the provider resumes
+    /// ([`PaymentProvider::resumes_payment`]), whose funds already moved.
+    /// Replaces a callback set before.
     pub fn with_on_challenge<F, Fut>(mut self, callback: F) -> Self
     where
         F: Fn(PaymentChallenge) -> Fut + Send + Sync + 'static,
@@ -330,34 +332,32 @@ where
         challenge: PaymentChallenge,
         management: Option<&dyn ManagementTransport>,
     ) -> Result<PendingPayment<P>, MppError> {
-        if !allows_payment(self.on_challenge.as_ref(), lifecycle, &challenge).await? {
-            return Err(MppError::PaymentDeclined);
-        }
-        // The callback may have taken longer than the Challenge had left.
-        if self.on_challenge.is_some() && challenge.is_expired() {
-            return Err(expired_payment_error(&challenge));
-        }
+        let callback = self.on_challenge.as_ref();
+        let approval = approve(callback, &self.provider, lifecycle, &challenge)
+            .await?
+            .ok_or(MppError::PaymentDeclined)?;
         lifecycle.dispatch(Event::Create)?;
         // A Zone withdrawal still settling is resumed for this challenge,
         // not paid again.
-        let credential = crate::client::resume_pending_settlement(
-            crate::client::DEFAULT_MAX_PAYMENT_RETRIES,
-            || async {
-                match management {
-                    Some(management) => {
-                        self.provider
-                            .pay_with_management(&challenge, self.context.clone(), management)
-                            .await
+        let credential = approval
+            .run(pin!(crate::client::resume_pending_settlement(
+                crate::client::DEFAULT_MAX_PAYMENT_RETRIES,
+                || async {
+                    match management {
+                        Some(management) => {
+                            self.provider
+                                .pay_with_management(&challenge, self.context.clone(), management)
+                                .await
+                        }
+                        None => {
+                            self.provider
+                                .pay_with_context(&challenge, self.context.clone())
+                                .await
+                        }
                     }
-                    None => {
-                        self.provider
-                            .pay_with_context(&challenge, self.context.clone())
-                            .await
-                    }
-                }
-            },
-        )
-        .await?;
+                },
+            )))
+            .await?;
         Ok(PendingPayment::new(
             self.provider.clone(),
             challenge,

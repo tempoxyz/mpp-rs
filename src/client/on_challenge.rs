@@ -7,7 +7,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use super::challenge_selection::expired_payment_error;
 use super::payment_lifecycle::{Event, PaymentLifecycle};
+use super::provider::PaymentProvider;
+use super::spend::resume_only;
 use crate::error::MppError;
 use crate::protocol::core::PaymentChallenge;
 
@@ -51,25 +54,52 @@ impl OnChallenge {
     }
 }
 
-/// Whether `callback`, when one is set, lets the client pay `challenge`, which
-/// `lifecycle` has selected. Every client flow asks here before its provider
-/// does anything for the Challenge; a declined Challenge ends the lifecycle.
-pub(crate) async fn allows_payment(
+/// Leave to pay a Challenge.
+pub(crate) struct Approval {
+    /// The callback was not asked because the provider resumes an earlier
+    /// payment, so it may only do that.
+    resume_only: bool,
+}
+
+impl Approval {
+    /// Runs `payment`, the provider paying the approved Challenge. Pinned by
+    /// the caller, so that the large payment future is stored only once.
+    pub(crate) async fn run<F: Future>(self, payment: Pin<&mut F>) -> F::Output {
+        if self.resume_only {
+            resume_only(payment).await
+        } else {
+            payment.await
+        }
+    }
+}
+
+/// Leave for `provider` to pay `challenge`, which `lifecycle` has selected, or
+/// `None` when `callback` declines it, which ends the lifecycle. Every client
+/// flow asks here before its provider does anything for the Challenge.
+pub(crate) async fn approve<P: PaymentProvider>(
     callback: Option<&OnChallenge>,
+    provider: &P,
     lifecycle: &mut PaymentLifecycle,
     challenge: &PaymentChallenge,
-) -> Result<bool, MppError> {
+) -> Result<Option<Approval>, MppError> {
     let Some(OnChallenge(callback)) = callback else {
-        return Ok(true);
+        return Ok(Some(Approval { resume_only: false }));
     };
+    // Its funds already moved, so declining would only lose what they paid
+    // for, as `LimitedProvider` does not check it again.
+    if provider.resumes_payment(challenge) {
+        return Ok(Some(Approval { resume_only: true }));
+    }
     match callback(challenge.clone())
         .await
         .map_err(MppError::OnChallengeFailed)?
     {
-        ChallengeDecision::Allow => Ok(true),
+        // The callback may have taken longer than the Challenge had left.
+        ChallengeDecision::Allow if challenge.is_expired() => Err(expired_payment_error(challenge)),
+        ChallengeDecision::Allow => Ok(Some(Approval { resume_only: false })),
         ChallengeDecision::Decline => {
             lifecycle.dispatch(Event::Decline)?;
-            Ok(false)
+            Ok(None)
         }
     }
 }

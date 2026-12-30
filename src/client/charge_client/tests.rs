@@ -22,6 +22,8 @@ struct Provider {
     prepaid: Option<PaymentChallenge>,
     replacement: Option<PaymentChallenge>,
     refresh_first: bool,
+    /// Answers `resumes_payment`, and then checks that it may only resume.
+    resumes: bool,
 }
 
 impl PaymentProvider for Provider {
@@ -63,7 +65,16 @@ impl PaymentProvider for Provider {
         ))
     }
 
+    fn resumes_payment(&self, _: &PaymentChallenge) -> bool {
+        self.resumes
+    }
+
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+        #[cfg(feature = "tempo")]
+        assert_eq!(
+            crate::client::tempo::zone::ensure_not_resume_only(challenge).is_err(),
+            self.resumes
+        );
         self.paid.lock().unwrap().push(challenge.id.clone());
         Ok(PaymentCredential::new(
             challenge.to_echo(),
@@ -897,4 +908,25 @@ async fn on_challenge_turns_off_prepaid_credentials_and_precedes_event_handlers(
     assert_eq!(provider.prepaid_calls.load(Ordering::SeqCst), 0);
     assert_eq!(received.load(Ordering::SeqCst), 0);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn on_challenge_is_not_asked_about_a_resumed_payment() {
+    let (url, _) = two_offer_server().await;
+    let client = client().with_on_challenge(|_| async { Ok(ChallengeDecision::Decline) });
+    let provider = Provider {
+        resumes: true,
+        ..Provider::default()
+    };
+    let response = client
+        .send_with_payment(
+            client
+                .request(Method::GET, url)
+                .header(ACCEPT_PAYMENT_HEADER, "test/charge"),
+            &provider,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(*provider.paid.lock().unwrap(), ["first"]);
 }

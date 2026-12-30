@@ -308,8 +308,10 @@ impl ClientEvents {
     ///
     /// It is asked about each Challenge the client is about to pay: again when
     /// the server answers a payment with a new Challenge, or when the provider
-    /// needs a fresh one or replaces it with other terms, but not when the
-    /// same Credential is sent again.
+    /// needs a fresh one or replaces it with other terms. It is not asked when
+    /// the same Credential is sent again, or when the provider resumes a
+    /// payment whose funds already moved
+    /// ([`resumes_payment`](super::PaymentProvider::resumes_payment)).
     /// While it is set, the provider's
     /// [`prepaid_credential`](super::PaymentProvider::prepaid_credential) is
     /// not used, so no request pays before the callback is asked.
