@@ -13,7 +13,7 @@ use reqwest::header::{HeaderMap, HeaderValue, HOST};
 use reqwest_middleware::ClientBuilder;
 use tokio::net::TcpListener;
 
-use crate::client::flow::{send_with_exchange, Exchange};
+use crate::client::flow::{send_with_exchange, Exchange, FlowError};
 use crate::client::{
     AcceptPaymentPolicy, ClientEvent, ClientEventKind, ClientEvents, Fetch, HttpError,
     PaymentContext, PaymentFailureReason, PaymentMiddleware, PaymentProvider,
@@ -5329,4 +5329,147 @@ async fn exchange_that_rewrites_the_body_skips_the_digest_check() {
         .unwrap_or_else(|_| panic!("expected the rewritten request to be paid"));
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(provider.paid(), ["rewritten"]);
+}
+
+/// A second payment middleware later in the same chain is refused before
+/// anything is sent or paid: it would pay before the first one saw the 402.
+#[tokio::test]
+async fn nested_payment_middleware_is_refused() {
+    let served = Arc::new(AtomicU32::new(0));
+    let app = Router::new().route(
+        "/paid",
+        get({
+            let served = served.clone();
+            move || {
+                served.fetch_add(1, Ordering::SeqCst);
+                async { payment_required("challenge-1", "charge") }
+            }
+        }),
+    );
+    let url = spawn_server(app).await;
+    let outer = TestProvider::default();
+    let inner = TestProvider::default();
+    let err = ClientBuilder::new(reqwest::Client::new())
+        .with(PaymentMiddleware::new(outer.clone()))
+        .with(PaymentMiddleware::new(inner.clone()))
+        .build()
+        .get(format!("{url}/paid"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot send through another payment flow"),
+        "{err}"
+    );
+    assert!(outer.paid().is_empty());
+    assert!(inner.paid().is_empty());
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
+/// An exchange that pays another request while it sends the flow's request,
+/// as a handler called in process that pays an upstream API.
+struct PaysUpstream {
+    client: reqwest::Client,
+    upstream: String,
+    provider: TestProvider,
+    policy: AcceptPaymentPolicy,
+    spawn: bool,
+}
+
+impl Exchange for PaysUpstream {
+    type Error = HttpError;
+
+    async fn send(&mut self, request: reqwest::Request) -> Result<reqwest::Response, HttpError> {
+        let upstream = self.client.get(&self.upstream);
+        let provider = self.provider.clone();
+        let policy = self.policy.clone();
+        if self.spawn {
+            tokio::spawn(
+                async move { upstream.send_with_payment_policy(&provider, &policy).await },
+            )
+            .await
+            .unwrap()?;
+        } else {
+            upstream
+                .send_with_payment_policy(&provider, &policy)
+                .await?;
+        }
+        self.client
+            .execute(request)
+            .await
+            .map_err(HttpError::request)
+    }
+}
+
+/// A payment flow below another flow's send is refused, whatever request it
+/// could pay; one in a spawned task, which does not inherit the flow, is paid,
+/// and one whose policy never pays is sent unpaid.
+#[tokio::test]
+async fn payment_flow_inside_another_flows_send_is_refused() {
+    for (spawn, policy) in [
+        (false, AcceptPaymentPolicy::Always),
+        (true, AcceptPaymentPolicy::Always),
+        (false, AcceptPaymentPolicy::Disabled),
+    ] {
+        let disabled = matches!(policy, AcceptPaymentPolicy::Disabled);
+        let app = Router::new()
+            .route(
+                "/paid",
+                get(|request: Request<Body>| async move {
+                    if is_paid(&request) {
+                        StatusCode::OK.into_response()
+                    } else {
+                        payment_required("challenge-1", "charge")
+                    }
+                }),
+            )
+            .route(
+                "/upstream",
+                get(|request: Request<Body>| async move {
+                    if is_paid(&request) {
+                        StatusCode::OK.into_response()
+                    } else {
+                        payment_required("challenge-2", "charge")
+                    }
+                }),
+            );
+        let url = spawn_server(app).await;
+        let outer = TestProvider::default();
+        let upstream = TestProvider::default();
+        let client = reqwest::Client::new();
+        let request = client.get(format!("{url}/paid")).build().unwrap();
+        let mut exchange = PaysUpstream {
+            client,
+            upstream: format!("{url}/upstream"),
+            provider: upstream.clone(),
+            policy,
+            spawn,
+        };
+
+        let result = send_with_exchange(
+            &mut exchange,
+            request,
+            &outer,
+            &AcceptPaymentPolicy::Always,
+            &ClientEvents::default(),
+            1,
+        )
+        .await;
+
+        if spawn || disabled {
+            assert_eq!(result.ok().unwrap().status(), StatusCode::OK);
+            assert_eq!(upstream.paid().is_empty(), disabled);
+            assert_eq!(outer.paid(), ["challenge-1"]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(FlowError::Send(HttpError::Payment(
+                    MppError::InvalidConfig(_)
+                )))
+            ));
+            assert!(upstream.paid().is_empty());
+            assert!(outer.paid().is_empty());
+        }
+    }
 }
