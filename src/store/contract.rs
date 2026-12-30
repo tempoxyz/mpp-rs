@@ -15,6 +15,7 @@ use super::{
 /// Runs every check against `store`.
 pub(crate) async fn run<S: AtomicStore + 'static>(store: Arc<S>) {
     base(&*store).await;
+    unreadable_values(&*store).await;
     ttl(&*store).await;
     update_changes(&*store).await;
     escaped_values(&*store).await;
@@ -45,6 +46,16 @@ async fn base(store: &dyn Store) {
     store.delete("base").await.unwrap();
     assert_eq!(store.get("base").await.unwrap(), None);
     store.delete("base").await.unwrap();
+}
+
+/// A value that can't be read back is refused, keeping the one stored before.
+async fn unreadable_values(store: &dyn Store) {
+    let options = PutOptions::default;
+    store.put("unreadable", json!(1), options()).await.unwrap();
+    // serde_json reads an object that starts with this key as its `RawValue`.
+    let reserved = json!({"$serde_json::private::RawValue": "1", "a": 1});
+    assert!(store.put("unreadable", reserved, options()).await.is_err());
+    assert_eq!(store.get("unreadable").await.unwrap(), Some(json!(1)));
 }
 
 async fn ttl<S: AtomicStore>(store: &S) {

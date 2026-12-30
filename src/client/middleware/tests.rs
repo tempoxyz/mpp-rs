@@ -223,6 +223,49 @@ mod integration {
     }
 
     #[tokio::test]
+    async fn test_middleware_on_challenge_declines_whichever_order_events_are_set() {
+        for events_last in [false, true] {
+            let (_, www_auth) = test_challenge();
+            let app = Router::new().route(
+                "/paid",
+                get(move || async move {
+                    (
+                        AxumStatusCode::PAYMENT_REQUIRED,
+                        [(WWW_AUTH_NAME, www_auth)],
+                        "pay up",
+                    )
+                }),
+            );
+            let base_url = spawn_server(app).await;
+            let provider = TestProvider::new();
+            let middleware = PaymentMiddleware::new(provider.clone());
+            let decline = |_| async { Ok(ChallengeDecision::Decline) };
+            let middleware = if events_last {
+                middleware
+                    .with_on_challenge(decline)
+                    .with_events(ClientEvents::default())
+            } else {
+                middleware
+                    .with_events(ClientEvents::default())
+                    .with_on_challenge(decline)
+            };
+            let client = ClientBuilder::new(reqwest::Client::new())
+                .with(middleware)
+                .build();
+
+            let resp = client
+                .get(format!("{}/paid", base_url))
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(resp.text().await.unwrap(), "pay up");
+            assert_eq!(provider.call_count(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn test_middleware_pays_challenge_with_raw_latin1_bytes() {
         let www_auth = axum::http::HeaderValue::from_bytes(
                 b"Payment id=\"latin1\", realm=\"caf\xe9\", method=\"tempo\", intent=\"charge\", request=\"e30\"",
@@ -1186,10 +1229,42 @@ mod integration {
     }
 
     #[tokio::test]
-    async fn test_policy_default_requires_explicit_preference() {
+    async fn test_policy_default_advertises_provider_methods() {
         let (base_url, captured) = spawn_header_capture().await;
         let client = ClientBuilder::new(reqwest::Client::new())
             .with(PaymentMiddleware::new(AdvertisingProvider))
+            .build();
+        client
+            .get(format!("{}/probe", base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(captured.lock().unwrap().as_deref(), Some("tempo/charge"));
+    }
+
+    #[tokio::test]
+    async fn test_default_policy_keeps_caller_header() {
+        let (base_url, captured) = spawn_header_capture().await;
+        let client = ClientBuilder::new(reqwest::Client::new())
+            .with(PaymentMiddleware::new(AdvertisingProvider))
+            .build();
+        client
+            .get(format!("{}/probe", base_url))
+            .header("Accept-Payment", "stripe/charge")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(captured.lock().unwrap().as_deref(), Some("stripe/charge"));
+    }
+
+    #[tokio::test]
+    async fn test_policy_explicit_requires_request_preference() {
+        let (base_url, captured) = spawn_header_capture().await;
+        let client = ClientBuilder::new(reqwest::Client::new())
+            .with(
+                PaymentMiddleware::new(AdvertisingProvider)
+                    .with_accept_payment_policy(AcceptPaymentPolicy::Explicit),
+            )
             .build();
         client
             .get(format!("{}/probe", base_url))

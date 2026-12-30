@@ -122,6 +122,16 @@ pub struct McpPaymentErrorData {
     /// RFC 9457 Problem Details for rich error context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<crate::error::PaymentErrorDetails>,
+    /// Seconds after which the client may send the same Credential again, for
+    /// a temporary failure such as a payment still settling
+    /// ([`MppError::with_retry_after`]). MCP has no `Retry-After` header, so
+    /// it is sent as `retryAfter`, which clients of other SDKs ignore.
+    #[serde(
+        rename = "retryAfter",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retry_after: Option<u64>,
 }
 
 // ==================== Server-side helpers ====================
@@ -152,6 +162,7 @@ pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
             http_status: 402,
             challenges: vec![challenge.clone()],
             problem: None,
+            retry_after: None,
         }),
     }
 }
@@ -166,13 +177,16 @@ pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
 /// `invalid-payload`, `-32603` for `internal-payment-error`, and
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] for every other problem. `httpStatus`
 /// is taken from `problem.status`. A `payment-outcome-unknown` problem
-/// offers no challenge, as in mppx: the payment may still settle.
+/// offers no challenge, as in mppx: the payment may still settle. Neither does
+/// one with status 403, such as [`MppError::AccessDenied`]: paying again would
+/// not help. A delay set with [`MppError::with_retry_after`] is sent as
+/// `data.retryAfter`, which tells the client that the payment didn't fail.
 pub fn payment_required_error_with_problem(
     challenge: &PaymentChallenge,
     mut problem: crate::error::PaymentErrorDetails,
 ) -> McpPaymentError {
     problem.challenge_id = Some(challenge.id.clone());
-    let challenges = if is_outcome_unknown_type(&problem.problem_type) {
+    let challenges = if problem.status == 403 || is_outcome_unknown_type(&problem.problem_type) {
         Vec::new()
     } else {
         vec![challenge.clone()]
@@ -183,6 +197,7 @@ pub fn payment_required_error_with_problem(
         data: Some(McpPaymentErrorData {
             http_status: problem.status,
             challenges,
+            retry_after: problem.retry_after,
             problem: Some(problem),
         }),
     }
@@ -274,6 +289,18 @@ pub enum PaymentAnswer {
     /// Payment required (HTTP 402): the client may pay a new Challenge it
     /// offers, or resend the same Credential when it offers the same Challenge.
     PaymentRequired,
+    /// Payment required with a problem saying that the Credential sent failed,
+    /// such as `verification-failed`. [`McpClient`](client::McpClient) treats it
+    /// as [`PaymentRequired`](Self::PaymentRequired), except that a call with
+    /// limits ([`CallLimits`](client::CallLimits)) pays the same Challenge anew
+    /// instead of sending that Credential again.
+    CredentialFailed,
+    /// Payment required with an `invalid-challenge` problem. Answering a
+    /// Credential, it can mean the payment already settled, such as a
+    /// Credential redeemed before, so the client neither pays a Challenge it
+    /// offers nor resends the Credential. Answering a call without one, it is
+    /// treated as [`PaymentRequired`](Self::PaymentRequired).
+    InvalidChallenge,
     /// A server failure (HTTP 5xx) or `payment-outcome-unknown`: the payment
     /// may have settled, so the answer is final, and the payment is neither
     /// rolled back nor made again.
@@ -295,7 +322,13 @@ pub enum PaymentAnswer {
 /// a session: a fresh payment would most likely revert too. Otherwise
 /// [`PAYMENT_REQUIRED_CODE`] is payment required, and so is
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] when its `data.httpStatus` is 402 or
-/// absent. Anything else is a rejection.
+/// absent. Either is [`PaymentAnswer::InvalidChallenge`] when its problem is
+/// `invalid-challenge`, and [`PaymentAnswer::CredentialFailed`] when its problem
+/// says that the Credential was rejected (`verification-failed`,
+/// `malformed-credential`, `invalid-payload`, `payment-insufficient` or
+/// `method-unsupported`), or it is a verification failure without a problem,
+/// unless `data.retryAfter` says that the failure is temporary.
+/// Anything else is a rejection.
 pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
     let code = error.get("code").and_then(serde_json::Value::as_i64);
     let data = error.get("data");
@@ -307,14 +340,23 @@ pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
         || (code == Some(PAYMENT_VERIFICATION_FAILED_CODE.into())
             && data.is_none_or(asks_for_payment))
     {
-        PaymentAnswer::PaymentRequired
+        match data.and_then(problem_answer) {
+            Some(answer) => answer,
+            None if code == Some(PAYMENT_VERIFICATION_FAILED_CODE.into())
+                && !data.is_some_and(is_temporary) =>
+            {
+                PaymentAnswer::CredentialFailed
+            }
+            None => PaymentAnswer::PaymentRequired,
+        }
     } else {
         PaymentAnswer::Rejected
     }
 }
 
 /// Classifies a tool result's payment requirement like
-/// [`error_payment_answer`]: payment required when its `httpStatus` is 402 or
+/// [`error_payment_answer`]: payment required (or
+/// [`PaymentAnswer::InvalidChallenge`] or [`PaymentAnswer::CredentialFailed`]) when its `httpStatus` is 402 or
 /// absent, a server error when it is 500 or more or the problem is
 /// `internal-payment-error` or `payment-outcome-unknown`, and a rejection
 /// when the problem reports a reverted transaction (offering a Challenge
@@ -329,7 +371,7 @@ pub fn result_payment_answer(meta: &serde_json::Value) -> Option<PaymentAnswer> 
     } else if reports_reverted_transaction(data) {
         PaymentAnswer::Rejected
     } else if asks_for_payment(data) {
-        PaymentAnswer::PaymentRequired
+        problem_answer(data).unwrap_or(PaymentAnswer::PaymentRequired)
     } else {
         PaymentAnswer::Rejected
     })
@@ -367,6 +409,42 @@ fn reports_reverted_transaction(data: &serde_json::Value) -> bool {
         && data
             .get("problem")
             .is_some_and(crate::error::reports_reverted_transaction)
+}
+
+/// The answer of a payload that asks for payment, by its problem.
+/// `None` when it carries none.
+fn problem_answer(data: &serde_json::Value) -> Option<PaymentAnswer> {
+    data.get("problem")?.get("type")?.as_str()?;
+    Some(match core_problem(data) {
+        Some("invalid-challenge") => PaymentAnswer::InvalidChallenge,
+        Some(
+            "verification-failed"
+            | "malformed-credential"
+            | "invalid-payload"
+            | "payment-insufficient"
+            | "method-unsupported",
+        ) if !is_temporary(data) => PaymentAnswer::CredentialFailed,
+        // Any other problem doesn't prove that the payment failed: it may have
+        // settled before it expired, await the payer (such as 3D Secure), or be
+        // a problem this SDK doesn't know. Paying again could pay twice.
+        _ => PaymentAnswer::PaymentRequired,
+    })
+}
+
+/// Whether a payment-required payload says when to send the same Credential
+/// again, so the payment it answers may still settle.
+fn is_temporary(data: &serde_json::Value) -> bool {
+    data.get("retryAfter").is_some_and(|value| !value.is_null())
+}
+
+/// The name of the core problem a payment-required payload carries, such as
+/// `invalid-challenge`.
+fn core_problem(data: &serde_json::Value) -> Option<&str> {
+    data.get("problem")?
+        .get("type")?
+        .as_str()?
+        .strip_prefix(crate::error::CORE_PROBLEM_TYPE_BASE)?
+        .strip_prefix('/')
 }
 
 /// Whether a payment-required payload reports a server failure, or a payment
@@ -747,6 +825,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_temporary_failure_is_not_a_failed_credential() {
+        use crate::error::PaymentError as _;
+
+        let settling = MppError::verification_failed("settlement pending");
+        for (error, retry_after, answer) in [
+            (
+                settling.with_retry_after(std::time::Duration::from_secs(5)),
+                Some(5),
+                PaymentAnswer::PaymentRequired,
+            ),
+            (
+                MppError::verification_failed("amount mismatch"),
+                None,
+                PaymentAnswer::CredentialFailed,
+            ),
+        ] {
+            let problem = error.to_problem_details(None);
+            let error = payment_required_error_with_problem(&test_challenge(), problem);
+            let error = serde_json::to_value(&error).unwrap();
+            assert_eq!(error["data"]["retryAfter"].as_u64(), retry_after);
+            assert!(error["data"]["problem"].get("retryAfter").is_none());
+            assert_eq!(error_payment_answer(&error), answer);
+            let meta = json!({PAYMENT_REQUIRED_META_KEY: error["data"]});
+            assert_eq!(result_payment_answer(&meta), Some(answer));
+        }
+        assert_eq!(
+            error_payment_answer(&json!({"code": -32043, "data": {"retryAfter": 1}})),
+            PaymentAnswer::PaymentRequired
+        );
+    }
+
+    #[test]
+    fn test_access_denied_offers_no_challenge() {
+        use crate::error::PaymentError as _;
+
+        let problem = MppError::access_denied("payer is not allowed").to_problem_details(None);
+        let error = payment_required_error_with_problem(&test_challenge(), problem);
+        assert_eq!(error.code, PAYMENT_VERIFICATION_FAILED_CODE);
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data.http_status, 403);
+        assert!(data.challenges.is_empty());
+        assert_eq!(
+            error_payment_answer(&serde_json::to_value(&error).unwrap()),
+            PaymentAnswer::Rejected
+        );
+    }
+
     /// As mppx's `challengeError`: an unknown payment outcome may still
     /// settle, so it offers no challenge to pay.
     #[test]
@@ -1045,11 +1171,33 @@ mod tests {
             ),
             (
                 PaymentErrorDetails::core("verification-failed"),
+                CredentialFailed,
+                CredentialFailed,
+            ),
+            (
+                PaymentErrorDetails::core("payment-insufficient"),
+                CredentialFailed,
+                CredentialFailed,
+            ),
+            // An unknown problem doesn't say that the payment failed.
+            (
+                PaymentErrorDetails::core("credit_insufficient"),
                 PaymentRequired,
                 PaymentRequired,
             ),
             (
-                PaymentErrorDetails::core("credit_insufficient"),
+                PaymentErrorDetails::new("https://example.test/try-again").with_status(402),
+                PaymentRequired,
+                PaymentRequired,
+            ),
+            // It doesn't say whether the payment settled.
+            (
+                PaymentErrorDetails::core("payment-expired"),
+                PaymentRequired,
+                PaymentRequired,
+            ),
+            (
+                PaymentErrorDetails::core("payment-action-required"),
                 PaymentRequired,
                 PaymentRequired,
             ),
@@ -1080,12 +1228,18 @@ mod tests {
                 ServerError,
                 ServerError,
             ),
+            // The payment may have settled before: a replay answers so too.
+            (
+                PaymentErrorDetails::core("invalid-challenge"),
+                InvalidChallenge,
+                InvalidChallenge,
+            ),
             // -32602 never asks for payment; a result has no code, and its
             // absent status asks for payment.
             (
                 PaymentErrorDetails::core("malformed-credential"),
                 Rejected,
-                PaymentRequired,
+                CredentialFailed,
             ),
         ];
 
@@ -1114,9 +1268,9 @@ mod tests {
             (
                 "verification-failed",
                 json!({"revertedTransaction": 1}),
-                PaymentRequired,
+                CredentialFailed,
             ),
-            ("verification-failed", json!({}), PaymentRequired),
+            ("verification-failed", json!({}), CredentialFailed),
             (
                 "credit_insufficient",
                 json!({"revertedTransaction": "0xab"}),
@@ -1153,7 +1307,7 @@ mod tests {
             Base64UrlJson::from_value(&json!({"amount": "1"})).unwrap(),
         );
         for (offers, answer) in [
-            (vec![session.clone()], PaymentRequired),
+            (vec![session.clone()], CredentialFailed),
             (vec![session.clone(), test_challenge()], Rejected),
             (vec![test_challenge(), session], Rejected),
         ] {
@@ -1197,7 +1351,7 @@ mod tests {
         );
         assert_eq!(
             error_payment_answer(&json!({"code": -32043, "message": "x"})),
-            PaymentRequired
+            CredentialFailed
         );
         assert_eq!(
             error_payment_answer(&json!({"code": -32603, "message": "Internal error"})),

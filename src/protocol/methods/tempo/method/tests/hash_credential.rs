@@ -1,5 +1,14 @@
 use super::*;
 
+/// Claims a replay key for good, as the ledger does for a transaction hash.
+async fn claim_replay_key<S: crate::store::AtomicStore + ?Sized>(
+    store: &S,
+    key: &str,
+    owner: Option<&str>,
+) -> Result<bool, crate::store::StoreError> {
+    crate::store::try_claim(store, key, crate::store::ReplayLedger::NEVER, owner).await
+}
+
 #[tokio::test]
 async fn test_verify_hash_rejects_single_transfer_with_memo_for_two_transfers() {
     use alloy::providers::mock::Asserter;
@@ -76,7 +85,7 @@ async fn test_verify_hash_rejects_single_transfer_with_memo_for_two_transfers() 
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_mocked_client(asserter);
-        let method = ChargeMethod::new(provider);
+        let method = ChargeMethod::new(provider).with_memory_store();
         method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();
         let (credential, request) = (credential.clone(), request.clone());
         async move { method.broadcast(&credential, &request).await }
@@ -148,7 +157,7 @@ async fn test_verify_hash_returns_canonical_reference() {
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();
 
     // Upper case and without the `0x` prefix.
@@ -243,7 +252,9 @@ async fn test_validate_hash_reports_debited_payer() {
         let provider =
             alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
                 .connect_mocked_client(asserter);
-        let method = ChargeMethod::new(provider).with_validate_sender(|_| true);
+        let method = ChargeMethod::new(provider)
+            .with_memory_store()
+            .with_validate_sender(|_| true);
         method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();
 
         let validation = ChargeMethodTrait::validate(&method, &credential, &request)
@@ -401,9 +412,7 @@ async fn test_concurrent_replay_rejected_via_try_claim() {
         let start = start.clone();
         handles.push(tokio::spawn(async move {
             start.wait().await;
-            super::super::claim_replay_key(store.as_ref(), &key, None)
-                .await
-                .unwrap()
+            claim_replay_key(store.as_ref(), &key, None).await.unwrap()
         }));
     }
     let mut claims = 0;
@@ -513,13 +522,41 @@ fn mocked_hash_method(
     let provider =
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
-    let method = ChargeMethod::new(provider);
+    let method = ChargeMethod::new(provider).with_memory_store();
     method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();
     method
 }
 
-/// `ChargeMethod::new` protects against replays without `with_store`: the
-/// same transaction hash is accepted once.
+/// A method whose replay store was never chosen refuses to verify, before any
+/// RPC call, instead of silently keeping claims in memory.
+#[tokio::test]
+async fn test_new_refuses_to_verify_until_a_store_is_chosen() {
+    let (request, credential, receipt) = hash_replay_fixture();
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&receipt);
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+    let method = ChargeMethod::new(provider);
+    method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();
+
+    let err = method.broadcast(&credential, &request).await.unwrap_err();
+    assert_eq!(err.code, Some(crate::protocol::traits::ErrorCode::Internal));
+    assert!(err.message.contains("No replay store"), "{}", err.message);
+    let err = method.validate(&credential, &request).await.unwrap_err();
+    assert_eq!(err.code, Some(crate::protocol::traits::ErrorCode::Internal));
+    // Nothing was looked up, and choosing a store (or none) lifts the refusal.
+    assert!(asserter.read_q().len() == 1);
+    method
+        .clone()
+        .without_store()
+        .broadcast(&credential, &request)
+        .await
+        .unwrap();
+}
+
+/// The memory store is an explicit choice: the same transaction hash is
+/// accepted once.
 #[tokio::test]
 async fn test_new_rejects_replayed_hash_by_default() {
     let (request, credential, receipt) = hash_replay_fixture();
@@ -649,6 +686,7 @@ fn grace_hash_method(
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_mocked_client(asserter);
     let method = ChargeMethod::new(provider)
+        .with_memory_store()
         .with_credential_grace(grace)
         .unwrap();
     method.cached_chain_id.set(MODERATO_CHAIN_ID).unwrap();

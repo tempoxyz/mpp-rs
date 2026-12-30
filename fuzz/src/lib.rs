@@ -116,9 +116,8 @@ pub struct JsonObject(pub Vec<(String, Json)>);
 impl JsonObject {
     /// Keys `serde_json` reserves for its `raw_value` feature (enabled by
     /// dependencies of this build) and its `arbitrary_precision` feature. An
-    /// object holding one is read as that private type, so `serde_json` rejects
-    /// it and such values cannot arrive over the wire. They are dropped like
-    /// over-deep nesting.
+    /// object that starts with one is read as that private type, so `serde_json`
+    /// rejects it. They are dropped like over-deep nesting.
     const RESERVED_KEYS: [&'static str; 2] = [
         "$serde_json::private::RawValue",
         "$serde_json::private::Number",
@@ -136,6 +135,20 @@ impl JsonObject {
                 .map(|(key, value)| (key.clone(), value.to_value_at(depth)))
                 .collect(),
         )
+    }
+}
+
+/// Whether `value` holds a key `serde_json` reserves. An object that arrives
+/// with one after another member parses, but members serialize sorted, which
+/// moves the key first, where `serde_json` reads it as its private type. Such
+/// a value does not round-trip through `serde_json` itself.
+pub fn has_reserved_key(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            JsonObject::RESERVED_KEYS.contains(&key.as_str()) || has_reserved_key(value)
+        }),
+        Value::Array(items) => items.iter().any(has_reserved_key),
+        _ => false,
     }
 }
 

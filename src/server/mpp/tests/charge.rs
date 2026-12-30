@@ -54,6 +54,7 @@ fn test_default_fee_payer_charges_offer_ousd_first() {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .chain_id(CHAIN_ID)
         .fee_payer(true)
         .fee_payer_signer(fee_payer_signer)
@@ -88,6 +89,7 @@ fn test_unknown_chain_fee_payer_charge_uses_allowlisted_local_currency() {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .chain_id(chain_id)
         .fee_payer(true)
         .fee_payer_signer(fee_payer_signer)
@@ -117,6 +119,7 @@ fn test_fee_payer_custom_currency_can_override_allowed_fee_tokens() {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .currencies(["0x9999999999999999999999999999999999999999"])
         .fee_payer(true)
         .fee_payer_signer(fee_payer_signer)
@@ -146,6 +149,7 @@ fn test_mpp_create_rejects_fee_payer_without_sponsor() {
         tempo(TempoConfig {
             recipient: TEST_RECIPIENT,
         })
+        .memory_store()
         .secret_key("fee-payer-test-secret-key-32-bytes")
         .fee_payer(true)
     };
@@ -221,21 +225,28 @@ fn vercel(name: &str) -> Option<std::ffi::OsString> {
 
 #[cfg(feature = "tempo")]
 #[test]
-fn test_default_store_refused_in_production() {
+fn test_default_store_is_refused() {
     let builder = store_test_builder;
     let production = |name: &str| (name == "NODE_ENV").then(|| "production".into());
 
-    // Development and tests keep the in-memory fallback.
-    assert_eq!(default_store_refusal(&builder(), |_| None), None);
+    // No store is chosen silently, in development and tests too.
+    let refusal = default_store_refusal(&builder(), |_| None).expect("no store");
+    assert!(
+        refusal.starts_with("tempo has no replay store configured")
+            && refusal.contains("MemoryStore::new()")
+            && !refusal.contains("instances)"),
+        "{refusal}"
+    );
 
+    // A production or platform marker is named in the refusal.
     for lookup in [
         &vercel as &dyn Fn(&str) -> Option<std::ffi::OsString>,
         &production,
     ] {
-        let refusal = default_store_refusal(&builder(), lookup).expect("default store");
+        let refusal = default_store_refusal(&builder(), lookup).expect("no store");
         assert!(
-            refusal.starts_with("tempo has no store configured")
-                && refusal.contains("MemoryStore::new()"),
+            refusal.starts_with("tempo has no replay store configured")
+                && refusal.contains("so this server may run as several instances"),
             "{refusal}"
         );
     }
@@ -249,6 +260,10 @@ fn test_default_store_refused_in_production() {
         None
     );
     assert_eq!(
+        default_store_refusal(&builder().memory_store(), |_| None),
+        None
+    );
+    assert_eq!(
         default_store_refusal(&builder().without_store(), vercel),
         None
     );
@@ -258,14 +273,14 @@ fn test_default_store_refused_in_production() {
 }
 
 /// `Mpp::create` still builds the handler, so it can serve sessions, but
-/// refuses to issue or verify a charge with the default store in production.
+/// refuses to issue or verify a charge until a store is chosen.
 #[cfg(feature = "tempo")]
 #[tokio::test]
-async fn test_mpp_create_refuses_charges_with_the_default_store_in_production() {
+async fn test_mpp_create_refuses_charges_without_a_store() {
     let refused = Mpp::create_with_env(store_test_builder(), vercel).expect("handler");
     let is_refusal = |err: &crate::error::MppError| {
         matches!(err, crate::error::MppError::InvalidConfig(msg)
-            if msg.starts_with("tempo has no store configured") && msg.contains("VERCEL is set"))
+            if msg.starts_with("tempo has no replay store configured") && msg.contains("VERCEL is set"))
     };
     let err = refused.charge("1.00").unwrap_err();
     assert!(is_refusal(&err), "{err}");
@@ -279,7 +294,7 @@ async fn test_mpp_create_refuses_charges_with_the_default_store_in_production() 
     assert!(is_refusal(&err), "{err}");
 
     // A credential another instance issued is not settled here either.
-    let issuer = Mpp::create_with_env(store_test_builder(), |_| None).unwrap();
+    let issuer = Mpp::create_with_env(store_test_builder().memory_store(), |_| None).unwrap();
     let challenges = issuer.charge("1.00").unwrap();
     let credential =
         PaymentCredential::new(challenges[0].to_echo(), PaymentPayload::hash("0xdeadbeef"));
@@ -291,14 +306,16 @@ async fn test_mpp_create_refuses_charges_with_the_default_store_in_production() 
     };
     let err = refused.broadcast_credential(&credential).await.unwrap_err();
     assert!(
-        err.message.starts_with("tempo has no store configured"),
+        err.message
+            .starts_with("tempo has no replay store configured"),
         "{}",
         err.message
     );
     let request = credential.challenge.request.decode().unwrap();
     let err = refused.validate(&credential, &request).await.unwrap_err();
     assert!(
-        err.message.starts_with("tempo has no store configured"),
+        err.message
+            .starts_with("tempo has no replay store configured"),
         "{}",
         err.message
     );
@@ -315,7 +332,8 @@ async fn test_mpp_create_refuses_charges_with_the_default_store_in_production() 
         .unwrap_err();
     assert_eq!(err.code, Some(crate::protocol::traits::ErrorCode::Internal));
     assert!(
-        err.message.starts_with("tempo has no store configured"),
+        err.message
+            .starts_with("tempo has no replay store configured"),
         "{}",
         err.message
     );
@@ -324,6 +342,52 @@ async fn test_mpp_create_refuses_charges_with_the_default_store_in_production() 
     let memory: Arc<dyn crate::store::AtomicStore> = Arc::new(crate::store::MemoryStore::new());
     let stored = Mpp::create_with_env(store_test_builder().store(memory), vercel).unwrap();
     assert!(stored.charge("1.00").is_ok());
+}
+
+/// A handler built with `Mpp::new_with_config` around a Tempo method that has no
+/// replay store refuses to issue a charge, as `Mpp::create` does, because the
+/// method would refuse every Credential.
+#[cfg(feature = "tempo")]
+#[test]
+fn test_mpp_new_refuses_to_issue_for_a_method_without_a_store() {
+    use crate::protocol::methods::tempo::{ChargeMethod as TempoChargeMethod, RelayConfig};
+
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(alloy::providers::mock::Asserter::new());
+    let new_mpp = |method| {
+        Mpp::new_with_config(
+            method,
+            "api.example.com",
+            TEST_SECRET,
+            crate::protocol::methods::tempo::OUSD,
+            TEST_RECIPIENT,
+        )
+    };
+
+    let refused = new_mpp(TempoChargeMethod::new(provider.clone()));
+    let err = refused
+        .charge_with_options("0.10", ChargeOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(&err, crate::error::MppError::InvalidConfig(msg)
+            if msg.starts_with("No replay store is configured for the Tempo charge method")),
+        "{err}"
+    );
+
+    // A store, no store by choice, or a relay each let it issue.
+    let methods = [
+        TempoChargeMethod::new(provider.clone()).with_memory_store(),
+        TempoChargeMethod::new(provider.clone()).without_store(),
+        TempoChargeMethod::new(provider)
+            .with_relay(RelayConfig::new("test-api-key"))
+            .unwrap(),
+    ];
+    for method in methods {
+        assert!(new_mpp(method)
+            .charge_with_options("0.10", ChargeOptions::default())
+            .is_ok());
+    }
 }
 
 /// The refusal is logged when the handler is created, so an operator sees it
@@ -337,26 +401,33 @@ fn test_mpp_create_logs_the_default_store_refusal() {
     assert!(
         logs.iter()
             .any(|(level, message)| *level == tracing::Level::WARN
-                && message.contains("tempo has no store configured")
+                && message.contains("tempo has no replay store configured")
                 && message.contains("VERCEL is set")),
         "{logs:?}"
     );
 
     let memory: Arc<dyn crate::store::AtomicStore> = Arc::new(crate::store::MemoryStore::new());
     let logs = crate::server::capture_logs(|| {
-        Mpp::create_with_env(store_test_builder(), |_| None).unwrap();
+        Mpp::create_with_env(store_test_builder().memory_store(), |_| None).unwrap();
         Mpp::create_with_env(store_test_builder().store(memory), vercel).unwrap();
     });
     assert!(logs.is_empty(), "{logs:?}");
 }
 
-/// Library tests build default-store handlers with `Mpp::create`, which reads
-/// no markers under test, so they pass whatever the host's environment.
+/// A handler without a store refuses charges whatever the host's environment.
 #[cfg(feature = "tempo")]
 #[test]
-fn test_mpp_create_ignores_the_host_environment_in_tests() {
+fn test_mpp_create_refuses_charges_without_a_store_in_any_environment() {
     let mpp = Mpp::create(store_test_builder()).unwrap();
-    assert!(mpp.charge("1.00").is_ok());
+    let err = mpp.charge("1.00").unwrap_err();
+    assert!(
+        err.to_string().contains("no replay store configured"),
+        "{err}"
+    );
+    assert!(Mpp::create(store_test_builder().memory_store())
+        .unwrap()
+        .charge("1.00")
+        .is_ok());
 }
 
 #[cfg(feature = "tempo")]
@@ -376,18 +447,24 @@ fn test_mpp_create_requires_secret_key() {
     let _guard = EnvGuard(std::env::var(SECRET_KEY_ENV_VAR).ok());
     unsafe { std::env::remove_var(SECRET_KEY_ENV_VAR) };
 
-    let result = Mpp::create(tempo(TempoConfig {
-        recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
-    }));
+    let result = Mpp::create(
+        tempo(TempoConfig {
+            recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+        })
+        .memory_store(),
+    );
     match result {
         Ok(_) => panic!("missing secret key should fail creation"),
         Err(err) => assert!(err.to_string().contains("Missing secret key")),
     }
 
     unsafe { std::env::set_var(SECRET_KEY_ENV_VAR, "   ") };
-    let whitespace_env = Mpp::create(tempo(TempoConfig {
-        recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
-    }));
+    let whitespace_env = Mpp::create(
+        tempo(TempoConfig {
+            recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+        })
+        .memory_store(),
+    );
     match whitespace_env {
         Ok(_) => panic!("whitespace-only env secret key should fail creation"),
         Err(err) => assert!(err.to_string().contains("Missing secret key")),
@@ -397,6 +474,7 @@ fn test_mpp_create_requires_secret_key() {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .secret_key(""),
     );
     match whitespace_builder {
@@ -413,6 +491,7 @@ fn test_mpp_create_rejects_short_secret_key() {
             tempo(TempoConfig {
                 recipient: TEST_RECIPIENT,
             })
+            .memory_store()
             .secret_key(secret_key),
         )
     };
@@ -430,6 +509,7 @@ fn test_mpp_create_rejects_realm_a_challenge_cannot_carry() {
             tempo(TempoConfig {
                 recipient: TEST_RECIPIENT,
             })
+            .memory_store()
             .realm(realm)
             .secret_key(&"k".repeat(32)),
         )
@@ -480,6 +560,7 @@ fn test_machine_token_charge_hint() {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .chain_id(CHAIN_ID)
         .machine_token_enabled(true)
         .secret_key(TEST_SECRET),
@@ -499,6 +580,7 @@ fn test_machine_token_rejects_unsupported_chain() {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .chain_id(1)
         .machine_token_enabled(true)
         .secret_key(TEST_SECRET),
@@ -650,6 +732,7 @@ fn create_sponsored_test_mpp(
     let mut builder = tempo(TempoConfig {
         recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
     })
+    .memory_store()
     .fee_payer_signer(alloy::signers::local::PrivateKeySigner::random())
     .secret_key(TEST_SECRET);
     if let Some(enabled) = fee_payer {
@@ -736,6 +819,7 @@ fn test_hosted_fee_payer_configuration() {
         tempo(TempoConfig {
             recipient: TEST_RECIPIENT,
         })
+        .memory_store()
         .secret_key(TEST_SECRET)
     };
 
@@ -1606,6 +1690,7 @@ fn test_mpp_new_honors_the_method_zone_settings() {
 
     let grace = std::time::Duration::from_secs(60);
     let method = TempoChargeMethod::new(provider.clone())
+        .with_memory_store()
         .with_credential_grace(grace)
         .unwrap();
     let mpp = new_mpp(method);
@@ -1615,7 +1700,7 @@ fn test_mpp_new_honors_the_method_zone_settings() {
         .unwrap();
     assert!(has_expiry_grace(challenges[0].opaque.as_ref()));
 
-    let mpp = new_mpp(TempoChargeMethod::new(provider.clone()));
+    let mpp = new_mpp(TempoChargeMethod::new(provider.clone()).with_memory_store());
     assert!(mpp.config.credential_grace.is_zero());
     let challenges = mpp
         .charge_with_options("0.10", ChargeOptions::default())

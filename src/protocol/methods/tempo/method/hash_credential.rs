@@ -18,10 +18,12 @@ use super::memo::ChallengeBinding;
 use super::receipt_logs::{match_push_receipt_transfers, ReceiptSenderPolicy};
 use super::transaction_credential::funding_currency;
 use super::ChargeMethod;
+use crate::store::{Namespace, ReplayLedger};
 
-/// Store key that makes a Tempo transaction pay for one hash credential.
-pub(super) fn tx_hash_replay_key(hash: B256) -> String {
-    format!("mpp:charge:{hash:#x}")
+/// The ledger key that makes a Tempo transaction pay for one hash credential,
+/// in [`Namespace::TEMPO_TRANSACTION`].
+pub(super) fn tx_hash_id(hash: B256) -> String {
+    format!("{hash:#x}")
 }
 
 /// Parse a hash credential `source`: `Ok(None)` if absent, `Ok(Some(address))`
@@ -128,7 +130,7 @@ where
             .parse::<B256>()
             .map_err(|e| VerificationError::new(format!("Invalid transaction hash: {}", e)))?;
 
-        let replay_key = tx_hash_replay_key(hash);
+        let replay_id = tx_hash_id(hash);
 
         // A server's `credential_grace` lets a hash Credential arrive after
         // its challenge expired, but never past the grace, and only for a
@@ -159,14 +161,13 @@ where
             // Accepting a late Credential needs a block lookup: refuse one
             // whose transaction hash is already claimed before reading the
             // chain.
-            if let Some(store) = &self.store {
-                if store
-                    .get(&replay_key)
+            if let Some(ledger) = self.ledger() {
+                if ledger
+                    .is_claimed(Namespace::TEMPO_TRANSACTION, &replay_id)
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to check tx hash: {e}"))
                     })?
-                    .is_some()
                 {
                     return Err(VerificationError::credential_replayed(
                         "Transaction hash has already been used.",
@@ -272,27 +273,29 @@ where
             None
         };
 
-        if let Some(store) = &self.store {
-            if reserve {
-                let claimed = super::claim_replay_key(store.as_ref(), &replay_key, None)
+        if let Some(ledger) = self.ledger() {
+            let used = if reserve {
+                !ledger
+                    .claim(
+                        Namespace::TEMPO_TRANSACTION,
+                        &replay_id,
+                        None,
+                        ReplayLedger::NEVER,
+                    )
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to record tx hash: {e}"))
-                    })?;
-                if !claimed {
-                    return Err(VerificationError::credential_replayed(
-                        "Transaction hash has already been used.",
-                    ));
-                }
-            } else if super::holds_replay_key(
-                store
-                    .get(&replay_key)
+                    })?
+                    .is_claimed()
+            } else {
+                ledger
+                    .is_claimed(Namespace::TEMPO_TRANSACTION, &replay_id)
                     .await
                     .map_err(|e| {
                         VerificationError::internal(format!("Failed to check tx hash: {e}"))
                     })?
-                    .as_ref(),
-            ) {
+            };
+            if used {
                 return Err(VerificationError::credential_replayed(
                     "Transaction hash has already been used.",
                 ));

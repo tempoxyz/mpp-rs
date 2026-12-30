@@ -599,7 +599,9 @@ impl PaymentChallenge {
     /// `_mppx_identity`, and the expiry grace marker). Tempo sessions also
     /// advance `methodDetails.sessionSnapshot`. This ignores those and compares
     /// everything else: realm, method, intent, request, description, digest,
-    /// credential header and the server's own metadata.
+    /// credential header and the server's own metadata. A digest compares equal
+    /// in its bare (`sha-256=<base64>`) and RFC 9530 (`sha-256=:<base64>:`)
+    /// forms, which bind the same body.
     ///
     /// Use it when a payer approves a Challenge, then fetches a fresh one
     /// before paying.
@@ -625,14 +627,17 @@ impl PaymentChallenge {
 
     /// This Challenge's payment terms, without the fields that change on
     /// every issuance.
-    fn payment_terms(&self) -> PaymentTerms {
+    pub(crate) fn payment_terms(&self) -> PaymentTerms {
         PaymentTerms {
             realm: self.realm.clone(),
             method: self.method.as_str().to_string(),
             intent: self.intent.as_str().to_string(),
             request: self.stable_request(),
             description: self.description.clone(),
-            digest: self.digest.clone(),
+            // The same body's digest may be spelled bare or as a byte sequence.
+            digest: self.digest.as_ref().map(|digest| {
+                crate::body_digest::normalize(digest).unwrap_or_else(|| digest.clone())
+            }),
             header: advertised_credential_header(self.header.as_deref()),
             opaque: stable_opaque(self.opaque.as_ref()),
         }
@@ -777,12 +782,12 @@ where
 
 /// Payment terms [`PaymentChallenge::is_same_payment`] compares.
 #[derive(PartialEq)]
-struct PaymentTerms {
+pub(crate) struct PaymentTerms {
     realm: String,
     method: String,
     intent: String,
     request: StableValue,
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     digest: Option<String>,
     header: Option<String>,
     opaque: Option<StableValue>,
@@ -1884,6 +1889,19 @@ pub(super) mod tests {
             ..same_payment_base()
         };
         assert!(session("a").is_same_payment(&session("b")));
+    }
+
+    #[test]
+    fn is_same_payment_ignores_the_spelling_of_a_digest() {
+        let digest = crate::body_digest::compute(b"body");
+        let bare = format!("sha-256={}", &digest["sha-256=:".len()..digest.len() - 1]);
+        let bound = |digest: &str| same_payment_base().with_digest(digest);
+        assert!(bound(&digest).is_same_payment(&bound(&bare)));
+        let other = crate::body_digest::compute(b"other");
+        assert!(!bound(&digest).is_same_payment(&bound(&other)));
+        assert!(!bound(&digest).is_same_payment(&same_payment_base()));
+        // Text in neither form is compared as it is.
+        assert!(!bound("md5=a").is_same_payment(&bound("md5=b")));
     }
 
     #[test]

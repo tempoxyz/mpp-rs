@@ -296,6 +296,17 @@ pub trait ChargeMethod: Clone + Send + Sync {
         true
     }
 
+    /// Why this method refuses every Credential until its caller chooses a
+    /// replay store, or `None` when it can verify.
+    ///
+    /// [`crate::server::Mpp`] refuses to issue a charge Challenge while this is
+    /// `Some`, so a payer is not asked to pay (and, for a push-only offer, does
+    /// not broadcast) for a Credential the server always refuses. The default is
+    /// `None`.
+    fn replay_store_refusal(&self) -> Option<String> {
+        None
+    }
+
     /// Validate a credential without consuming or broadcasting it.
     ///
     /// This is an advisory pre-check. Implementations must not reserve replay

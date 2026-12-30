@@ -24,7 +24,7 @@ use axum::{
 };
 use mpp::protocol::core::extract_payment_scheme;
 use mpp::protocol::methods::tempo::PATH_USD;
-use mpp::server::{tempo, Mpp, TempoChargeMethod, TempoConfig};
+use mpp::server::{tempo, Mpp, TempoChargeMethod, TempoConfig, VerificationError};
 use mpp::{format_www_authenticate_many, parse_authorization, PrivateKeySigner};
 use rand::seq::IndexedRandom;
 use std::sync::Arc;
@@ -69,6 +69,8 @@ async fn main() {
     .rpc_url(&rpc_url)
     // The demo client is funded with pathUSD by the testnet faucet.
     .currencies([PATH_USD])
+    // Charges need a replay store: in-memory suits a single-instance demo.
+    .memory_store()
     // Keep the demo runnable out-of-the-box while honoring required secret key semantics.
     .secret_key(
         &std::env::var("MPP_SECRET_KEY")
@@ -107,7 +109,11 @@ async fn ping(State(payment): State<Arc<Payment>>, headers: HeaderMap) -> impl I
             if let Some(Ok(credential)) = extract_payment_scheme(auth_str).map(parse_authorization)
             {
                 // Only a credential paid for this route's price is accepted.
-                match payment.verify_charge(&credential, "0.01").await {
+                let verified = match payment.charge_route("0.01", Default::default()) {
+                    Ok(route) => payment.verify_route(&credential, &route).await,
+                    Err(e) => Err(VerificationError::new(e.to_string())),
+                };
+                match verified {
                     Ok(receipt) => {
                         let receipt_header = receipt.to_header().unwrap_or_default();
                         return (
@@ -156,7 +162,11 @@ async fn fortune(State(payment): State<Arc<Payment>>, headers: HeaderMap) -> imp
             {
                 // Only a credential paid for this route's price is accepted,
                 // so paying for `/api/ping` does not unlock a fortune.
-                match payment.verify_charge(&credential, "1").await {
+                let verified = match payment.charge_route("1", Default::default()) {
+                    Ok(route) => payment.verify_route(&credential, &route).await,
+                    Err(e) => Err(VerificationError::new(e.to_string())),
+                };
+                match verified {
                     Ok(receipt) => {
                         let fortune = FORTUNES
                             .choose(&mut rand::rng())

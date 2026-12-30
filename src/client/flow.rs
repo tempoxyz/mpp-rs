@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
@@ -13,6 +14,7 @@ use reqwest::header::{
     HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, WWW_AUTHENTICATE,
 };
 use reqwest::{Method, Request, Response, StatusCode};
+use time::OffsetDateTime;
 
 use super::accept_payment_policy::AcceptPaymentPolicy;
 use super::challenge_selection::{
@@ -24,14 +26,18 @@ use super::events::{
     ChallengeReceivedContext, ClientEvent, ClientEvents, CredentialCreatedContext,
     PaymentFailedContext, PaymentFailureReason, PaymentResponseContext,
 };
+use super::on_challenge::{self, Approval};
+use super::payment_lifecycle::{
+    transition, Event, PaymentLifecycle, ProblemKind, Reason, State, TransitionError,
+};
 use super::provider::{PaymentContext, PaymentProvider, PendingPayment};
 use crate::error::MppError;
 use crate::protocol::core::accept_payment::ACCEPT_PAYMENT_HEADER;
 use crate::protocol::core::challenge::constant_time_eq;
 use crate::protocol::core::headers::{parse_received_authorization, MAX_AUTHORIZATION_LEN};
 use crate::protocol::core::{
-    extract_payment_scheme, format_authorization, parse_payable_challenges, PaymentChallenge,
-    PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER,
+    extract_payment_scheme, format_authorization, members, parse_payable_challenges,
+    PaymentChallenge, PaymentCredential, Receipt, PAYMENT_AUTHORIZATION_HEADER, PAYMENT_SCHEME,
 };
 
 /// Sends the requests of a payment flow.
@@ -273,14 +279,16 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // Set while the last request sent is such a HEAD.
         let head = *request.method() == Method::HEAD;
         let mut head_credential_sent = head && carries_payment_credential(request.headers());
-        // Set once payment-expired or payment-outcome-unknown answers a
-        // Credential this flow sent: from then on only that Credential may be
-        // sent again.
-        let mut resend_only = false;
-        // Set once payment-outcome-unknown answers a Credential this flow sent,
-        // as mppx's lifecycle `unknown`: its payment may still settle, so a
+        // Decides which Challenge may be paid and when a Credential may be
+        // created or sent again, as mppx's `PaymentLifecycle`. Once
+        // payment-expired or payment-outcome-unknown answers a Credential this
+        // flow sent, only that Credential may be sent again; the lifecycle
+        // remembers an unknown outcome, whose payment may still settle, so a
         // request that stops without a settled payment reports it.
-        let mut unknown = false;
+        let mut lifecycle = PaymentLifecycle::new(
+            carries_payment_credential(request.headers()),
+            self.max_payment_retries,
+        );
 
         let retry = request.try_clone();
         // The provider sees the request as the caller built it.
@@ -308,6 +316,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     && insecure.is_none()
                     && attached_broadcast.is_none()
                     && !attached_unreadable
+                    && self.events.on_challenge.is_none()
                     && exchange.allows_prepaid() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
@@ -369,15 +378,30 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             let problem;
             (resp, problem) = read_problem_type(resp).await;
             if outcome_unknown_problem(&problem) {
-                if self.max_payment_retries > 0 {
+                // What the lifecycle would do with this answer. Nothing is sent
+                // again here, so the answer is only read from it.
+                let ended = transition(
+                    lifecycle.state(),
+                    &Event::Challenge {
+                        problem: Some(ProblemKind::OutcomeUnknown),
+                        broadcast: attached_broadcast.is_some(),
+                    },
+                )
+                .map_err(payment_error)?;
+                if ended.reason == Some(Reason::Broadcast) {
                     if let Some((header, credential)) = attached_broadcast.take() {
                         return Err(self
                             .attached_outcome_unknown(header, credential, resp.status())
                             .await);
                     }
                 }
-                if let Some(attached) = attached_charge {
-                    return Ok(self.report_attached(attached, resp).await);
+                if matches!(
+                    ended.reason,
+                    Some(Reason::OutcomeUnknown | Reason::Exhausted)
+                ) {
+                    if let Some(attached) = attached_charge {
+                        return Ok(self.report_attached(attached, resp).await);
+                    }
                 }
             }
         }
@@ -433,10 +457,31 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         // not paid again for this request.
         let mut reverted_methods: Vec<String> = Vec::new();
         let mut refreshed_after_provider_setup = false;
-        let mut payment_attempt = 0;
-        while payment_attempt < self.max_payment_retries {
+        loop {
             if resp.status() != StatusCode::PAYMENT_REQUIRED {
                 return Ok(resp);
+            }
+
+            // The answer to a Credential this flow sent is read for its problem,
+            // as mppx does, but not the answer to the last round, which is final
+            // whatever it says (below).
+            let problem = if previous.is_some() {
+                let problem;
+                (resp, problem) = read_problem_type(resp).await;
+                problem
+            } else {
+                Problem::NONE
+            };
+            let round = advance(
+                &mut lifecycle,
+                Event::Challenge {
+                    problem: problem_kind(&problem),
+                    broadcast: false,
+                },
+            )?;
+            // A 402 after the last paid round is the server's final answer.
+            if round.reason == Some(Reason::Exhausted) {
+                break;
             }
 
             if payment_context.url.origin() != resp.url().origin() {
@@ -455,7 +500,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 reject(previous.take()).await?;
                 // After a paid retry the request may already have run, so hand
                 // back the redirected 402 instead of an error that reads unpaid.
-                if payment_attempt > 0 {
+                if round.rounds > 0 {
                     return Ok(resp);
                 }
                 return Err(self
@@ -469,45 +514,27 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // that Credential may be sent again, for the same Challenge;
             // paying another could pay twice. That holds for the rest of the
             // request: a later answer without the problem doesn't say the
-            // Credential failed either.
-            // So does payment-outcome-unknown, which offers no Challenge: the
-            // payment may still settle. It is read for every answer to a
-            // Credential this flow sent, as mppx does.
-            let mut resend_unknown = false;
+            // Credential failed either. So does payment-outcome-unknown, which
+            // offers no Challenge: the payment may still settle. The
+            // lifecycle holds both.
+            let resend_unknown = outcome_unknown_problem(&problem);
+            let expired = round.resend_only;
             // The server's reason, shown when the request stops on a channel
             // open it did not acknowledge.
-            let mut detail = None;
-            if previous.is_some() {
-                let problem;
-                (resp, problem) = read_problem_type(resp).await;
-                detail = problem.detail().map(str::to_owned);
-                resend_unknown = outcome_unknown_problem(&problem);
-                unknown |= resend_unknown;
-                // Session Credentials keep their own handling below, which
-                // never drops a channel open the server may still submit.
-                if let Some((_, pending)) = previous.as_ref().filter(|(_, pending)| {
-                    matches!(problem, Problem::Reverted { .. })
-                        && pending.challenge().intent.as_str() != "session"
-                }) {
-                    let method = pending.challenge().method.as_str();
-                    if !reverted_methods.iter().any(|reverted| reverted == method) {
-                        reverted_methods.push(method.to_owned());
-                    }
+            let detail = problem.detail().map(str::to_owned);
+            // Session Credentials keep their own handling below, which never
+            // drops a channel open the server may still submit.
+            if let Some((_, pending)) = previous.as_ref().filter(|(_, pending)| {
+                matches!(problem, Problem::Reverted { .. })
+                    && pending.challenge().intent.as_str() != "session"
+            }) {
+                let method = pending.challenge().method.as_str();
+                if !reverted_methods.iter().any(|reverted| reverted == method) {
+                    reverted_methods.push(method.to_owned());
                 }
-                // A problem document not read whole within mppx's bound may
-                // be payment-expired too, so it is answered as one.
-                resend_only |= resend_unknown
-                    || match problem {
-                        Problem::Read { problem_type, .. } => {
-                            problem_type.as_deref() == Some(PAYMENT_EXPIRED_PROBLEM)
-                        }
-                        Problem::Reverted { .. } => false,
-                        Problem::Unread => true,
-                    };
             }
-            let expired = resend_only;
             // Whether an end of the request reports the Credential sent last.
-            let report = unknown || head_credential_sent;
+            let report = round.unknown || head_credential_sent;
 
             let www_auth_values: Vec<&[u8]> = resp
                 .headers()
@@ -629,16 +656,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 Err(ChallengeSelectionError::Expired(challenge)) if expired => *challenge,
                 Err(ChallengeSelectionError::Expired(challenge)) => {
                     reject(previous.take()).await?;
-                    let err = HttpError::Payment(expired_payment_error(&challenge));
-                    let expires = challenge.expires.clone();
-                    self.events
-                        .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
-                            challenge: Some(*challenge),
-                            error: err.to_string(),
-                            reason: Some(PaymentFailureReason::PreSigningExpired { expires }),
-                        }))
-                        .await;
-                    return Err(err.into());
+                    return Err(self.refuse_expired(*challenge).await);
                 }
                 Err(ChallengeSelectionError::NoSupportedChallenge(message)) => {
                     // A paid request answered with challenges the provider
@@ -724,6 +742,25 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 }
             };
 
+            // After payment-expired only the Challenge the Credential sent pays
+            // may be selected (below), and an expired Challenge is not paid. A
+            // Credential goes again only while this flow keeps one, so the
+            // Challenge is named only then.
+            let selection = match lifecycle.dispatch(Event::Select {
+                key: previous.is_some().then(|| challenge.id.clone()),
+                expires: challenge.expires.clone(),
+                now: OffsetDateTime::now_utc(),
+            }) {
+                Ok(selection) => selection.clone(),
+                Err(TransitionError::Expired { .. }) => {
+                    reject(previous.take()).await?;
+                    return Err(self.refuse_expired(challenge).await);
+                }
+                Err(error) => {
+                    return Err(self.fail(Some(challenge), payment_error(error)).await);
+                }
+            };
+
             // A provider's selector must not bypass transport restrictions.
             // After payment-expired nothing is paid: the Credential sent is
             // resent as it is, or the server's answer is final (below).
@@ -793,11 +830,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // As mppx does, after payment-expired the Credential sent is resent
             // only for the Challenge it pays (as above for a session); paying
             // any other Challenge could pay twice, so the answer is final.
-            if expired
-                && previous
-                    .as_ref()
-                    .is_none_or(|(id, _)| !constant_time_eq(id, &challenge.id))
-            {
+            if selection.reason == Some(Reason::ResendOnly) {
                 return self.stop(previous.take(), report, resp).await;
             }
 
@@ -814,7 +847,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 }
                 None => None,
             };
-            let (challenge, credential, mut pending) = match reused {
+            // Whether the Credential sent last goes again, rather than a new one.
+            let (challenge, credential, mut pending, resent) = match reused {
                 Some(pending) => {
                     if is_cross_realm_proof_with_trust(
                         &challenge,
@@ -835,7 +869,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             return Err(self.fail(Some(challenge), error).await);
                         }
                     }
-                    payment_attempt += 1;
                     let open_acknowledged = opens_session(pending.credential())
                         .then(|| acknowledges_open(&challenges, pending.credential()));
                     // After payment-expired the Credential is resent as it is,
@@ -873,11 +906,13 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             pending.challenge().clone(),
                             pending.credential().clone(),
                             pending,
+                            true,
                         ),
                         Some(credential) if same_credential(&credential, pending.credential()) => (
                             pending.challenge().clone(),
                             pending.credential().clone(),
                             pending,
+                            true,
                         ),
                         // The callback's own Credential replaces the one sent,
                         // which is refused.
@@ -925,14 +960,20 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                                     credential: credential.clone(),
                                 }))
                                 .await;
-                            (challenge, credential, pending)
+                            (challenge, credential, pending, false)
                         }
                     }
                 }
                 None => {
+                    let mut approval = match self.approve(&mut lifecycle, &challenge).await {
+                        Ok(Some(approval)) => approval,
+                        Ok(None) => return Ok(resp),
+                        Err(error) => return Err(self.fail(Some(challenge), error).await),
+                    };
+                    let selected = challenge;
                     let challenge = match self
                         .provider
-                        .prepare_http_payment_challenge(&challenge, payment_context.clone())
+                        .prepare_http_payment_challenge(&selected, payment_context.clone())
                         .await
                     {
                         Ok(Some(challenge)) => challenge,
@@ -945,6 +986,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                                 .into());
                             }
                             refreshed_after_provider_setup = true;
+                            // Nothing was created or sent: the round starts over.
+                            lifecycle.restart_round().map_err(payment_error)?;
                             paid_challenge_ids.clear();
                             unvoided_challenge_ids.clear();
                             head_credential_sent = false;
@@ -955,9 +998,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             continue;
                         }
                         Err(err) => {
-                            return Err(self.fail(Some(challenge), HttpError::Payment(err)).await);
+                            return Err(self.fail(Some(selected), HttpError::Payment(err)).await);
                         }
                     };
+                    // The callback allowed the selected Challenge, not other
+                    // terms preparation replaced it with.
+                    if !challenge.is_same_payment(&selected) {
+                        approval = match self.approve(&mut lifecycle, &challenge).await {
+                            Ok(Some(approval)) => approval,
+                            Ok(None) => return Ok(resp),
+                            Err(error) => return Err(self.fail(Some(challenge), error).await),
+                        };
+                    }
                     if is_cross_realm_proof_with_trust(
                         &challenge,
                         &payment_context.url,
@@ -988,8 +1040,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     if let Err(error) = exchange.prepare_challenge(&resp, &challenge).await {
                         return Err(self.fail(Some(challenge), error).await);
                     }
-                    payment_attempt += 1;
-
                     paid_challenge_ids.insert(challenge.id.clone());
                     // A Credential that was sent and not voided may already
                     // pay this Challenge.
@@ -1015,24 +1065,32 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
 
                     let credential = match override_credential {
                         Some(credential) => credential,
-                        // A Zone withdrawal still settling is resumed for this
-                        // challenge, not paid again.
-                        None => match super::provider::resume_pending_settlement(
-                            self.max_payment_retries,
-                            || {
-                                self.provider
-                                    .pay_with_context(&challenge, payment_context.clone())
-                            },
-                        )
-                        .await
-                        {
-                            Ok(credential) => credential,
-                            Err(err) => {
-                                return Err(self
-                                    .fail(Some(challenge), HttpError::Payment(err))
-                                    .await);
+                        None => {
+                            // The client signs its own Credential only where
+                            // the lifecycle allows it.
+                            if let Err(error) = advance(&mut lifecycle, Event::Create) {
+                                return Err(self.fail(Some(challenge), error).await);
                             }
-                        },
+                            // A Zone withdrawal still settling is resumed for
+                            // this challenge, not paid again.
+                            let paid = approval
+                                .run(pin!(super::provider::resume_pending_settlement(
+                                    self.max_payment_retries,
+                                    || {
+                                        self.provider
+                                            .pay_with_context(&challenge, payment_context.clone())
+                                    },
+                                )))
+                                .await;
+                            match paid {
+                                Ok(credential) => credential,
+                                Err(err) => {
+                                    return Err(self
+                                        .fail(Some(challenge), HttpError::Payment(err))
+                                        .await);
+                                }
+                            }
+                        }
                     };
 
                     let pending = PendingPayment::new(
@@ -1047,7 +1105,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             credential: credential.clone(),
                         }))
                         .await;
-                    (challenge, credential, pending)
+                    (challenge, credential, pending, false)
                 }
             };
 
@@ -1073,6 +1131,20 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 auth_header,
             );
 
+            // The Credential goes out only where the lifecycle allows it, new or
+            // sent again, and counts as a round.
+            if let Err(error) = advance(
+                &mut lifecycle,
+                Event::Send {
+                    key: Some(challenge.id.clone()),
+                    resent,
+                },
+            ) {
+                let err = self.fail(Some(challenge), error).await;
+                pending.rollback().await.map_err(HttpError::Payment)?;
+                return Err(err);
+            }
+
             // Cancelled while the exchange waits with nothing in flight, the
             // Credential is released as unused, as after an unsent failure.
             let unsent_on_drop = self
@@ -1083,6 +1155,11 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             let sent = exchange.send(paid).await;
             pending.roll_back_if_dropped_while(None);
             head_credential_sent = head;
+            if sent.is_err() {
+                // Nothing answered the Credential. The flow ends here, so this only
+                // keeps the lifecycle's state true.
+                let _ = lifecycle.dispatch(Event::Failed);
+            }
             resp = match sent {
                 Ok(resp) => resp,
                 Err(err) if exchange.unsent() && !already_settled(&credential) => {
@@ -1201,6 +1278,33 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // a new challenge for the same request would pay twice, so its
             // answer is final.
             let settled = already_settled(&credential);
+            // A 402 that ends the round, as the answer to a push payment that
+            // already moved funds or to the last Credential, is classified by the
+            // lifecycle, which remembers payment-outcome-unknown. As mppx does,
+            // the answer to the last round is read within a bound: it may be
+            // payment-outcome-unknown, which leaves the payment to reconcile, as
+            // does any 402 or error once it answered. A 402 with a Receipt says
+            // nothing more.
+            let ended = if status == StatusCode::PAYMENT_REQUIRED
+                && (settled || !lifecycle.state().rounds_left())
+            {
+                let mut problem = None;
+                if !has_receipt && !lifecycle.state().unknown && !lifecycle.state().rounds_left() {
+                    let read;
+                    (resp, read) = read_problem_type(resp).await;
+                    problem = problem_kind(&read);
+                }
+                Some(advance(
+                    &mut lifecycle,
+                    Event::Challenge {
+                        problem,
+                        broadcast: settled,
+                    },
+                )?)
+            } else {
+                None
+            };
+            let unknown = lifecycle.state().unknown;
             if has_receipt {
                 if session_receipt_valid {
                     pending.commit().await.map_err(HttpError::Payment)?;
@@ -1210,7 +1314,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 unvoided_challenge_ids.insert(challenge.id.clone());
             } else if status == StatusCode::PAYMENT_REQUIRED
                 && !settled
-                && payment_attempt < self.max_payment_retries
+                && lifecycle.state().rounds_left()
             {
                 // Settled by the next round: resent if it offers this
                 // Challenge again, refused otherwise. Keyed by the prepared
@@ -1219,17 +1323,6 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 previous = Some((challenge.id.clone(), pending));
                 continue;
             } else {
-                // As mppx does, the answer to the last round is read within a
-                // bound: payment-outcome-unknown there leaves the payment to
-                // reconcile, as does any 402 or error once it answered.
-                if status == StatusCode::PAYMENT_REQUIRED
-                    && !unknown
-                    && payment_attempt >= self.max_payment_retries
-                {
-                    let problem;
-                    (resp, problem) = read_problem_type(resp).await;
-                    unknown = outcome_unknown_problem(&problem);
-                }
                 unvoided_challenge_ids.remove(&challenge.id);
                 // So is a bodiless 402 answering a paid HEAD (mppx's `stop`).
                 let report = !settled
@@ -1261,8 +1354,9 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 // above. Any other 402 without one, or after the last round, is
                 // the server's final answer.
                 let mut refused = unknown && status == StatusCode::PAYMENT_REQUIRED;
-                if status == StatusCode::PAYMENT_REQUIRED
-                    && payment_attempt < self.max_payment_retries
+                if ended
+                    .as_ref()
+                    .is_some_and(|ended| ended.reason == Some(Reason::Broadcast))
                 {
                     refused = self.offers_payable_challenge(&resp);
                     if !refused {
@@ -1302,8 +1396,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             // Any other completed HTTP response is the application's answer,
             // not a payment flow error. Match MPPx by returning non-402
             // responses and the final 402 without emitting `payment.failed`.
-            if status != StatusCode::PAYMENT_REQUIRED || payment_attempt == self.max_payment_retries
-            {
+            if status != StatusCode::PAYMENT_REQUIRED || !lifecycle.state().rounds_left() {
                 return Ok(resp);
             }
         }
@@ -1418,6 +1511,19 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             reject(previous).await?;
         }
         Ok(resp)
+    }
+
+    /// Leave to pay `challenge` from the caller's `on_challenge` callback, or
+    /// `None` when it declines.
+    async fn approve(
+        &self,
+        lifecycle: &mut PaymentLifecycle,
+        challenge: &PaymentChallenge,
+    ) -> Result<Option<Approval>, HttpError> {
+        let callback = self.events.on_challenge.as_ref();
+        on_challenge::approve(callback, self.provider, lifecycle, challenge)
+            .await
+            .map_err(HttpError::Payment)
     }
 
     /// Neither provider selection nor preparation can expand transport or
@@ -1623,6 +1729,21 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             }))
             .await;
         FlowError::Payment(error)
+    }
+
+    /// Refuses a Challenge that expired before it was signed, and says so with
+    /// `payment.failed`.
+    async fn refuse_expired<E>(&self, challenge: PaymentChallenge) -> FlowError<E> {
+        let err = HttpError::Payment(expired_payment_error(&challenge));
+        let expires = challenge.expires.clone();
+        self.events
+            .emit(ClientEvent::PaymentFailed(PaymentFailedContext {
+                challenge: Some(challenge),
+                error: err.to_string(),
+                reason: Some(PaymentFailureReason::PreSigningExpired { expires }),
+            }))
+            .await;
+        err.into()
     }
 
     /// Emits `payment.failed` for `error` and hands it back.
@@ -1886,43 +2007,20 @@ fn attached_unreadable_credential(headers: &HeaderMap) -> bool {
 /// strings don't separate members, and no size limit applies, so a member
 /// too large to parse is still found.
 fn payment_schemes(value: &str) -> Vec<&str> {
-    let bytes = value.as_bytes();
-    let mut schemes = Vec::new();
-    let mut start = 0;
-    let mut quoted = false;
-    let mut i = 0;
-    while i <= bytes.len() {
-        let byte = bytes.get(i).copied();
-        if quoted {
-            match byte {
-                Some(b'\\') => i += 1,
-                Some(b'"') => quoted = false,
-                _ => {}
-            }
-        } else if byte == Some(b'"') {
-            quoted = true;
-        } else if byte.is_none() || byte == Some(b',') {
-            let member = value[start..i].trim();
+    members(value)
+        .filter_map(|(_, member)| {
+            let member = member.trim();
             // `Payment = value` is another scheme's auth-param, not a credential.
             let token = member
-                .get(..PAYMENT_SCHEME_NAME.len())
-                .filter(|scheme| scheme.eq_ignore_ascii_case(PAYMENT_SCHEME_NAME))
-                .map(|_| &member[PAYMENT_SCHEME_NAME.len()..]);
-            if let Some(token) = token {
-                let rest = token.trim_start();
-                if rest.len() < token.len() && !rest.is_empty() && !rest.starts_with('=') {
-                    schemes.push(member);
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    schemes
+                .get(..PAYMENT_SCHEME.len())
+                .filter(|scheme| scheme.eq_ignore_ascii_case(PAYMENT_SCHEME))
+                .map(|_| &member[PAYMENT_SCHEME.len()..])?;
+            let rest = token.trim_start();
+            (rest.len() < token.len() && !rest.is_empty() && !rest.starts_with('='))
+                .then_some(member)
+        })
+        .collect()
 }
-
-/// The authentication scheme of a Payment credential.
-const PAYMENT_SCHEME_NAME: &str = "Payment";
 
 /// Whether two Credentials serialize identically, so sending either is the
 /// same payment.
@@ -2007,9 +2105,6 @@ fn paid_challenge(selected: &PaymentChallenge, credential: &PaymentCredential) -
         echoed_challenge(credential)
     }
 }
-
-/// Problem type of a Credential whose Challenge expired before it was paid.
-pub(crate) const PAYMENT_EXPIRED_PROBLEM: &str = "https://paymentauth.org/problems/payment-expired";
 
 /// Problem type of a paid request whose payment may or may not have settled.
 /// It offers no Challenge.
@@ -2316,6 +2411,39 @@ impl http_body::Body for ReadPart {
             hint.set_upper(upper.saturating_add(read));
         }
         hint
+    }
+}
+
+/// Applies `event` to `lifecycle`. The flow sends events only where the table
+/// allows them, so an error is a bug in the flow, reported as a payment error.
+fn advance(lifecycle: &mut PaymentLifecycle, event: Event) -> Result<State, HttpError> {
+    lifecycle.dispatch(event).cloned().map_err(payment_error)
+}
+
+fn payment_error(error: TransitionError) -> HttpError {
+    HttpError::Payment(error.into())
+}
+
+/// What a 402's body says about the Credential it answers, as the lifecycle reads
+/// it.
+fn problem_kind(problem: &Problem) -> Option<ProblemKind> {
+    match problem {
+        // The lifecycle ends the request on invalid-challenge, as mppx does. This
+        // flow doesn't yet, so it passes the problem on as any other.
+        Problem::Read { problem_type, .. } => {
+            problem_type
+                .as_deref()
+                .map(|problem| match ProblemKind::from_type(problem) {
+                    ProblemKind::InvalidChallenge => ProblemKind::Other,
+                    kind => kind,
+                })
+        }
+        // A problem document not read whole within mppx's bound may be
+        // payment-expired too, so it is answered as one.
+        Problem::Unread => Some(ProblemKind::PaymentExpired),
+        // verification-failed, which the lifecycle reads as any other problem;
+        // the flow refuses the reverted method's offers itself.
+        Problem::Reverted { .. } => Some(ProblemKind::Other),
     }
 }
 

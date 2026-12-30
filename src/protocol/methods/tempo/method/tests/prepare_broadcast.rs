@@ -160,6 +160,7 @@ fn charge(
         alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
             .connect_client(alloy::rpc::client::RpcClient::new(node.clone(), true));
     let method = ChargeMethod::new(provider)
+        .with_memory_store()
         .with_fee_payer(alloy::signers::local::PrivateKeySigner::random())
         .with_fee_payer_fee_token(PATH_USD.parse().unwrap());
     method.cached_chain_id.set(CHAIN_ID).unwrap();
@@ -350,21 +351,25 @@ fn test_broadcast_options_are_refused_with_a_relay() {
 
     let errors = [
         ChargeMethod::new(provider.clone())
+            .with_memory_store()
             .with_prepare_broadcast(|_| async { Ok(()) })
             .unwrap()
             .with_relay(relay())
             .err(),
         ChargeMethod::new(provider.clone())
+            .with_memory_store()
             .with_simulate_before_broadcast(false)
             .unwrap()
             .with_relay(relay())
             .err(),
         ChargeMethod::new(provider.clone())
+            .with_memory_store()
             .with_relay(relay())
             .unwrap()
             .with_prepare_broadcast(|_| async { Ok(()) })
             .err(),
         ChargeMethod::new(provider.clone())
+            .with_memory_store()
             .with_relay(relay())
             .unwrap()
             .with_simulate_before_broadcast(false)
@@ -375,6 +380,7 @@ fn test_broadcast_options_are_refused_with_a_relay() {
         assert!(error.to_string().contains(refused), "{error}");
     }
     assert!(ChargeMethod::new(provider)
+        .with_memory_store()
         .with_relay(relay())
         .unwrap()
         .with_simulate_before_broadcast(true)

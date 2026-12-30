@@ -48,45 +48,17 @@ use crate::protocol::traits::VerificationError;
 /// If `accept_payment` is `None` or fails to parse, the original order
 /// is preserved (matching `mppx`'s fallback behavior).
 ///
+/// To read the header from a request's headers, use
+/// [`accept_payment::negotiate`](super::accept_payment::negotiate), which
+/// applies the same rules.
+///
 /// The returned list is ready to pass to
 /// [`format_www_authenticate_many()`](crate::protocol::core::format_www_authenticate_many).
 pub fn compose(
     challenges: Vec<PaymentChallenge>,
     accept_payment: Option<&str>,
 ) -> Vec<PaymentChallenge> {
-    let preferences = accept_payment
-        .and_then(|header| accept_payment::parse(header).ok())
-        .unwrap_or_default();
-
-    if preferences.is_empty() {
-        return challenges;
-    }
-
-    let ranked_refs = accept_payment::rank(&challenges, &preferences);
-
-    // If ranking yields nothing (e.g. all offers q=0), fall back to original order
-    if ranked_refs.is_empty() {
-        return challenges;
-    }
-
-    // Map ranked references back to owned values by position.
-    // Build an index from pointer identity to original vec index.
-    let ranked_indices: Vec<usize> = ranked_refs
-        .iter()
-        .map(|r| {
-            challenges
-                .iter()
-                .position(|c| std::ptr::eq(c, *r))
-                .expect("ranked ref must point into challenges slice")
-        })
-        .collect();
-
-    // Consume the original vec and pick by index
-    let mut slots: Vec<Option<PaymentChallenge>> = challenges.into_iter().map(Some).collect();
-    ranked_indices
-        .into_iter()
-        .map(|i| slots[i].take().expect("each index used exactly once"))
-        .collect()
+    accept_payment::negotiate(challenges, accept_payment)
 }
 
 /// Object-safe trait for type-erased charge verification.

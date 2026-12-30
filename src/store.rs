@@ -7,6 +7,8 @@
 //!   (`Noop`, `Set` or `Delete`, each with a result for the caller).
 //! - [`try_claim`] and [`release_claim`]: replay claims built on `update`, as mppx's
 //!   `Store.tryClaim` and `Store.releaseClaim`.
+//! - [`ReplayLedger`]: the one ledger of replay claims the server methods record in a store,
+//!   with an owner, an expiry and an explicit unknown outcome that keeps a claim for recovery.
 //!
 //! [`MemoryStore`], [`FileStore`] and `SqlStore` (feature `sql-store`) implement both traits.
 
@@ -100,6 +102,9 @@ pub use atomic::{
     release_claim, try_claim, AtomicStore, AtomicStoreExt, BoxFuture, Change, ReplayMarker,
     UpdateFn, DEFAULT_MAX_UPDATE_ATTEMPTS,
 };
+
+mod ledger;
+pub use ledger::{ClaimOutcome, ClaimState, LedgerRecord, Namespace, ReplayLedger};
 
 #[cfg(feature = "sql-store")]
 mod sql;
@@ -223,8 +228,7 @@ impl MemoryStore {
         value: &serde_json::Value,
         ttl: Option<Duration>,
     ) -> Result<(), StoreError> {
-        let raw =
-            serde_json::to_string(value).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let raw = serialize_readable(value)?;
         let ttl_deadline = ttl
             .map(|ttl| {
                 std::time::SystemTime::now()
@@ -268,6 +272,15 @@ impl MemoryStore {
         data.expire(std::time::SystemTime::now());
         data
     }
+}
+
+/// The JSON text of `value`. Fails for a value that would not read back, such as one
+/// nested past serde_json's recursion limit or holding a key serde_json reserves.
+fn serialize_readable(value: &serde_json::Value) -> Result<String, StoreError> {
+    let invalid = |e: serde_json::Error| StoreError::Serialization(e.to_string());
+    let raw = serde_json::to_string(value).map_err(invalid)?;
+    serde_json::from_str::<serde_json::Value>(&raw).map_err(invalid)?;
+    Ok(raw)
 }
 
 impl Store for MemoryStore {

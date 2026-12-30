@@ -314,6 +314,27 @@ pub fn rank<'a, T: HasMethodIntent>(offers: &'a [T], preferences: &[Entry]) -> V
     scored.into_iter().map(|(_, _, offer)| offer).collect()
 }
 
+/// Negotiates offers against an `Accept-Payment` header value, as mppx's
+/// internal `AcceptPayment.negotiate`: those the client accepts, in its order
+/// of preference, or every offer in its own order when the header is absent,
+/// malformed or accepts none of them.
+#[cfg(feature = "server")]
+pub(crate) fn negotiate<T: HasMethodIntent + Clone>(
+    offers: Vec<T>,
+    header: Option<&str>,
+) -> Vec<T> {
+    // A malformed header states no preference.
+    let Some(preferences) = header.and_then(|header| parse(header).ok()) else {
+        return offers;
+    };
+    let ranked: Vec<T> = rank(&offers, &preferences).into_iter().cloned().collect();
+    if ranked.is_empty() {
+        offers
+    } else {
+        ranked
+    }
+}
+
 /// Select the best challenge from a list, given client preferences.
 ///
 /// Returns `None` if no offer matches or all matches are `q=0`.

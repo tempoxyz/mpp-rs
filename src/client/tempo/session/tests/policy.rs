@@ -123,8 +123,11 @@ fn outside_policy_providers() -> Vec<(&'static str, TempoSessionProvider)> {
     ]
 }
 
+/// The deprecated string form parses to the same typed cap, tolerating
+/// trailing fractional zeros and never rounding.
 #[test]
-fn session_max_amount_rejects_excess_fractional_digits() {
+#[allow(deprecated)]
+fn session_with_max_amount_shim_matches_typed_cap() {
     assert!(matches!(
         make_test_provider().with_max_amount("1.0000001", 6),
         Err(MppError::InvalidConfig(_))
@@ -134,7 +137,7 @@ fn session_max_amount_rejects_excess_fractional_digits() {
         .unwrap();
     assert_eq!(
         provider.max_amount,
-        Some(alloy::primitives::U256::from(1_500_000u64))
+        Some(crate::Amount::parse_units("1.5", 6).unwrap())
     );
 }
 
@@ -142,7 +145,7 @@ fn session_max_amount_rejects_excess_fractional_digits() {
 async fn session_caps_without_currencies_are_config_errors() {
     let challenge = policy_challenge("a", "1", POLICY_CURRENCY, Some(POLICY_PAYEE));
     for provider in [
-        make_test_provider().with_max_amount("1", 6).unwrap(),
+        make_test_provider().with_max_unit_amount(crate::Amount::parse_units("1", 6).unwrap()),
         make_test_provider().with_max_atomic_amount(alloy::primitives::U256::from(1u64)),
     ] {
         // Selection keeps the offer so pay surfaces the configuration error.
@@ -166,8 +169,7 @@ fn select_challenge_skips_session_offers_outside_spending_policy() {
         .with_expected_recipients([format!("{POLICY_PAYEE:#x}")
             .to_uppercase()
             .replace("0X", "0x")])
-        .with_max_amount("0.001", 6)
-        .unwrap();
+        .with_max_unit_amount(crate::Amount::parse_units("0.001", 6).unwrap());
     let other_currency = policy_challenge("currency", "1", OTHER_ADDRESS, Some(POLICY_PAYEE));
     let other_recipient = policy_challenge("recipient", "1", POLICY_CURRENCY, Some(OTHER_ADDRESS));
     let no_recipient = policy_challenge("none", "1", POLICY_CURRENCY, None);

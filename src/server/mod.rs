@@ -7,7 +7,7 @@
 //!
 //! let mpp = Mpp::create(tempo(TempoConfig {
 //!     recipient: "0xabc...123",
-//! }))?;
+//! }).memory_store())?;
 //!
 //! // Charge $0.10 — everything else has smart defaults
 //! let challenges = mpp.charge("0.10")?;
@@ -30,6 +30,7 @@
 //! let receipt = payment.verify(&credential, &request).await?;
 //! ```
 
+pub mod accept_payment;
 mod amount;
 mod compose;
 mod events;
@@ -61,7 +62,9 @@ mod stripe;
 pub use crate::protocol::traits::{
     ChargeMethod, ChargeValidation, ErrorCode, SessionMethod, VerificationError,
 };
-pub use amount::{parse_dollar_amount, AmountError};
+#[allow(deprecated)]
+pub use amount::parse_dollar_amount;
+pub use amount::AmountError;
 #[allow(deprecated)]
 pub use compose::compose_verify;
 pub use compose::{compose, compose_verify_with_expected_requests, ChargeVerifier};
@@ -70,7 +73,7 @@ pub use events::{
 };
 #[allow(unused_imports)]
 pub(crate) use mpp::CredentialGate;
-pub use mpp::{Mpp, SessionVerifyResult};
+pub use mpp::{ChargeRoute, Mpp, SessionVerifyResult};
 
 // Re-export tempo types at server level for backward compatibility
 #[cfg(feature = "tempo")]

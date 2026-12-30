@@ -536,6 +536,49 @@ pub trait PaymentError {
     fn to_problem_details(&self, challenge_id: Option<&str>) -> PaymentErrorDetails;
 }
 
+/// The limit an [`MppError::PaymentLimitExceeded`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PaymentLimit {
+    /// The most new Credentials one MCP tool call may create (mppx's
+    /// `maxPayments`).
+    MaxPayments,
+    /// The most times one MCP tool call may send a Credential again (mppx's
+    /// `maxResends`).
+    MaxResends,
+}
+
+/// Why a [`PaymentLimit`] refused a payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PaymentLimitReason {
+    /// The call already made as many as the limit allows (mppx's `count`).
+    Count,
+}
+
+/// A serialized Credential an error carries. Its `Debug` output hides it, so
+/// that logging the error does not log the Credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SentCredential(String);
+
+impl SentCredential {
+    #[cfg(feature = "client")]
+    pub(crate) fn new(credential: String) -> Self {
+        Self(credential)
+    }
+
+    /// The serialized Credential.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SentCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum MppError {
     /// Required amount exceeds user's maximum allowed
@@ -629,6 +672,42 @@ pub enum MppError {
         /// Optional provider reference to correlate the payment when reconciling,
         /// such as a payment intent or request ID.
         reference: Option<String>,
+    },
+
+    /// The client's `on_challenge` callback declined to pay the selected
+    /// Challenge, so nothing was paid. MCP clients return it; HTTP clients
+    /// return the server's `402` response instead.
+    #[error("Payment declined.")]
+    PaymentDeclined,
+
+    /// The client's `on_challenge` callback failed with this error, so nothing
+    /// was paid.
+    #[error("on_challenge callback failed: {0}")]
+    OnChallengeFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// A client limit refused a payment, as mppx's `PaymentLimitExceededError`:
+    /// an MCP tool call reached its `max_payments` or `max_resends`. Nothing
+    /// was created or sent for `challenge`.
+    #[error("{}", match .limit {
+        PaymentLimit::MaxPayments => "Tool call reached max_payments, so no new credential was created.",
+        PaymentLimit::MaxResends => "Tool call reached max_resends, so the credential was not sent again.",
+    })]
+    PaymentLimitExceeded {
+        /// The limit that refused the payment.
+        limit: PaymentLimit,
+        /// Why the limit refused it.
+        reason: PaymentLimitReason,
+        /// The serialized Credential the tool call sent last (an
+        /// `Authorization: Payment` value), to reconcile its payment. `None`
+        /// when it sent none.
+        credential: Option<SentCredential>,
+        /// The Challenge the server's last answer asked to pay.
+        challenge: Box<crate::protocol::core::PaymentChallenge>,
+        /// Why the payment already sent may still settle, when it may: set for
+        /// a charge that `max_resends` stopped without the server saying that
+        /// it failed. Reconcile it before paying again.
+        #[source]
+        cause: Option<Box<MppError>>,
     },
 
     // ==================== HTTP Errors ====================
@@ -737,6 +816,15 @@ pub enum MppError {
     /// Request is malformed or contains invalid parameters.
     #[error("{}", format_bad_request(.0))]
     BadRequest(Option<String>),
+
+    /// The server's policy denies access, whether or not the payment is valid,
+    /// such as a payer who may not read the resource.
+    ///
+    /// Servers answer it with a 403 `access-denied` problem, the type identity
+    /// rejections use, and no challenge, so a client does not pay again. The
+    /// reason is sent to the client.
+    #[error("{}", format_access_denied(.0))]
+    AccessDenied(Option<String>),
 
     /// Payment requires additional action (e.g., 3D Secure confirmation).
     #[error("{}", format_payment_action_required(.0))]
@@ -887,6 +975,13 @@ fn format_bad_request(reason: &Option<String>) -> String {
     match reason {
         Some(r) => format!("Bad request: {}.", r),
         None => "Bad request.".to_string(),
+    }
+}
+
+fn format_access_denied(reason: &Option<String>) -> String {
+    match reason {
+        Some(r) => format!("Access denied: {}.", r.strip_suffix('.').unwrap_or(r)),
+        None => "Access denied.".to_string(),
     }
 }
 
@@ -1101,6 +1196,16 @@ impl MppError {
         Self::BadRequest(None)
     }
 
+    /// Create an access denied error, answered with a 403 and no challenge.
+    pub fn access_denied(reason: impl Into<String>) -> Self {
+        Self::AccessDenied(Some(reason.into()))
+    }
+
+    /// Create an access denied error without a reason.
+    pub fn access_denied_default() -> Self {
+        Self::AccessDenied(None)
+    }
+
     /// Create a payment action required error.
     pub fn payment_action_required(reason: impl Into<String>) -> Self {
         Self::PaymentActionRequired(Some(reason.into()))
@@ -1133,6 +1238,7 @@ impl MppError {
             Self::PaymentRequired { .. } => Some("payment-required"),
             Self::InvalidPayload(_) => Some("invalid-payload"),
             Self::BadRequest(_) => Some("bad-request"),
+            Self::AccessDenied(_) => Some("access-denied"),
             Self::UnsupportedPaymentMethod(_) => Some("method-unsupported"),
             Self::PaymentActionRequired(_) => Some("payment-action-required"),
             Self::PaymentInsufficient(_) => Some("payment-insufficient"),
@@ -1158,7 +1264,7 @@ impl MppError {
     /// broadcast, while its problem details carry `payment_outcome_unknown`,
     /// as mppx's `PaymentOutcomeUnknownError`.
     /// Errors that are not payment problems have a code when mppx gives
-    /// their counterpart one (`tempo.zone_settlement_pending`,
+    /// their counterpart one (`payment_limit_exceeded`, `tempo.zone_settlement_pending`,
     /// `tempo.spending_limit_exceeded`, `legacy_unicode_escaped_challenge`),
     /// and `None` otherwise; servers answer them as `internal_payment_error`
     /// whatever their code.
@@ -1181,6 +1287,7 @@ impl MppError {
                 "multiple_credentials"
             }
             Self::BadRequest(_) => "bad_request",
+            Self::AccessDenied(_) => "access_denied",
             Self::UnsupportedPaymentMethod(_) => "method_unsupported",
             Self::PaymentActionRequired(_) => "payment_action_required",
             Self::PaymentInsufficient(_) => "payment_insufficient",
@@ -1193,6 +1300,7 @@ impl MppError {
             Self::ChannelClosed(_) => "session.channel_finalized",
             Self::PaymentOutcomeUnknown { .. } => "broadcast_outcome_unknown",
             // Operator errors, which are not payment problems.
+            Self::PaymentLimitExceeded { .. } => "payment_limit_exceeded",
             Self::ZoneSettlementPending { .. } => "tempo.zone_settlement_pending",
             #[cfg(all(feature = "client", feature = "tempo"))]
             Self::Tempo(error) => return error.code(),
@@ -1296,6 +1404,9 @@ impl PaymentError for MppError {
             Self::BadRequest(_) => PaymentErrorDetails::core("bad-request")
                 .with_title("Bad Request")
                 .with_status(400),
+            Self::AccessDenied(_) => PaymentErrorDetails::core("access-denied")
+                .with_title("Access Denied")
+                .with_status(403),
             Self::UnsupportedPaymentMethod(_) => PaymentErrorDetails::core("method-unsupported")
                 .with_title("Method Unsupported")
                 .with_status(400)

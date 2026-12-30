@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "mpp"
-version = "0.30.1"
+version = "0.31.0"
 dependencies = [
  "alloy",
  "alloy-json-rpc",
@@ -3578,6 +3578,7 @@ dependencies = [
  "reqwest",
  "reqwest-middleware",
  "rsa",
+ "ruint",
  "rusqlite",
  "rustls-native-certs",
  "serde",
@@ -5047,8 +5048,6 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
- "foldhash",
- "indexmap 2.14.2",
  "itoa",
  "memchr",
  "serde",

@@ -41,8 +41,8 @@ impl<P> MppHttpTransport<P> {
     }
 
     /// Create an MPP transport for `url` using `provider`.
-    /// Set `Accept-Payment` through `with_headers` or per-request headers to authorize payment.
-    /// Opaque client default headers alone do not authorize automatic payment.
+    /// The provider's `Accept-Payment` preferences are sent by default; set
+    /// `Accept-Payment` through `with_headers` or per-request headers to override them.
     pub const fn new(client: reqwest::Client, url: Url, provider: P) -> Self {
         Self {
             client,

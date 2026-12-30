@@ -15,7 +15,7 @@
 //! # fn main() -> mpp::Result<()> {
 //! let mpp = Mpp::create(tempo(TempoConfig {
 //!     recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
-//! }))?;
+//! }).memory_store())?;
 //!
 //! let app: Router = Router::new()
 //!     .route("/premium", get(|| async { "paid content" }))
@@ -90,7 +90,8 @@ pub trait PaymentVerifier: Send + Sync + 'static {
     ///
     /// The layers call this method and answer a failure by its kind: a
     /// payment problem gets a fresh challenge, a server-side failure a `500`
-    /// without one. The default delegates to [`verify`](Self::verify) and
+    /// without one, and [`MppError::AccessDenied`] a `403` without one, for a
+    /// payer the server's policy refuses. The default delegates to [`verify`](Self::verify) and
     /// [`verify_with_body`](Self::verify_with_body) and reports every failure
     /// as `verification-failed` without the verifier's message, which may hold
     /// backend errors. Override this method to return typed, client-safe

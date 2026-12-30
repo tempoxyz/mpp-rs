@@ -4,7 +4,8 @@
 //! Shared Payment Token (SPT). Supports both a pre-configured Stripe SDK
 //! client and raw secret key modes.
 //!
-//! Each Credential's charge is recorded in an [`AtomicStore`], as mppx's
+//! Each Credential's charge is recorded in a [`ReplayLedger`] over an [`AtomicStore`] you
+//! choose (there is no in-memory default), as mppx's
 //! `stripe.charge({ store })`: a charge whose outcome is unknown is answered
 //! with a 500 and `Retry-After`, and the same Credential sent again pays for
 //! the request once Stripe's PaymentIntent succeeded (see
@@ -28,10 +29,10 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::protocol::core::{PaymentCredential, Receipt};
+use crate::protocol::core::{Amount, PaymentCredential, Receipt};
 use crate::protocol::intents::ChargeRequest;
 use crate::protocol::traits::{ChargeMethod as ChargeMethodTrait, VerificationError};
-use crate::store::{AtomicStore, AtomicStoreExt, Change, MemoryStore, PutOptions};
+use crate::store::{AtomicStore, Change, ClaimState, LedgerRecord, MemoryStore, ReplayLedger};
 
 use super::error::{
     api_error_fields, classify, is_not_charged_status, StripeChargeCode, StripeChargeError,
@@ -90,9 +91,10 @@ impl PaymentIntentResponse {
         let amount = self
             .amount
             .as_u64()
-            .or_else(|| self.amount.as_str()?.parse().ok());
+            .map(Amount::from)
+            .or_else(|| Amount::parse_atomic(self.amount.as_str()?).ok());
         amount.is_some()
-            && request.amount.trim().parse::<u64>().ok() == amount
+            && Amount::parse_atomic(request.amount.trim()).ok() == amount
             && self
                 .currency
                 .as_str()
@@ -281,6 +283,28 @@ impl ChargeRecord {
     }
 }
 
+impl LedgerRecord for ChargeRecord {
+    fn decode(value: &serde_json::Value) -> Option<Self> {
+        Self::live(Some(value))
+    }
+
+    fn encode(&self) -> serde_json::Value {
+        self.to_value()
+    }
+
+    fn state(&self) -> ClaimState {
+        match self {
+            Self::Reserved { .. } => ClaimState::Pending,
+            Self::Pending { .. } => ClaimState::Unknown,
+            Self::Served { .. } => ClaimState::Committed,
+        }
+    }
+
+    fn expires(&self) -> u64 {
+        ChargeRecord::expires(self)
+    }
+}
+
 /// This request's reservation of a Credential's charge.
 #[derive(Debug, Clone)]
 struct Reservation {
@@ -365,8 +389,12 @@ pub struct ChargeMethod {
     client: reqwest::Client,
     connect: Option<Connect>,
     livemode: Option<bool>,
-    store: Arc<dyn AtomicStore>,
-    /// Whether `store` is this method's own in-memory store, which drops
+    ledger: ReplayLedger,
+    /// Whether a store was chosen with [`with_store`](Self::with_store) or
+    /// [`with_memory_store`](Self::with_memory_store). Until then the ledger's
+    /// store refuses every operation and verification fails before Stripe is called.
+    store_chosen: bool,
+    /// Whether `ledger` is this method's own in-memory store, which drops
     /// expired pending records itself.
     own_store: bool,
 }
@@ -392,13 +420,15 @@ impl ChargeMethod {
             client: stripe_client(STRIPE_REQUEST_TIMEOUT),
             connect: None,
             livemode: None,
-            store: Arc::new(MemoryStore::new()),
-            own_store: true,
+            ledger: ReplayLedger::unconfigured(),
+            store_chosen: false,
+            own_store: false,
         }
     }
 
     /// Record each Credential's charge in `store`, as mppx's `store` option
-    /// does (default: an in-memory store for this method and its clones).
+    /// does. Required: without a store (or [`with_memory_store`](Self::with_memory_store)),
+    /// verifying a Credential fails with an internal error before Stripe is called.
     ///
     /// Records are keyed by the Challenge and a SHA-256 digest of the shared
     /// payment token, the scope of Stripe's idempotency key. A charge is
@@ -420,9 +450,33 @@ impl ChargeMethod {
     /// charge's record is deleted, and a pending record that is never retried
     /// stays in a shared store until the store reclaims it.
     pub fn with_store(mut self, store: Arc<dyn AtomicStore>) -> Self {
-        self.store = store;
+        self.ledger = ReplayLedger::new(store);
+        self.store_chosen = true;
         self.own_store = false;
         self
+    }
+
+    /// Record charges in a new in-memory store, shared only by this method and
+    /// its clones, for development and tests. It drops the records left
+    /// pending or reserved once they expire. A deployment with several
+    /// instances must share a store with [`with_store`](Self::with_store).
+    pub fn with_memory_store(mut self) -> Self {
+        self.ledger = ReplayLedger::new(Arc::new(MemoryStore::new()));
+        self.store_chosen = true;
+        self.own_store = true;
+        self
+    }
+
+    /// Refuse to verify a Credential until the store is chosen.
+    fn ensure_store(&self) -> Result<(), VerificationError> {
+        if self.store_chosen {
+            return Ok(());
+        }
+        Err(VerificationError::internal(
+            "No replay store is configured for the Stripe charge method. Pass a store shared by \
+             every instance with with_store(...), such as a Redis or SQL-backed one, or \
+             with_memory_store() to accept replay protection scoped to this instance.",
+        ))
     }
 
     pub(crate) fn with_store_config(self, store: Option<Arc<dyn AtomicStore>>) -> Self {
@@ -773,8 +827,8 @@ impl ChargeMethod {
             owner: owner.to_owned(),
         };
         let outcome = self
-            .store
-            .update(key, |current| match ChargeRecord::live(current.as_ref()) {
+            .ledger
+            .update(key, |current| match current {
                 None => {
                     let record = ChargeRecord::Reserved {
                         expires,
@@ -784,7 +838,7 @@ impl ChargeMethod {
                         stripe_account: stripe_account.map(str::to_owned),
                     };
                     Change::set(
-                        record.to_value(),
+                        record,
                         Outcome::Reserved(Reserved {
                             expires,
                             payment_intent: None,
@@ -808,7 +862,7 @@ impl ChargeMethod {
                         stripe_account: stripe_account.clone(),
                     };
                     Change::set(
-                        record.to_value(),
+                        record,
                         Outcome::Lapsed(Reserved {
                             expires,
                             payment_intent: None,
@@ -870,22 +924,11 @@ impl ChargeMethod {
     /// that answer settled, so it is kept.
     async fn release(&self, key: &str, owner: Option<&str>, stripe_account: Option<&str>) {
         let _ = self
-            .store
-            .update(key, |current| {
-                let releasable = match (ChargeRecord::live(current.as_ref()), owner) {
-                    (Some(ChargeRecord::Reserved { owner: held, .. }), Some(owner)) => {
-                        held == owner
-                    }
-                    (Some(record @ ChargeRecord::Pending { .. }), None) => {
-                        record.stripe_account() == stripe_account
-                    }
-                    _ => false,
-                };
-                if releasable {
-                    Change::delete(())
-                } else {
-                    Change::noop(())
-                }
+            .ledger
+            .release_where(key, |record: &ChargeRecord| match (record, owner) {
+                (ChargeRecord::Reserved { owner: held, .. }, Some(owner)) => held == owner,
+                (ChargeRecord::Pending { .. }, None) => record.stripe_account() == stripe_account,
+                _ => false,
             })
             .await;
     }
@@ -903,9 +946,8 @@ impl ChargeMethod {
         attempt: &Attempt<'_>,
     ) -> VerificationError {
         let recorded = self
-            .store
+            .ledger
             .update(attempt.key, |current| {
-                let current = ChargeRecord::live(current.as_ref());
                 if let Some(ChargeRecord::Served { .. }) = current {
                     return Change::noop(None);
                 }
@@ -916,7 +958,7 @@ impl ChargeMethod {
                 );
                 let expires = record.expires();
                 let was_pending = matches!(current, Some(ChargeRecord::Pending { .. }));
-                Change::set(record.to_value(), Some((expires, was_pending)))
+                Change::set(record, Some((expires, was_pending)))
             })
             .await
             .ok()
@@ -977,48 +1019,39 @@ impl ChargeMethod {
             owner: Some(claimant.to_owned()),
         };
         let claimed = self
-            .store
-            .update(attempt.key, |current| {
-                match ChargeRecord::live(current.as_ref()) {
-                    Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
-                    current if !waiting.load(Ordering::SeqCst) => {
-                        let record = pending(current.as_ref(), attempt, Some(payment_intent));
-                        let found = Found::Pending {
-                            expires: record.expires(),
-                            was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
-                        };
-                        Change::set(record.to_value(), found)
-                    }
-                    _ => Change::set(served.to_value(), Found::Claimed),
+            .ledger
+            .update(attempt.key, |current| match current {
+                Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
+                current if !waiting.load(Ordering::SeqCst) => {
+                    let record = pending(current.as_ref(), attempt, Some(payment_intent));
+                    let found = Found::Pending {
+                        expires: record.expires(),
+                        was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
+                    };
+                    Change::set(record, found)
                 }
+                _ => Change::set(served.clone(), Found::Claimed),
             })
             .await;
         let found = match claimed {
             Ok(found) => Ok(found),
             Err(_) => {
-                self.store
-                    .update(attempt.key, |current| {
-                        let current = ChargeRecord::live(current.as_ref());
-                        match &current {
-                            Some(ChargeRecord::Served { owner, .. }) => {
-                                Change::noop(if owner.as_deref() == Some(claimant) {
-                                    Found::Claimed
-                                } else {
-                                    Found::Served
-                                })
-                            }
-                            _ => {
-                                let record =
-                                    pending(current.as_ref(), attempt, Some(payment_intent));
-                                let found = Found::Pending {
-                                    expires: record.expires(),
-                                    was_pending: matches!(
-                                        current,
-                                        Some(ChargeRecord::Pending { .. })
-                                    ),
-                                };
-                                Change::set(record.to_value(), found)
-                            }
+                self.ledger
+                    .update(attempt.key, |current| match &current {
+                        Some(ChargeRecord::Served { owner, .. }) => {
+                            Change::noop(if owner.as_deref() == Some(claimant) {
+                                Found::Claimed
+                            } else {
+                                Found::Served
+                            })
+                        }
+                        _ => {
+                            let record = pending(current.as_ref(), attempt, Some(payment_intent));
+                            let found = Found::Pending {
+                                expires: record.expires(),
+                                was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
+                            };
+                            Change::set(record, found)
                         }
                     })
                     .await
@@ -1090,20 +1123,7 @@ impl ChargeMethod {
     /// expires instead, whatever the store.
     async fn expire_served(&self, key: &str, served: &ChargeRecord) {
         let expires = served.expires();
-        let ttl = expires.saturating_sub(now_ms());
-        if ttl == 0 {
-            return;
-        }
-        if self
-            .store
-            .put(
-                key,
-                served.to_value(),
-                PutOptions::with_ttl(Duration::from_millis(ttl)),
-            )
-            .await
-            .is_err()
-        {
+        if self.ledger.persist(key, served).await.is_err() {
             // The store's own error can hold its backend's text: never logged.
             tracing::error!("mpp: stripe charge record failed");
             self.delete_when_expired(key, expires);
@@ -1125,7 +1145,7 @@ impl ChargeMethod {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let store = self.store.clone();
+        let ledger = self.ledger.clone();
         let key = key.to_owned();
         runtime.spawn(async move {
             loop {
@@ -1135,12 +1155,7 @@ impl ChargeMethod {
                 }
                 tokio::time::sleep(Duration::from_millis(expires - now + 1)).await;
             }
-            let _ = store
-                .update(&key, |current| match current {
-                    Some(value) if ChargeRecord::live(Some(&value)).is_none() => Change::delete(()),
-                    _ => Change::noop(()),
-                })
-                .await;
+            let _ = ledger.delete_lapsed::<ChargeRecord>(&key).await;
         });
     }
 
@@ -1241,9 +1256,12 @@ impl ChargeMethod {
         amount: &str,
         settlement: &ConnectSettlement,
     ) -> Result<(), VerificationError> {
-        let payment_amount: u64 = amount
-            .parse()
-            .map_err(|_| VerificationError::new("Stripe amount must be a non-negative integer."))?;
+        let payment_amount = Amount::parse_atomic(amount)
+            .ok()
+            .and_then(|amount| amount.to_u64())
+            .ok_or_else(|| {
+                VerificationError::new("Stripe amount must be a non-negative integer.")
+            })?;
         let non_empty = |value: Option<&str>, name: &str| match value {
             Some("") => Err(VerificationError::new(format!(
                 "Stripe Connect {name} must be non-empty."
@@ -1304,6 +1322,10 @@ impl ChargeMethod {
 impl ChargeMethodTrait for ChargeMethod {
     fn method(&self) -> &str {
         METHOD_NAME
+    }
+
+    fn replay_store_refusal(&self) -> Option<String> {
+        self.ensure_store().err().map(|refusal| refusal.message)
     }
 
     /// Binds a Credential to the Business Network (`methodDetails.networkId`)
@@ -1408,6 +1430,7 @@ impl ChargeMethod {
 
             // Note: expiry is already checked by Mpp::verify_hmac_and_expiry()
             // before this method is called.
+            this.ensure_store()?;
 
             // A request-bound externalId must be echoed by the credential.
             // Rejected as an invalid challenge before Stripe is called, as in mppx.
@@ -1417,6 +1440,15 @@ impl ChargeMethod {
                         "credential externalId does not match this route request",
                     ));
                 }
+            }
+
+            // The amount is sent to Stripe as given and matched again as
+            // atomic digits when a pending charge is read, so one that is not
+            // digits is refused before Stripe is called.
+            if Amount::parse_atomic(&charge_request.amount).is_err() {
+                return Err(VerificationError::new(
+                    "Stripe amount must be a non-negative integer.",
+                ));
             }
 
             // Server-side Connect settlement, validated before Stripe is
@@ -1809,7 +1841,8 @@ mod tests {
 
     #[test]
     fn test_expected_request_binds_network_and_metadata() {
-        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()]);
+        let method =
+            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_memory_store();
         let expected = bound_request("internal", serde_json::json!({"route": "a"}));
 
         let same = bound_request("internal", serde_json::json!({"route": "a"}));
@@ -1846,13 +1879,15 @@ mod tests {
 
     #[test]
     fn test_charge_method_name() {
-        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()]);
+        let method =
+            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_memory_store();
         assert_eq!(ChargeMethodTrait::method(&method), "stripe");
     }
 
     #[test]
     fn test_with_api_base() {
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
             .with_api_base("http://localhost:9999");
         assert_eq!(method.api_base, "http://localhost:9999");
     }
@@ -1863,7 +1898,8 @@ mod tests {
             "sk_test",
             "my-network",
             vec!["card".into(), "us_bank_account".into()],
-        );
+        )
+        .with_memory_store();
         assert_eq!(method.network_id(), "my-network");
         assert_eq!(method.payment_method_types(), &["card", "us_bank_account"]);
     }
@@ -1873,6 +1909,7 @@ mod tests {
         use crate::error::PaymentError;
 
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
             .with_api_base("http://127.0.0.1:1");
         let err =
             ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("100"))
@@ -1927,8 +1964,9 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-            let method =
-                ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+            let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+                .with_memory_store()
+                .with_api_base(url);
             let err = ChargeMethodTrait::broadcast(
                 &method,
                 &connect_credential(),
@@ -1945,6 +1983,60 @@ mod tests {
             );
             assert!(problem.detail.contains(detail), "{status}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_method_without_a_chosen_store_refuses_before_calling_stripe() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = axum::Router::new().route(
+            "/v1/payment_intents",
+            axum::routing::post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let method =
+            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+        let err =
+            ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("100"))
+                .await
+                .unwrap_err();
+        assert_eq!(err.code, Some(crate::protocol::traits::ErrorCode::Internal));
+        assert!(err.message.contains("No replay store"), "{}", err.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_charge_records_map_to_ledger_states() {
+        use crate::store::ClaimState;
+
+        let pending = ChargeRecord::Pending {
+            expires: u64::MAX,
+            payment_intent: None,
+            sdk: None,
+            stripe_account: None,
+        };
+        let served = ChargeRecord::Served {
+            expires: u64::MAX,
+            owner: None,
+        };
+        let reserved = ChargeRecord::Reserved {
+            expires: u64::MAX,
+            lease: u64::MAX,
+            owner: "request".into(),
+            sdk: None,
+            stripe_account: None,
+        };
+        // A charge with an unknown outcome is the ledger's unknown state: kept,
+        // never released, until it is recovered or expires.
+        assert_eq!(LedgerRecord::state(&reserved), ClaimState::Pending);
+        assert_eq!(LedgerRecord::state(&pending), ClaimState::Unknown);
+        assert_eq!(LedgerRecord::state(&served), ClaimState::Committed);
     }
 
     #[tokio::test]
@@ -1966,8 +2058,9 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let method =
-            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
+            .with_api_base(url);
         let err =
             ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("100"))
                 .await
@@ -2226,6 +2319,7 @@ mod tests {
         // An unreachable API base would fail with a 500; the Connect check
         // must reject first.
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
             .with_api_base("http://127.0.0.1:1")
             .with_connect(ConnectSettlement {
                 application_fee_amount: Some(1001),
@@ -2279,6 +2373,7 @@ mod tests {
     async fn test_connect_settlement_applied_to_payment_intent() {
         let (url, seen) = start_connect_mock().await;
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
             .with_api_base(url)
             .with_connect(full_settlement());
         let receipt =
@@ -2305,6 +2400,7 @@ mod tests {
     async fn test_connect_resolver_sees_the_request() {
         let (url, seen) = start_connect_mock().await;
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
             .with_api_base(url.clone())
             .with_connect_resolver(|credential, request| {
                 assert_eq!(credential.challenge.id, "challenge-id");
@@ -2369,8 +2465,9 @@ mod tests {
         body: serde_json::Value,
     ) -> (VerificationError, Option<StripeChargeError>) {
         let url = start_answering_mock(status, body).await;
-        let method =
-            ChargeMethod::new("sk_test", "internal", vec!["card".into()]).with_api_base(url);
+        let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
+            .with_api_base(url);
         let err =
             ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("1000"))
                 .await
@@ -2535,6 +2632,7 @@ mod tests {
     #[tokio::test]
     async fn test_unreachable_api_is_an_unknown_outcome() {
         let method = ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+            .with_memory_store()
             .with_api_base("http://127.0.0.1:1");
         let err =
             ChargeMethodTrait::broadcast(&method, &connect_credential(), &connect_request("100"))
@@ -2560,7 +2658,7 @@ mod tests {
     mod recovery {
         use super::*;
         use crate::error::PaymentError;
-        use crate::store::{Store, StoreError};
+        use crate::store::{PutOptions, Store, StoreError};
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Mutex;
@@ -2859,6 +2957,7 @@ mod tests {
 
         fn method(url: &str, store: &Arc<TestStore>) -> ChargeMethod {
             ChargeMethod::new("sk_test", "internal", vec!["card".into()])
+                .with_memory_store()
                 .with_api_base(url)
                 .with_store(store.clone())
         }
@@ -3614,6 +3713,27 @@ mod tests {
                 "pi_1"
             );
             assert_eq!(mock.creates_seen().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn refuses_an_amount_that_is_not_digits_before_calling_stripe() {
+            let store = Arc::new(TestStore::default());
+            let mock = Mock::default().creates([intent("succeeded", true)]);
+            let method = method(&mock.start().await, &store);
+            let credential = credential("spt_1", None);
+            for amount in ["+1000", "-1000", "10.5", ""] {
+                let err =
+                    ChargeMethodTrait::broadcast(&method, &credential, &connect_request(amount))
+                        .await
+                        .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Stripe amount must be a non-negative integer."),
+                    "{amount}: {err}"
+                );
+            }
+            assert!(mock.creates_seen().is_empty());
+            assert!(record(&store, "spt_1").await.is_none());
         }
 
         #[tokio::test]

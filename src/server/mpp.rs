@@ -23,11 +23,13 @@ use crate::protocol::core::Base64UrlJson;
 use crate::protocol::traits::ChargeMethod;
 use crate::server::events::{ServerEvent, ServerEventKind, ServerEventSubscription, ServerEvents};
 
+mod binding;
 #[cfg(any(feature = "tempo", feature = "stripe"))]
 mod issue;
 mod session;
 mod verify;
 
+pub use binding::ChargeRoute;
 pub use session::SessionVerifyResult;
 #[allow(unused_imports)]
 pub(crate) use verify::CredentialGate;
@@ -130,15 +132,15 @@ fn process_env(_name: &str) -> Option<std::ffi::OsString> {
     None
 }
 
-/// Why the charge method must not use the default in-memory replay store in
-/// production or on a multi-instance platform, where a credential accepted by
-/// one instance could be accepted again by another, or `None` when it may.
+/// Why the charge method has no replay store, or `None` when it has one.
 ///
-/// An explicit store (an explicit `MemoryStore` included), `without_store()`
-/// or a relay, which enforces single use itself, opts out. Only charges read
-/// this store, so [`Mpp::create`] keeps the refusal and returns it when a
-/// charge is issued or verified: a handler that serves only sessions, whose
-/// method has its own store, is unaffected.
+/// Replay protection is never chosen silently: an in-memory default would let
+/// a credential accepted by one instance be accepted again by another. An
+/// explicit store (an explicit `MemoryStore` included), `without_store()` or a
+/// relay, which enforces single use itself, opts out. Only charges read this
+/// store, so [`Mpp::create`] keeps the refusal and returns it when a charge is
+/// issued or verified: a handler that serves only sessions, whose method has
+/// its own store, is unaffected.
 #[cfg(feature = "tempo")]
 fn default_store_refusal(
     builder: &super::TempoBuilder,
@@ -147,15 +149,16 @@ fn default_store_refusal(
     if builder.store_configured || builder.relay.is_some() {
         return None;
     }
-    shared_runtime(lookup).map(|runtime| {
-        format!(
-            "tempo has no store configured, and {runtime}, so this server may run as several \
-             instances. An in-memory store would let a credential accepted by one instance be \
-             accepted again by another. Pass a shared store with .store(...), such as a Redis \
-             or SQL-backed one, or pass .store(Arc::new(MemoryStore::new())) to accept replay \
-             protection scoped to this instance."
-        )
-    })
+    let runtime = shared_runtime(lookup)
+        .map(|runtime| format!(" ({runtime}, so this server may run as several instances)"))
+        .unwrap_or_default();
+    Some(format!(
+        "tempo has no replay store configured{runtime}. An in-memory default would let a \
+         credential accepted by one instance be accepted again by another. Pass a shared store \
+         with .store(...), such as a Redis or SQL-backed one, or pass \
+         .store(Arc::new(MemoryStore::new())) to accept replay protection scoped to this \
+         instance."
+    ))
 }
 
 pub(crate) fn request_realm_default() -> bool {
@@ -191,7 +194,8 @@ fn realm_from_env(lookup: impl Fn(&str) -> Option<String>) -> String {
 /// let challenges = mpp.charge("0.10")?;
 ///
 /// // Accept a credential only if it paid this route's $0.10
-/// let receipt = mpp.verify_charge(&credential, "0.10").await?;
+/// let route = mpp.charge_route("0.10", Default::default())?;
+/// let receipt = mpp.verify_route(&credential, &route).await?;
 /// ```
 ///
 /// # Advanced API
@@ -245,9 +249,8 @@ struct Config {
     /// How long after expiry a `hash` or `zone` Credential is still accepted.
     #[cfg(feature = "tempo")]
     credential_grace: std::time::Duration,
-    /// Why charges are refused: the default in-memory replay store in
-    /// production or on a multi-instance platform. Sessions are unaffected.
-    #[cfg(feature = "tempo")]
+    /// Why charges are refused: no replay store was chosen. Sessions are unaffected.
+    #[cfg(any(feature = "tempo", feature = "stripe"))]
     charge_store_refusal: Option<String>,
     opaque: Option<Base64UrlJson>,
     credential_header: Option<String>,
@@ -278,7 +281,7 @@ impl Config {
             relay: false,
             #[cfg(feature = "tempo")]
             credential_grace: std::time::Duration::ZERO,
-            #[cfg(feature = "tempo")]
+            #[cfg(any(feature = "tempo", feature = "stripe"))]
             charge_store_refusal: None,
             opaque: None,
             credential_header: None,
@@ -617,11 +620,10 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
     /// let challenges = mpp.charge("1.00")?;
     /// ```
     ///
-    /// Without a `store` in production or on a multi-instance platform (see
-    /// [`TempoBuilder::store`](super::TempoBuilder::store)), the handler is
-    /// still created, so it can serve sessions, but issuing or verifying a
-    /// charge returns an error, and the refusal is logged at warn level with
-    /// [`tracing`](https://docs.rs/tracing).
+    /// Without a `store` (see [`TempoBuilder::store`](super::TempoBuilder::store)),
+    /// the handler is still created, so it can serve sessions, but issuing or
+    /// verifying a charge returns an error, and the refusal is logged at warn
+    /// level with [`tracing`](https://docs.rs/tracing).
     pub fn create(builder: super::TempoBuilder) -> Result<Self> {
         Self::create_with_env(builder, process_env)
     }
@@ -746,9 +748,11 @@ impl Mpp<super::TempoChargeMethod<super::TempoProvider>> {
         if let Some(remote_fee_payer) = builder.remote_fee_payer {
             method = method.with_remote_fee_payer(remote_fee_payer)?;
         }
-        method = match builder.store {
-            Some(store) => method.with_store(store),
-            None => method.without_store(),
+        method = match (builder.store, builder.store_configured) {
+            (Some(store), _) => method.with_store(store),
+            (None, true) => method.without_store(),
+            // Unchosen: charges are refused, as `charge_store_refusal` says.
+            (None, false) => method,
         };
         let relay = builder.relay.is_some();
         if let Some(relay) = builder.relay {
@@ -827,6 +831,12 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
         if let Some(livemode) = builder.livemode {
             method = method.with_livemode(livemode);
         }
+        let charge_store_refusal = builder.store.is_none().then(|| {
+            "stripe has no replay store configured. Pass a shared store with .store(...), such as \
+             a Redis or SQL-backed one, or pass .store(Arc::new(MemoryStore::new())) to accept \
+             replay protection scoped to this instance."
+                .to_owned()
+        });
         let method = method
             .with_connect_config(builder.connect)
             .with_store_config(builder.store);
@@ -840,6 +850,7 @@ impl Mpp<crate::protocol::methods::stripe::method::ChargeMethod> {
                 decimals: builder.decimals as u32,
                 credential_header: advertised_builder_credential_header(builder.requires_auth),
                 previous_secret_keys: builder.previous_secret_keys,
+                charge_store_refusal,
                 ..Config::new(builder.realm, secret_key)
             },
         ))

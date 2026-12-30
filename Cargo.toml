@@ -1,6 +1,6 @@
 [package]
 name = "mpp"
-version = "0.30.1"
+version = "0.31.0"
 edition = "2021"
 description = "Rust SDK for the Machine Payments Protocol (MPP)"
 license = "MIT OR Apache-2.0"
@@ -139,11 +139,13 @@ integration-stripe = ["stripe", "server", "client", "axum"]
 [dependencies]
 # Core dependencies (always included)
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["raw_value"] }
 serde_json_canonicalizer = "0.3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 hmac = "0.13"
+# 256-bit `Amount` in the core types; the same `U256` alloy re-exports with `evm`.
+ruint = { version = "1", default-features = false, features = ["std"] }
 sha2 = "0.11"
 subtle = "2"
 

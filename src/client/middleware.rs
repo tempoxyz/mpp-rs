@@ -9,8 +9,10 @@ use reqwest_middleware::{Middleware, Next};
 use crate::client::accept_payment_policy::AcceptPaymentPolicy;
 use crate::client::events::{ChallengeReceivedContext, ClientEventSubscription, ClientEvents};
 use crate::client::flow::{same_resource, Exchange, FlowError, PaymentFlow};
+use crate::client::on_challenge::ChallengeDecision;
 use crate::client::provider::PaymentProvider;
 use crate::client::DEFAULT_MAX_PAYMENT_RETRIES;
+use crate::protocol::core::PaymentChallenge;
 
 /// Middleware that automatically handles 402 Payment Required responses.
 ///
@@ -41,8 +43,8 @@ use crate::client::DEFAULT_MAX_PAYMENT_RETRIES;
 ///     .with(PaymentMiddleware::new(provider))
 ///     .build();
 ///
-/// // Explicitly authorize payment for this request
-/// let resp = client.get("https://api.example.com/paid").header("Accept-Payment", "tempo/charge").send().await?;
+/// // The provider advertises `tempo/charge`; a request `Accept-Payment` header overrides it.
+/// let resp = client.get("https://api.example.com/paid").send().await?;
 /// ```
 pub struct PaymentMiddleware<P> {
     provider: P,
@@ -56,7 +58,8 @@ pub struct PaymentMiddleware<P> {
 
 impl<P> PaymentMiddleware<P> {
     /// Create middleware with the given provider. Defaults to
-    /// [`AcceptPaymentPolicy::Explicit`].
+    /// [`AcceptPaymentPolicy::Always`]: the provider's `Accept-Payment`
+    /// preferences are sent on requests that set none.
     pub fn new(provider: P) -> Self {
         Self {
             provider,
@@ -100,16 +103,34 @@ impl<P> PaymentMiddleware<P> {
         self
     }
 
-    /// Explicitly permit provider preferences for matching URLs, or require
-    /// request-level preferences. `Disabled` prevents payment regardless of headers.
+    /// Permit provider preferences only for matching URLs, or require
+    /// request-level preferences with [`AcceptPaymentPolicy::Explicit`]. `Disabled` prevents payment regardless of headers.
     pub fn with_accept_payment_policy(mut self, policy: AcceptPaymentPolicy) -> Self {
         self.accept_payment_policy = policy;
         self
     }
 
-    /// Use an existing event registry for payment callbacks.
+    /// Use an existing event registry for payment callbacks. Keeps the
+    /// [`on_challenge`](Self::with_on_challenge) callback set before unless
+    /// `events` has its own.
     pub fn with_events(mut self, events: ClientEvents) -> Self {
+        let on_challenge = self.events.on_challenge.take();
         self.events = events;
+        self.events.on_challenge = self.events.on_challenge.or(on_challenge);
+        self
+    }
+
+    /// Set the callback that decides whether to pay each selected Challenge,
+    /// as mppx's `onChallenge`. See [`ClientEvents::with_on_challenge`].
+    pub fn with_on_challenge<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(PaymentChallenge) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<
+                Output = Result<ChallengeDecision, Box<dyn std::error::Error + Send + Sync>>,
+            > + Send
+            + 'static,
+    {
+        self.events = self.events.with_on_challenge(callback);
         self
     }
 

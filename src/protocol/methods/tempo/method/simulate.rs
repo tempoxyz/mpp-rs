@@ -516,8 +516,14 @@ where
     /// Whether the transaction with `hash` was already used: its hash claimed
     /// in the store, or its receipt on chain. A failed lookup counts as unused.
     async fn transaction_used(&self, hash: B256) -> bool {
-        if let Some(store) = &self.store {
-            if let Ok(Some(_)) = store.get(&format!("mpp:charge:{hash:#x}")).await {
+        if let Some(ledger) = self.ledger() {
+            if let Ok(true) = ledger
+                .is_claimed(
+                    crate::store::Namespace::TEMPO_TRANSACTION,
+                    &super::hash_credential::tx_hash_id(hash),
+                )
+                .await
+            {
                 return true;
             }
         }

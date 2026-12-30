@@ -86,6 +86,8 @@ async fn main() {
             recipient: &recipient,
         })
         .rpc_url(&rpc_url)
+        // Charges need a replay store: in-memory suits a single-instance demo.
+        .memory_store()
         .secret_key(
             &std::env::var("MPP_SECRET_KEY")
                 .unwrap_or_else(|_| "mpp-rs-demo-axum-example-secret-key".to_string()),

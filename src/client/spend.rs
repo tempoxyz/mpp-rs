@@ -50,7 +50,9 @@ use crate::error::MppError;
 use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
 
 #[cfg(feature = "tempo")]
-use super::tempo::zone::{fee_limited, resume_only};
+use super::tempo::zone::fee_limited;
+#[cfg(feature = "tempo")]
+pub(super) use super::tempo::zone::resume_only;
 
 /// The only intent spending limits can bound: one payment of a known amount.
 const CHARGE_INTENT: &str = "charge";
@@ -805,7 +807,7 @@ fn evm_address(asset: &str) -> Option<String> {
 /// Pays as is: without the `tempo` feature no provider here resumes a
 /// payment.
 #[cfg(not(feature = "tempo"))]
-async fn resume_only<F: Future>(payment: F) -> F::Output {
+pub(super) async fn resume_only<F: Future>(payment: F) -> F::Output {
     payment.await
 }
 

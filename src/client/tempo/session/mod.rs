@@ -133,10 +133,9 @@ pub struct TempoSessionProvider {
     currencies: Option<Vec<String>>,
     /// Session recipients this client pays; see [`Self::with_expected_recipients`].
     expected_recipients: Option<Vec<String>>,
-    /// Per-unit cap from [`Self::with_max_amount`], in atomic units.
-    max_amount: Option<alloy::primitives::U256>,
-    /// Decimals `max_amount` was given in, to state it in an error.
-    max_amount_decimals: u8,
+    /// Per-unit cap from [`Self::with_max_unit_amount`], with the decimals it was
+    /// given in to state it in an error.
+    max_amount: Option<crate::protocol::core::Amount>,
     /// Per-unit cap from [`Self::with_max_atomic_amount`].
     max_atomic_amount: Option<alloy::primitives::U256>,
     /// Channel registry: key is `payee:currency:escrow` (lowercase).

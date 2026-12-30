@@ -394,18 +394,89 @@ fn is_separator(byte: u8) -> bool {
 
 /// Whether `value` is an RFC 9110 token (§5.6.2): one or more tchar.
 pub(super) fn is_token(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || is_tchar_symbol(byte))
+    !value.is_empty() && value.bytes().all(is_tchar)
 }
 
-/// Whether `byte` is one of the non-alphanumeric tchar.
-fn is_tchar_symbol(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-    )
+/// Whether `byte` is a tchar (RFC 9110 §5.6.2).
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// The members of a comma-separated field value, as mppx splits one: the text
+/// between the commas outside quoted-strings, with the offset each starts at.
+/// A quote opens a quoted-string wherever it appears, even inside a word, and
+/// a backslash escapes the byte after it. Reads each byte once.
+///
+/// A member that ends inside a quoted-string is not returned: the iterator
+/// stops there and [`Members::unterminated`] says so.
+pub(crate) fn members(input: &str) -> Members<'_> {
+    Members {
+        input,
+        pos: 0,
+        unterminated: false,
+    }
+}
+
+/// The iterator [`members`] returns.
+pub(crate) struct Members<'a> {
+    input: &'a str,
+    /// Where the next member starts, past the end once the input is read.
+    pos: usize,
+    unterminated: bool,
+}
+
+impl Members<'_> {
+    /// Whether the input ended inside a quoted-string.
+    pub(crate) fn unterminated(&self) -> bool {
+        self.unterminated
+    }
+}
+
+impl<'a> Iterator for Members<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.input.as_bytes();
+        let start = self.pos;
+        if start > bytes.len() {
+            return None;
+        }
+        let mut i = start;
+        while let Some(&byte) = bytes.get(i) {
+            match byte {
+                b',' => break,
+                b'"' => match quoted_string_end(bytes, i + 1) {
+                    Some(end) => i = end,
+                    None => {
+                        self.pos = bytes.len() + 1;
+                        self.unterminated = true;
+                        return None;
+                    }
+                },
+                _ => i += 1,
+            }
+        }
+        self.pos = i + 1;
+        Some((start, &self.input[start..i]))
+    }
+}
+
+/// The auth-scheme that starts a challenge in a list member and the offset it
+/// starts at: a token, delimited by whitespace or the end of the member, that
+/// is not followed by `=` (which makes it an auth-param of the challenge
+/// before it).
+pub(crate) fn challenge_scheme(member: &str) -> Option<(usize, &str)> {
+    let rest = member.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let end = rest.bytes().position(|byte| !is_tchar(byte));
+    let (scheme, after) = rest.split_at(end.unwrap_or(rest.len()));
+    let delimited = after.chars().next().is_none_or(|c| c.is_ascii_whitespace());
+    let param = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    (!scheme.is_empty() && delimited && !param.starts_with('='))
+        .then(|| (member.len() - rest.len(), scheme))
 }
 
 /// Whether a field value holds a `Payment` auth-scheme, also after challenges
@@ -788,5 +859,131 @@ mod tests {
         assert_eq!(tokens.next().unwrap().unwrap(), Scheme("Payment"));
         assert_eq!(tokens.credentials(), None);
         assert_eq!(tokens.next().unwrap().unwrap(), Word("x"));
+    }
+
+    /// A deterministic pseudo-random sequence (xorshift), so a failure
+    /// reproduces.
+    fn random(state: &mut u64, below: usize) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state % below as u64) as usize
+    }
+
+    #[test]
+    fn round_trips_formatted_auth_params() {
+        // Whatever the formatter writes reads back as the same scheme and
+        // auth-params, with any separator between them.
+        let mut state = 0x9E37_79B9_7F4A_7C15;
+        let text: Vec<char> = (' '..='~').chain(['\t']).collect();
+        for _ in 0..2_000 {
+            let params: Vec<(String, String)> = (0..=random(&mut state, 5))
+                .map(|i| {
+                    let value: String = (0..random(&mut state, 12))
+                        .map(|_| text[random(&mut state, text.len())])
+                        .collect();
+                    (format!("p{i}"), value)
+                })
+                .collect();
+            let mut header = String::from("Payment");
+            for (i, (name, value)) in params.iter().enumerate() {
+                header.push_str(if i == 0 {
+                    " "
+                } else {
+                    [", ", ",", " , ", ",\t"][random(&mut state, 4)]
+                });
+                let escaped = escape_quoted_value(value).unwrap();
+                header.push_str(&format!("{name}=\"{escaped}\""));
+            }
+            for mut tokens in [Tokenizer::new(&header), Tokenizer::challenges(&header)] {
+                assert_eq!(
+                    tokens.next().unwrap().unwrap(),
+                    Scheme("Payment"),
+                    "{header:?}"
+                );
+                let mut read = Vec::new();
+                while let Some((name, value)) = tokens.param().unwrap() {
+                    read.push((name.to_owned(), value.into_owned()));
+                }
+                assert!(tokens.next().is_none(), "{header:?}");
+                assert_eq!(read, params, "{header:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_input_is_read_in_bounded_steps() {
+        // Whatever the bytes, every tokenizer step advances, offsets stay
+        // inside the input, and the members of a list put it back together.
+        let atoms = [
+            "Payment", "Basic", "a", "b=c", "=", " ", "\t", ",", "\"", "\\", "x/y", "\u{e9}", "\n",
+            "id=", "\"q\"", "'", ";",
+        ];
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..20_000 {
+            let input: String = (0..random(&mut state, 14))
+                .map(|_| atoms[random(&mut state, atoms.len())])
+                .collect();
+            for mut tokens in [Tokenizer::new(&input), Tokenizer::challenges(&input)] {
+                let (mut count, mut last) = (0, 0);
+                while let Some(token) = tokens.next() {
+                    count += 1;
+                    assert!(tokens.token_start() >= last, "{input:?}");
+                    assert!(tokens.pos <= input.len(), "{input:?}");
+                    last = tokens.token_start();
+                    if token.is_err() {
+                        break;
+                    }
+                }
+                assert!(count <= input.len(), "{input:?} yielded {count} tokens");
+            }
+
+            let mut list = members(&input);
+            let found: Vec<_> = list.by_ref().collect();
+            if !list.unterminated() {
+                let joined = found.iter().map(|(_, member)| *member).collect::<Vec<_>>();
+                assert_eq!(joined.join(","), input);
+                for (offset, member) in found {
+                    assert_eq!(&input[offset..offset + member.len()], member);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_members() {
+        let all = |input| members(input).collect::<Vec<_>>();
+        assert_eq!(all(""), [(0, "")]);
+        assert_eq!(all("a, b"), [(0, "a"), (2, " b")]);
+        assert_eq!(all(r#"a="x, y", b"#), [(0, r#"a="x, y""#), (9, " b")]);
+        assert_eq!(all(r#"a="x\", y", b"#), [(0, r#"a="x\", y""#), (11, " b")]);
+        // A quote opens a quoted-string inside a word too.
+        assert_eq!(
+            all(r#"a"b, c", d,"#),
+            [(0, r#"a"b, c""#), (8, " d"), (11, "")]
+        );
+        let mut unterminated = members(r#"a, b", c"#);
+        assert_eq!(unterminated.by_ref().collect::<Vec<_>>(), [(0, "a")]);
+        assert!(unterminated.unterminated());
+    }
+
+    #[test]
+    fn test_challenge_scheme() {
+        assert_eq!(challenge_scheme(" Payment id=a"), Some((1, "Payment")));
+        assert_eq!(challenge_scheme("Negotiate"), Some((0, "Negotiate")));
+        assert_eq!(challenge_scheme("\tBasic\t"), Some((1, "Basic")));
+        // An auth-param, a non-token or text glued to the word starts no challenge.
+        for member in [
+            "",
+            " ",
+            "realm = x",
+            "a=b",
+            "a/ b",
+            "caf\u{e9} b",
+            "a\"b\" c",
+            "\"a\"",
+        ] {
+            assert_eq!(challenge_scheme(member), None, "{member:?}");
+        }
     }
 }

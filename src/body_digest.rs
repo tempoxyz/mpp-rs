@@ -33,6 +33,11 @@ fn compute_hash(body: &[u8]) -> String {
 }
 
 /// Serializes `body` to JSON, then computes its SHA-256 digest.
+///
+/// The digest covers the members in the order they serialize: a struct's in
+/// declaration order, but a `serde_json::Value` object's sorted by name (unless
+/// the build enables serde_json's `preserve_order`). For a body received or
+/// sent as bytes, pass those bytes to [`compute`] instead.
 pub fn compute_json<T: serde::Serialize>(body: &T) -> BodyDigest {
     let json = serde_json::to_vec(body).expect("failed to serialize body to JSON");
     compute(&json)

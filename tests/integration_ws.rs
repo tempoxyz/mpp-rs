@@ -10,6 +10,8 @@
 //! ```
 
 #![cfg(all(feature = "ws", feature = "tempo", feature = "axum"))]
+// These tests exercise the deprecated `verify_charge*` shims too.
+#![allow(deprecated)]
 
 use axum::{routing::get, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +29,7 @@ async fn start_ws_server() -> (String, tokio::task::JoinHandle<()>) {
         tempo(TempoConfig {
             recipient: "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
         })
+        .memory_store()
         .secret_key(TEST_SECRET),
     )
     .expect("failed to create Mpp");
