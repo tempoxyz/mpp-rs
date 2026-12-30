@@ -5653,3 +5653,59 @@ async fn unpaid_send_after_a_refused_prepaid_credential_leaves_payment_below_it(
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(upstream.paid().len(), 1);
 }
+
+/// A credential the caller attached is not paid by the flow, so a flow with no
+/// retries sending it leaves payment below it.
+#[tokio::test]
+async fn caller_credential_without_retries_leaves_payment_below_it() {
+    let app = Router::new()
+        .route(
+            "/paid",
+            get(|request: Request<Body>| async move {
+                if is_paid(&request) {
+                    StatusCode::OK.into_response()
+                } else {
+                    payment_required("challenge-1", "charge")
+                }
+            }),
+        )
+        .route(
+            "/upstream",
+            get(|request: Request<Body>| async move {
+                if is_paid(&request) {
+                    StatusCode::OK.into_response()
+                } else {
+                    payment_required("challenge-2", "charge")
+                }
+            }),
+        );
+    let url = spawn_server(app).await;
+    let outer = TestProvider::default();
+    let upstream = TestProvider::default();
+    let client = reqwest::Client::new();
+    let request = client
+        .get(format!("{url}/paid"))
+        .header(reqwest::header::AUTHORIZATION, "Payment caller-credential")
+        .build()
+        .unwrap();
+    let mut exchange = PaysUpstream {
+        client,
+        upstream: format!("{url}/upstream"),
+        provider: upstream.clone(),
+        policy: AcceptPaymentPolicy::Always,
+        spawn: false,
+    };
+    let resp = Box::pin(send_with_exchange(
+        &mut exchange,
+        request,
+        &outer,
+        &AcceptPaymentPolicy::Always,
+        &ClientEvents::default(),
+        0,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(upstream.paid().len(), 1);
+    assert!(outer.paid().is_empty());
+}

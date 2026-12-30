@@ -299,10 +299,8 @@ impl<X: Exchange> Exchange for Enclosed<'_, X> {
         &mut self,
         request: Request,
     ) -> impl Future<Output = Result<Response, Self::Error>> + Send {
-        // A request that carries a credential is paid, even by a flow that
-        // answers no 402 (a prepaid one); a flow that never pays keeps the mark
-        // of a flow around it.
-        let marked = self.1 || carries_payment_credential(request.headers()) || enclosed();
+        // A flow that never pays keeps the mark of a flow around it.
+        let marked = self.1 || enclosed();
         // Marked while the exchange builds its future too, not only while it runs.
         let send = ENCLOSING_FLOW.sync_scope(marked, || self.0.send(request));
         ENCLOSING_FLOW.scope(marked, send)
@@ -1672,7 +1670,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
     /// flow pays a freshly quoted challenge.
     async fn send_prepaid<X: Exchange>(
         &self,
-        exchange: &mut X,
+        exchange: &mut Enclosed<'_, X>,
         mut request: Request,
         retry: Option<&Request>,
         context: &PaymentContext,
@@ -1697,7 +1695,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 credential: credential.clone(),
             }))
             .await;
-        let resp = match exchange.send(request).await {
+        // The flow pays this send with its prepaid credential, so it is marked
+        // even when the flow answers no 402; the unpaid fallback below is not.
+        let pays_402 = std::mem::replace(&mut exchange.1, true);
+        let sent = exchange.send(request).await;
+        exchange.1 = pays_402;
+        let resp = match sent {
             Ok(resp) => resp,
             Err(err) => {
                 let reason = outcome_unknown(None, &challenge, &credential);
