@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
@@ -25,6 +26,7 @@ use super::events::{
     ChallengeReceivedContext, ClientEvent, ClientEvents, CredentialCreatedContext,
     PaymentFailedContext, PaymentFailureReason, PaymentResponseContext,
 };
+use super::on_challenge::{self, Approval};
 use super::payment_lifecycle::{
     transition, Event, PaymentLifecycle, ProblemKind, Reason, State, TransitionError,
 };
@@ -314,6 +316,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     && insecure.is_none()
                     && attached_broadcast.is_none()
                     && !attached_unreadable
+                    && self.events.on_challenge.is_none()
                     && exchange.allows_prepaid() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
@@ -904,9 +907,15 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     }
                 }
                 None => {
+                    let mut approval = match self.approve(&mut lifecycle, &challenge).await {
+                        Ok(Some(approval)) => approval,
+                        Ok(None) => return Ok(resp),
+                        Err(error) => return Err(self.fail(Some(challenge), error).await),
+                    };
+                    let selected = challenge;
                     let challenge = match self
                         .provider
-                        .prepare_http_payment_challenge(&challenge, payment_context.clone())
+                        .prepare_http_payment_challenge(&selected, payment_context.clone())
                         .await
                     {
                         Ok(Some(challenge)) => challenge,
@@ -931,9 +940,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             continue;
                         }
                         Err(err) => {
-                            return Err(self.fail(Some(challenge), HttpError::Payment(err)).await);
+                            return Err(self.fail(Some(selected), HttpError::Payment(err)).await);
                         }
                     };
+                    // The callback allowed the selected Challenge, not other
+                    // terms preparation replaced it with.
+                    if !challenge.is_same_payment(&selected) {
+                        approval = match self.approve(&mut lifecycle, &challenge).await {
+                            Ok(Some(approval)) => approval,
+                            Ok(None) => return Ok(resp),
+                            Err(error) => return Err(self.fail(Some(challenge), error).await),
+                        };
+                    }
                     if is_cross_realm_proof_with_trust(
                         &challenge,
                         &payment_context.url,
@@ -997,15 +1015,16 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             }
                             // A Zone withdrawal still settling is resumed for
                             // this challenge, not paid again.
-                            match super::provider::resume_pending_settlement(
-                                self.max_payment_retries,
-                                || {
-                                    self.provider
-                                        .pay_with_context(&challenge, payment_context.clone())
-                                },
-                            )
-                            .await
-                            {
+                            let paid = approval
+                                .run(pin!(super::provider::resume_pending_settlement(
+                                    self.max_payment_retries,
+                                    || {
+                                        self.provider
+                                            .pay_with_context(&challenge, payment_context.clone())
+                                    },
+                                )))
+                                .await;
+                            match paid {
                                 Ok(credential) => credential,
                                 Err(err) => {
                                     return Err(self
@@ -1434,6 +1453,19 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             reject(previous).await?;
         }
         Ok(resp)
+    }
+
+    /// Leave to pay `challenge` from the caller's `on_challenge` callback, or
+    /// `None` when it declines.
+    async fn approve(
+        &self,
+        lifecycle: &mut PaymentLifecycle,
+        challenge: &PaymentChallenge,
+    ) -> Result<Option<Approval>, HttpError> {
+        let callback = self.events.on_challenge.as_ref();
+        on_challenge::approve(callback, self.provider, lifecycle, challenge)
+            .await
+            .map_err(HttpError::Payment)
     }
 
     /// Neither provider selection nor preparation can expand transport or

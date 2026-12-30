@@ -612,6 +612,17 @@ pub enum MppError {
         reference: Option<String>,
     },
 
+    /// The client's `on_challenge` callback declined to pay the selected
+    /// Challenge, so nothing was paid. MCP clients return it; HTTP clients
+    /// return the server's `402` response instead.
+    #[error("Payment declined.")]
+    PaymentDeclined,
+
+    /// The client's `on_challenge` callback failed with this error, so nothing
+    /// was paid.
+    #[error("on_challenge callback failed: {0}")]
+    OnChallengeFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
     // ==================== HTTP Errors ====================
     /// HTTP request/response error
     #[error("HTTP error: {0}")]

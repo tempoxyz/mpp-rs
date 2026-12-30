@@ -4,7 +4,7 @@
 //! [`ToolCaller`] adapts a concrete MCP SDK. The wrapper deliberately knows
 //! nothing about one SDK's request, result, or error types.
 
-use std::{future::Future, sync::Mutex};
+use std::{future::Future, pin::pin, sync::Mutex};
 
 use time::OffsetDateTime;
 
@@ -17,6 +17,7 @@ use crate::{
         challenge_selection::{
             expired_payment_error, select_supported_challenge, ChallengeSelectionError,
         },
+        on_challenge::{approve, ChallengeDecision, OnChallenge},
         payment_lifecycle::{Event, PaymentLifecycle, ProblemKind, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
@@ -129,6 +130,7 @@ pub struct McpPayment<P> {
     provider: P,
     context: PaymentContext,
     require_https: bool,
+    on_challenge: Option<OnChallenge>,
 }
 
 impl<P> McpPayment<P> {
@@ -138,7 +140,29 @@ impl<P> McpPayment<P> {
             provider,
             context,
             require_https: crate::https::required(),
+            on_challenge: None,
         }
+    }
+
+    /// Sets the callback that decides whether to pay each selected Challenge,
+    /// as mppx's `onChallenge`. It runs before the provider is asked to pay.
+    ///
+    /// [`ChallengeDecision::Allow`] pays as usual.
+    /// [`ChallengeDecision::Decline`] pays nothing and fails with
+    /// [`MppError::PaymentDeclined`]; an error pays nothing and fails with
+    /// [`MppError::OnChallengeFailed`]. Neither tries another offer. It is not
+    /// asked about a Credential sent again, or a payment the provider resumes
+    /// ([`PaymentProvider::resumes_payment`]), whose funds already moved.
+    /// Replaces a callback set before.
+    pub fn with_on_challenge<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(PaymentChallenge) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ChallengeDecision, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'static,
+    {
+        self.on_challenge = Some(OnChallenge::new(callback));
+        self
     }
 
     /// Turns HTTPS-only mode on or off. When on, no Challenge is paid for a
@@ -301,34 +325,39 @@ where
     }
 
     /// Creates a credential for a challenge [`select`](Self::select) chose, once
-    /// `lifecycle` allows the client its own.
+    /// the caller's `on_challenge` callback and `lifecycle` allow the client its own.
     async fn pay(
         &self,
         lifecycle: &mut PaymentLifecycle,
         challenge: PaymentChallenge,
         management: Option<&dyn ManagementTransport>,
     ) -> Result<PendingPayment<P>, MppError> {
+        let callback = self.on_challenge.as_ref();
+        let approval = approve(callback, &self.provider, lifecycle, &challenge)
+            .await?
+            .ok_or(MppError::PaymentDeclined)?;
         lifecycle.dispatch(Event::Create)?;
         // A Zone withdrawal still settling is resumed for this challenge,
         // not paid again.
-        let credential = crate::client::resume_pending_settlement(
-            crate::client::DEFAULT_MAX_PAYMENT_RETRIES,
-            || async {
-                match management {
-                    Some(management) => {
-                        self.provider
-                            .pay_with_management(&challenge, self.context.clone(), management)
-                            .await
+        let credential = approval
+            .run(pin!(crate::client::resume_pending_settlement(
+                crate::client::DEFAULT_MAX_PAYMENT_RETRIES,
+                || async {
+                    match management {
+                        Some(management) => {
+                            self.provider
+                                .pay_with_management(&challenge, self.context.clone(), management)
+                                .await
+                        }
+                        None => {
+                            self.provider
+                                .pay_with_context(&challenge, self.context.clone())
+                                .await
+                        }
                     }
-                    None => {
-                        self.provider
-                            .pay_with_context(&challenge, self.context.clone())
-                            .await
-                    }
-                }
-            },
-        )
-        .await?;
+                },
+            )))
+            .await?;
         Ok(PendingPayment::new(
             self.provider.clone(),
             challenge,
@@ -428,6 +457,19 @@ impl<C, P> McpClient<C, P> {
     /// `MPP_REQUIRE_HTTPS` environment variable; see [`crate::https`].
     pub fn with_require_https(mut self, enabled: bool) -> Self {
         self.payment = self.payment.with_require_https(enabled);
+        self
+    }
+
+    /// Sets the callback that decides whether to pay each selected Challenge,
+    /// as mppx's `onChallenge`. See [`McpPayment::with_on_challenge`].
+    pub fn with_on_challenge<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(PaymentChallenge) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ChallengeDecision, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'static,
+    {
+        self.payment = self.payment.with_on_challenge(callback);
         self
     }
 
@@ -1530,6 +1572,88 @@ mod tests {
         let mut second = challenge();
         second.id = "second-offer".into();
         [first, second]
+    }
+
+    fn offering_two() -> TestError {
+        TestError {
+            challenges: Some(two_offers().to_vec()),
+            ..payment_error(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn on_challenge_allows_or_declines_the_selected_payment() {
+        for allow in [true, false] {
+            let caller = TestCaller::new([Err(offering_two()), Ok(json!({"content": "paid"}))]);
+            let provider = TestProvider::new();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let client = McpClient::new(caller.clone(), provider.clone(), context())
+                .with_on_challenge({
+                    let asked = asked.clone();
+                    move |challenge| {
+                        asked.lock().unwrap().push(challenge.id);
+                        async move {
+                            Ok(if allow {
+                                ChallengeDecision::Allow
+                            } else {
+                                ChallengeDecision::Decline
+                            })
+                        }
+                    }
+                });
+
+            let result = client.call_tool(params()).await;
+
+            assert_eq!(*asked.lock().unwrap(), ["challenge-1"]);
+            if allow {
+                assert_eq!(result.unwrap()["content"], "paid");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(McpClientError::Payment(MppError::PaymentDeclined))
+                ));
+            }
+            assert_eq!(caller.calls.lock().unwrap().len(), 1 + usize::from(allow));
+            assert_eq!(
+                provider.lifecycle.pays.load(Ordering::SeqCst),
+                usize::from(allow)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn on_challenge_error_is_returned_without_paying() {
+        let caller = TestCaller::new([Err(offering_two())]);
+        let provider = TestProvider::new();
+        let client = McpClient::new(caller.clone(), provider.clone(), context())
+            .with_on_challenge(|_| async { Err("history unavailable".into()) });
+
+        let error = client.call_tool(params()).await.unwrap_err();
+
+        assert!(matches!(
+            &error,
+            McpClientError::Payment(MppError::OnChallengeFailed(source))
+                if source.to_string() == "history unavailable"
+        ));
+        assert_eq!(caller.calls.lock().unwrap().len(), 1);
+        assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn challenge_that_expires_during_on_challenge_is_not_paid() {
+        let expires = (OffsetDateTime::now_utc() + time::Duration::seconds(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let provider = TestProvider::new();
+        let payment = McpPayment::new(provider.clone(), context()).with_on_challenge(|_| async {
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            Ok(ChallengeDecision::Allow)
+        });
+
+        let result = payment.prepare(&[challenge().with_expires(expires)]).await;
+
+        assert!(matches!(result, Err(MppError::PaymentExpired(_))));
+        assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

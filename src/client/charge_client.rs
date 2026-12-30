@@ -4,7 +4,8 @@ use reqwest::{Client, ClientBuilder, IntoUrl, Method, Request, RequestBuilder, R
 
 use super::flow::{Exchange, FlowError, PaymentFlow, Waiting};
 use super::{
-    AcceptPaymentPolicy, ClientEvents, HttpError, PaymentProvider, DEFAULT_MAX_PAYMENT_RETRIES,
+    AcceptPaymentPolicy, ChallengeDecision, ClientEvents, HttpError, PaymentProvider,
+    DEFAULT_MAX_PAYMENT_RETRIES,
 };
 use crate::protocol::core::accept_payment::{self, ACCEPT_PAYMENT_HEADER};
 use crate::protocol::core::PaymentChallenge;
@@ -40,6 +41,7 @@ use crate::protocol::core::PaymentChallenge;
 #[derive(Clone, Debug)]
 pub struct ChargeClient {
     client: Client,
+    events: ClientEvents,
     #[cfg(feature = "identity")]
     identity: Option<crate::identity::client::IdentityClient>,
 }
@@ -52,9 +54,47 @@ impl ChargeClient {
             client: builder
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
+            events: ClientEvents::default(),
             #[cfg(feature = "identity")]
             identity: None,
         })
+    }
+
+    /// Set the callback that decides whether to pay each selected Challenge,
+    /// as mppx's `onChallenge`. See [`ClientEvents::with_on_challenge`].
+    ///
+    /// To decide for one request with its own context, set it on a clone,
+    /// which shares this client's connections.
+    ///
+    /// ```no_run
+    /// # async fn example<P: mpp::client::PaymentProvider>(
+    /// #     client: mpp::client::ChargeClient, provider: &P, owned: bool,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// use mpp::client::ChallengeDecision;
+    ///
+    /// let request = client
+    ///     .request(reqwest::Method::GET, "https://api.example.com/report")
+    ///     .header("Accept-Payment", "tempo/charge");
+    /// let response = client
+    ///     .clone()
+    ///     .with_on_challenge(move |_challenge| async move {
+    ///         Ok(if owned { ChallengeDecision::Decline } else { ChallengeDecision::Allow })
+    ///     })
+    ///     .send_with_payment(request, provider)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_on_challenge<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(PaymentChallenge) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<
+                Output = Result<ChallengeDecision, Box<dyn std::error::Error + Send + Sync>>,
+            > + Send
+            + 'static,
+    {
+        self.events = self.events.with_on_challenge(callback);
+        self
     }
 
     /// Proves every attempt of each request, unpaid and paid, with
@@ -119,9 +159,25 @@ impl ChargeClient {
         if let Some(identity) = &self.identity {
             let exchange = crate::identity::client::IdentityExchange::new(exchange, identity);
             let waiting = Some(exchange.waiting());
-            return run(exchange, request, provider, max_payment_retries, waiting).await;
+            return run(
+                exchange,
+                request,
+                provider,
+                &self.events,
+                max_payment_retries,
+                waiting,
+            )
+            .await;
         }
-        run(exchange, request, provider, max_payment_retries, None).await
+        run(
+            exchange,
+            request,
+            provider,
+            &self.events,
+            max_payment_retries,
+            None,
+        )
+        .await
     }
 }
 
@@ -131,6 +187,7 @@ async fn run<X, P>(
     mut exchange: X,
     request: Request,
     provider: &P,
+    events: &ClientEvents,
     max_payment_retries: usize,
     waiting: Option<Waiting>,
 ) -> Result<Response, HttpError>
@@ -144,7 +201,7 @@ where
     let flow = PaymentFlow {
         provider,
         policy: &AcceptPaymentPolicy::Never,
-        events: &ClientEvents::default(),
+        events,
         max_payment_retries,
         waiting,
         require_https: crate::https::required(),

@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 
 use reqwest::{StatusCode, Url};
 
+use super::on_challenge::{ChallengeDecision, OnChallenge};
 use crate::protocol::core::{PaymentChallenge, PaymentCredential, Receipt};
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -283,9 +284,64 @@ struct RegisteredEventHandler {
 #[derive(Clone, Default)]
 pub struct ClientEvents {
     inner: Arc<ClientEventsInner>,
+    pub(super) on_challenge: Option<OnChallenge>,
+}
+
+impl std::fmt::Debug for ClientEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientEvents")
+            .field("on_challenge", &self.on_challenge.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientEvents {
+    /// Set the callback that decides whether to pay each selected Challenge,
+    /// as mppx's `onChallenge`.
+    ///
+    /// It runs before the provider prepares or pays the Challenge and before
+    /// `challenge.received` callbacks. [`ChallengeDecision::Allow`] pays as
+    /// usual. [`ChallengeDecision::Decline`] pays nothing and returns the
+    /// server's `402` response with its body unread. An error pays nothing and
+    /// fails the request with [`MppError::OnChallengeFailed`](crate::MppError::OnChallengeFailed).
+    /// Neither tries another offer.
+    ///
+    /// It is asked about each Challenge the client is about to pay: again when
+    /// the server answers a payment with a new Challenge, or when the provider
+    /// needs a fresh one or replaces it with other terms. It is not asked when
+    /// the same Credential is sent again, or when the provider resumes a
+    /// payment whose funds already moved
+    /// ([`resumes_payment`](super::PaymentProvider::resumes_payment)).
+    /// While it is set, the provider's
+    /// [`prepaid_credential`](super::PaymentProvider::prepaid_credential) is
+    /// not used, so no request pays before the callback is asked.
+    ///
+    /// Applies to this value and the clones made from it afterwards. Replaces
+    /// a callback set before.
+    ///
+    /// ```
+    /// use mpp::client::{ChallengeDecision, ClientEvents};
+    ///
+    /// # async fn already_owned(_realm: &str) -> std::io::Result<bool> { Ok(true) }
+    /// let events = ClientEvents::default().with_on_challenge(|challenge| async move {
+    ///     if already_owned(&challenge.realm).await? {
+    ///         return Ok(ChallengeDecision::Decline);
+    ///     }
+    ///     Ok(ChallengeDecision::Allow)
+    /// });
+    /// # let _ = events;
+    /// ```
+    pub fn with_on_challenge<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(PaymentChallenge) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ChallengeDecision, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'static,
+    {
+        self.on_challenge = Some(OnChallenge::new(callback));
+        self
+    }
+
     /// Register a callback for one event kind.
     ///
     /// Returning a credential from `challenge.received` bypasses the provider's
