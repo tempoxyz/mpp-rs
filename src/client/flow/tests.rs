@@ -1232,13 +1232,89 @@ fn session_snapshot_required(id: &str, accepted: &str) -> axum::response::Respon
         .into_response()
 }
 
-/// As mppx does, a channel open answered with a new Challenge that does not
-/// acknowledge it stops with an unknown outcome and keeps the open pending
-/// rather than dropping it; one the new Challenge's snapshot acknowledges is
-/// committed.
+/// A server's `detail` is cleaned before it goes into an error: no escape
+/// sequences or line breaks reach the caller's output, and it is capped.
+#[test]
+fn printable_detail_cleans_and_caps_server_text() {
+    use crate::client::flow::printable_detail;
+
+    // ANSI colour, a cursor move and a bare escape are dropped.
+    assert_eq!(
+        printable_detail("\u{1b}[31mrefused\u{1b}[0m \u{1b}[2Kby \u{1b}cserver").as_deref(),
+        Some("refused by server")
+    );
+    // Line breaks become one space; a forged second log line stays inline.
+    assert_eq!(
+        printable_detail("  not\r\nauthenticated\n\n[ERROR] forged\tline \u{2028}x ").as_deref(),
+        Some("not authenticated [ERROR] forged line x")
+    );
+    // A stray CSI with no final byte drops no text.
+    assert_eq!(
+        printable_detail("refused \u{1b}[ 認証されていません").as_deref(),
+        Some("refused 認証されていません")
+    );
+    // Bidi overrides and other format characters are dropped.
+    assert_eq!(
+        printable_detail("ab\u{202e}cd\u{200b}e").as_deref(),
+        Some("abcde")
+    );
+    // Over-long multi-byte text is cut on a character boundary.
+    let long = "é€😀".repeat(100);
+    let cut = printable_detail(&long).unwrap();
+    assert_eq!(cut.chars().count(), 201);
+    assert!(cut.ends_with('…'));
+    assert_eq!(
+        cut.trim_end_matches('…'),
+        long.chars().take(200).collect::<String>()
+    );
+    // No space before the ellipsis when the cut falls after one.
+    let spaced = format!("{} yyyy", "x".repeat(199));
+    assert_eq!(
+        printable_detail(&spaced),
+        Some(format!("{}…", "x".repeat(199)))
+    );
+    // Exactly at the cap: kept whole.
+    let exact = "x".repeat(200);
+    assert_eq!(printable_detail(&exact).as_deref(), Some(exact.as_str()));
+    // Nothing printable left.
+    for empty in ["", "  \r\n\t ", "\u{1b}[0m\u{7}\u{200b}", "\u{0}\u{1b}"] {
+        assert_eq!(printable_detail(empty), None, "{empty:?}");
+    }
+}
+
+/// `response` with a problem+json body: verification-failed with `detail`.
+fn with_problem_detail(
+    mut response: axum::response::Response,
+    detail: &str,
+) -> axum::response::Response {
+    *response.body_mut() = Body::from(
+        serde_json::json!({
+            "type": "https://paymentauth.org/problems/verification-failed",
+            "status": 402,
+            "detail": detail,
+        })
+        .to_string(),
+    );
+    response.headers_mut().insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}
+
+/// The error for a channel open the server did not acknowledge carries the
+/// `detail` of its answer, when it has one, so the caller learns why; the
+/// flow itself is unchanged.
 #[tokio::test]
-async fn session_open_answered_with_a_new_challenge_is_not_dropped() {
-    for (accepted, acknowledged) in [(None, false), (Some("999"), false), (Some("1000"), true)] {
+async fn unacknowledged_open_reports_the_server_detail() {
+    const REASON: &str = "credential source is not authenticated by transaction signature";
+    for detail in [
+        Some(REASON),
+        Some("\u{1b}[31mcredential source\r\nis not authenticated by transaction signature"),
+        None,
+        Some("  "),
+        Some("\u{1b}[0m\n"),
+    ] {
         for via in BOTH {
             let requests = Arc::new(AtomicU32::new(0));
             let app = Router::new().route(
@@ -1246,11 +1322,95 @@ async fn session_open_answered_with_a_new_challenge_is_not_dropped() {
                 get({
                     let requests = requests.clone();
                     move || async move {
-                        match (requests.fetch_add(1, Ordering::SeqCst), accepted) {
-                            (0, _) => payment_required("session-0", "session"),
+                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return payment_required("session-0", "session");
+                        }
+                        let mut response = payment_required("next", "session");
+                        let mut problem = serde_json::json!({
+                            "type": "https://paymentauth.org/problems/verification-failed",
+                            "status": 402,
+                        });
+                        if let Some(detail) = detail {
+                            problem["detail"] = detail.into();
+                        }
+                        *response.body_mut() = Body::from(problem.to_string());
+                        response.headers_mut().insert(
+                            reqwest::header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/problem+json"),
+                        );
+                        response
+                    }
+                }),
+            );
+            let url = spawn_server(app).await;
+            let provider = TestProvider {
+                open: true,
+                ..Default::default()
+            };
+
+            let request = reqwest::Client::new().get(format!("{url}/paid"));
+            let result = via.send(request, &provider, ClientEvents::default()).await;
+
+            let Err(HttpError::Payment(MppError::SessionPaymentOutcomeUnknown { context })) =
+                result
+            else {
+                panic!("{via:?} {detail:?}: {result:?}");
+            };
+            let expected = match detail {
+                Some(detail) if detail.contains("signature") => {
+                    format!("the server did not acknowledge the channel open: {REASON}")
+                }
+                _ => "the server did not acknowledge the channel open".to_owned(),
+            };
+            assert_eq!(context, expected, "{via:?} {detail:?}");
+            assert_eq!(provider.paid(), ["session-0"], "{via:?}");
+            assert_eq!(requests.load(Ordering::SeqCst), 2, "{via:?}");
+            assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 0, "{via:?}");
+            assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
+        }
+    }
+}
+
+/// As mppx does, a channel open answered with a new Challenge that does not
+/// acknowledge it stops with an unknown outcome and keeps the open pending
+/// rather than dropping it; one the new Challenge's snapshot acknowledges is
+/// committed. So it is when the answer says a transaction reverted, which
+/// only ends charge Credentials.
+#[tokio::test]
+async fn session_open_answered_with_a_new_challenge_is_not_dropped() {
+    let cases = [(None, false), (Some("999"), false), (Some("1000"), true)];
+    for ((accepted, acknowledged), reverted) in cases
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
+        for via in BOTH {
+            let requests = Arc::new(AtomicU32::new(0));
+            let app = Router::new().route(
+                "/paid",
+                get({
+                    let requests = requests.clone();
+                    move || async move {
+                        let mut response = match (requests.fetch_add(1, Ordering::SeqCst), accepted)
+                        {
+                            (0, _) => return payment_required("session-0", "session"),
                             (_, Some(accepted)) => session_snapshot_required("next", accepted),
                             (_, None) => payment_required("next", "session"),
+                        };
+                        if reverted {
+                            *response.body_mut() = Body::from(
+                                serde_json::json!({
+                                    "type": "https://paymentauth.org/problems/verification-failed",
+                                    "status": 402,
+                                    "details": {"revertedTransaction": "0x11de"},
+                                })
+                                .to_string(),
+                            );
+                            response.headers_mut().insert(
+                                reqwest::header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/problem+json"),
+                            );
                         }
+                        response
                     }
                 }),
             );
@@ -1328,7 +1488,10 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
                             return payment_required("session-0", "session");
                         }
                         match paid_requests.fetch_add(1, Ordering::SeqCst) {
-                            0 => payment_required("session-0", "session"),
+                            0 => with_problem_detail(
+                                payment_required("session-0", "session"),
+                                "\u{1b}[1mopen pending",
+                            ),
                             _ => (StatusCode::OK, "paid").into_response(),
                         }
                     }
@@ -1359,15 +1522,12 @@ async fn session_open_is_not_replaced_by_a_handler_credential() {
             let request = reqwest::Client::new().get(format!("{url}/paid"));
             let result = via.send(request, &provider, events).await;
 
-            assert!(
-                matches!(
-                    result,
-                    Err(HttpError::Payment(
-                        MppError::SessionPaymentOutcomeUnknown { .. }
-                    ))
-                ),
-                "{via:?}: {result:?}"
-            );
+            let Err(HttpError::Payment(MppError::SessionPaymentOutcomeUnknown { context })) =
+                result
+            else {
+                panic!("{via:?}: {result:?}");
+            };
+            assert!(context.ends_with(": open pending"), "{via:?}: {context}");
             assert_eq!(provider.paid(), ["session-0"], "{via:?}");
             assert_eq!(paid_requests.load(Ordering::SeqCst), 1, "{via:?}");
             // Only an unsent replacement on another channel is rolled back; the open
@@ -2670,6 +2830,8 @@ mod new_challenge_rounds {
         hash: bool,
         /// Preparation replaces the ID of a Challenge `charge-1` with this one.
         prepared_id: Option<&'static str>,
+        /// Also pays Stripe charges, preferring a Tempo offer.
+        stripe: bool,
         commits: Arc<AtomicUsize>,
         rollbacks: Arc<AtomicUsize>,
     }
@@ -2688,6 +2850,7 @@ mod new_challenge_rounds {
                 paid: Arc::default(),
                 hash: false,
                 prepared_id: None,
+                stripe: false,
                 commits: Arc::default(),
                 rollbacks: Arc::default(),
             }
@@ -2708,13 +2871,19 @@ mod new_challenge_rounds {
     impl PaymentProvider for CreditProvider {
         fn supports(&self, method: &str, intent: &str) -> bool {
             self.tempo.supports(method, intent)
+                || (self.stripe && method == "stripe" && intent == "charge")
         }
 
         fn select_challenge<'a>(
             &self,
             challenges: &[&'a PaymentChallenge],
         ) -> Option<&'a PaymentChallenge> {
-            self.tempo.select_challenge(challenges)
+            self.tempo.select_challenge(challenges).or_else(|| {
+                challenges
+                    .iter()
+                    .copied()
+                    .find(|challenge| self.stripe && challenge.method.as_str() == "stripe")
+            })
         }
 
         fn trusted_tempo_proof_realm(&self, url: &reqwest::Url) -> Option<&str> {
@@ -2722,7 +2891,10 @@ mod new_challenge_rounds {
         }
 
         fn accept_payment_header(&self) -> Option<String> {
-            self.tempo.accept_payment_header()
+            // No preference, so a Stripe offer is never ranked out.
+            (!self.stripe)
+                .then(|| self.tempo.accept_payment_header())
+                .flatten()
         }
 
         async fn prepare_http_payment_challenge(
@@ -2739,6 +2911,12 @@ mod new_challenge_rounds {
 
         async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
             self.paid.lock().unwrap().push(challenge.id.clone());
+            if challenge.method.as_str() == "stripe" {
+                return Ok(PaymentCredential::new(
+                    challenge.to_echo(),
+                    serde_json::json!({"spt": "spt_test"}),
+                ));
+            }
             let request: crate::protocol::intents::ChargeRequest = challenge.request.decode()?;
             if request.amount == "0" {
                 return self.tempo.pay(challenge).await;
@@ -4064,6 +4242,279 @@ mod new_challenge_rounds {
         }
     }
 
+    /// A verification-failed 402 offering `offers`, as mppx's charge server
+    /// answers a transaction that reverted on chain when `reverted` is set
+    /// (`details.revertedTransaction`), and as any other verification
+    /// failure otherwise.
+    fn verification_failed(
+        offers: &[PaymentChallenge],
+        reverted: bool,
+    ) -> axum::response::Response {
+        let mut problem = serde_json::json!({
+            "type": "https://paymentauth.org/problems/verification-failed",
+            "title": "Verification Failed",
+            "status": 402,
+            "code": "verification_failed",
+            "detail": "Payment verification failed: transaction reverted.",
+        });
+        if reverted {
+            problem["details"] = serde_json::json!({ "revertedTransaction": "0x11de" });
+        }
+        let mut response = challenged(offers, None);
+        *response.body_mut() = Body::from(problem.to_string());
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        response
+    }
+
+    /// A transaction that reverted on chain never settles, and a fresh
+    /// payment from the same payer would most likely revert too, spending the
+    /// sponsor's gas again: neither the Credential nor a new one is sent, and
+    /// the refused Credential is rolled back. Without the reverted hash, a
+    /// verification failure is paid again, up to the retry limit.
+    #[tokio::test]
+    async fn reverted_transaction_does_not_pay_again() {
+        for (reverted, same_challenge) in [(true, false), (true, true), (false, false)] {
+            let (url, seen) = spawn_credit_server(move |credential| {
+                let next = match paid_id(credential) {
+                    None => return challenged(&[charge("charge-0", "100")], None),
+                    Some(_) if same_challenge => 0,
+                    Some(id) => id.trim_start_matches("charge-").parse::<u32>().unwrap() + 1,
+                };
+                verification_failed(&[charge(&format!("charge-{next}"), "100")], reverted)
+            })
+            .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} reverted={reverted} same={same_challenge}");
+                seen.lock().unwrap().clear();
+                let provider = CreditProvider::new();
+                let response = get(via, &url, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{case}");
+                let problem: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(
+                    problem["type"], "https://paymentauth.org/problems/verification-failed",
+                    "{case}"
+                );
+                if reverted {
+                    assert_eq!(
+                        problem["details"]["revertedTransaction"], "0x11de",
+                        "{case}"
+                    );
+                    assert_eq!(provider.paid(), ["charge-0"], "{case}");
+                    assert_eq!(credentials(&seen).len(), 1, "{case}");
+                    assert_eq!(seen.lock().unwrap().len(), 2, "{case}");
+                    assert_eq!(provider.settled(), (0, 1), "{case}");
+                } else {
+                    let expected: Vec<_> = (0..DEFAULT_MAX_PAYMENT_RETRIES)
+                        .map(|n| format!("charge-{n}"))
+                        .collect();
+                    assert_eq!(provider.paid(), expected, "{case}");
+                    assert_eq!(credential_ids(&seen), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A reverted Tempo charge refuses only Tempo offers: an offer on another
+    /// method the client can pay, such as Stripe, is paid as before, while
+    /// Tempo offers alone end the request. The refusal holds for the rest of
+    /// the request, so a later answer offering Tempo again is not paid.
+    #[tokio::test]
+    async fn reverted_charge_refuses_only_its_method() {
+        let stripe = |id: &str| {
+            PaymentChallenge::new(
+                id,
+                REALM,
+                "stripe",
+                "charge",
+                Base64UrlJson::from_value(&serde_json::json!({"amount": "100"})).unwrap(),
+            )
+        };
+        // (Stripe offered after the revert, what answers Stripe, expected
+        // Challenges paid, final status)
+        let cases = [
+            (
+                false,
+                StatusCode::OK,
+                vec!["charge-0"],
+                StatusCode::PAYMENT_REQUIRED,
+            ),
+            (
+                true,
+                StatusCode::OK,
+                vec!["charge-0", "stripe-1"],
+                StatusCode::OK,
+            ),
+            // Stripe refused with a plain verification failure offering Tempo
+            // again: Tempo stays refused.
+            (
+                true,
+                StatusCode::PAYMENT_REQUIRED,
+                vec!["charge-0", "stripe-1"],
+                StatusCode::PAYMENT_REQUIRED,
+            ),
+        ];
+        for (offer_stripe, stripe_answer, expected, status) in cases {
+            let (url, seen) =
+                spawn_credit_server(move |credential| match paid_id(credential).as_deref() {
+                    None => challenged(&[charge("charge-0", "100")], None),
+                    Some("charge-0") => {
+                        let mut offers = vec![charge("charge-1", "100")];
+                        if offer_stripe {
+                            offers.push(stripe("stripe-1"));
+                        }
+                        verification_failed(&offers, true)
+                    }
+                    Some("stripe-1") if stripe_answer == StatusCode::OK => {
+                        (StatusCode::OK, "paid").into_response()
+                    }
+                    Some("stripe-1") => verification_failed(&[charge("charge-2", "100")], false),
+                    other => panic!("unexpected credential for {other:?}"),
+                })
+                .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} stripe={offer_stripe} answer={stripe_answer}");
+                seen.lock().unwrap().clear();
+                let provider = CreditProvider {
+                    stripe: true,
+                    ..CreditProvider::new()
+                };
+                let response = get(via, &url, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                assert_eq!(response.status(), status, "{case}");
+                assert_eq!(provider.paid(), expected, "{case}");
+                assert_eq!(credential_ids(&seen), expected, "{case}");
+                // The reverted Tempo Credential is rolled back, and a paid
+                // Stripe Credential committed or, refused, rolled back.
+                let settled = match (offer_stripe, stripe_answer) {
+                    (false, _) => (0, 1),
+                    (true, StatusCode::OK) => (1, 1),
+                    (true, _) => (0, 2),
+                };
+                assert_eq!(provider.settled(), settled, "{case}");
+            }
+        }
+    }
+
+    /// After a reverted Tempo charge, a Stripe Credential answered with
+    /// payment-expired or payment-outcome-unknown is resent unchanged, even
+    /// once its Challenge has expired: the refusal of Tempo does not end a
+    /// resend round.
+    #[tokio::test]
+    async fn reverted_charge_still_resends_another_method() {
+        let stripe = PaymentChallenge::new(
+            "stripe-1",
+            REALM,
+            "stripe",
+            "charge",
+            Base64UrlJson::from_value(&serde_json::json!({"amount": "100"})).unwrap(),
+        )
+        .with_expires("2020-01-01T00:00:00Z");
+        for problem in ["payment-expired", "payment-outcome-unknown"] {
+            let answered = Arc::new(AtomicUsize::new(0));
+            let (url, seen) = spawn_credit_server({
+                let stripe = stripe.clone();
+                let answered = answered.clone();
+                move |credential| match paid_id(credential).as_deref() {
+                    None => challenged(&[charge("charge-0", "100")], None),
+                    Some("charge-0") => {
+                        // payment-outcome-unknown resends the Challenge that
+                        // was paid, so that one must lapse before the answer.
+                        let mut fresh = stripe.clone();
+                        fresh.expires = (problem == "payment-outcome-unknown")
+                            .then(|| crate::expires::seconds(2));
+                        verification_failed(&[charge("charge-1", "100"), fresh], true)
+                    }
+                    Some("stripe-1") if answered.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        if problem == "payment-outcome-unknown" {
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                        }
+                        challenged(&[stripe.clone(), charge("charge-2", "100")], Some(problem))
+                    }
+                    Some("stripe-1") => (StatusCode::OK, "paid").into_response(),
+                    other => panic!("unexpected credential for {other:?}"),
+                }
+            })
+            .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} {problem}");
+                seen.lock().unwrap().clear();
+                answered.store(0, Ordering::SeqCst);
+                let provider = CreditProvider {
+                    stripe: true,
+                    ..CreditProvider::new()
+                };
+                let response = get(via, &url, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                assert_eq!(provider.paid(), ["charge-0", "stripe-1"], "{case}");
+                assert_eq!(
+                    credential_ids(&seen),
+                    ["charge-0", "stripe-1", "stripe-1"],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A Credential the caller attached is the caller's, possibly from
+    /// another payer, so a reverted answer to it is paid once with the
+    /// provider, as after payment-expired. A revert answering that payment,
+    /// with only that method offered, ends the request.
+    #[tokio::test]
+    async fn reverted_caller_credential_is_paid_once() {
+        let attached = PaymentCredential::new(
+            charge("attached", "100").to_echo(),
+            PaymentPayload::transaction("0x76signed"),
+        );
+        let authorization = crate::protocol::core::format_authorization(&attached).unwrap();
+        for fresh_reverts in [false, true] {
+            let (url, seen) =
+                spawn_credit_server(move |credential| match paid_id(credential).as_deref() {
+                    Some("attached") => verification_failed(&[charge("fresh", "100")], true),
+                    Some("fresh") if fresh_reverts => {
+                        verification_failed(&[charge("fresh-2", "100")], true)
+                    }
+                    Some("fresh") => (StatusCode::OK, "paid").into_response(),
+                    other => panic!("unexpected credential for {other:?}"),
+                })
+                .await;
+
+            for via in BOTH {
+                let case = format!("{via:?} fresh_reverts={fresh_reverts}");
+                let provider = CreditProvider::new();
+                let request = reqwest::Client::new()
+                    .get(format!("{url}/paid"))
+                    .header("authorization", &authorization);
+                let response = send(via, request, &provider)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+                let status = if fresh_reverts {
+                    StatusCode::PAYMENT_REQUIRED
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(response.status(), status, "{case}");
+                assert_eq!(provider.paid(), ["fresh"], "{case}");
+                assert_eq!(credential_ids(&seen), ["attached", "fresh"], "{case}");
+                seen.lock().unwrap().clear();
+            }
+        }
+    }
+
     // payment-outcome-unknown answering a sent Credential, as in mppx: it
     // offers no Challenge, and the payment may still settle.
 
@@ -4768,7 +5219,10 @@ async fn session_open_answered_with_a_digest_mismatch_is_not_dropped() {
                     move || async move {
                         match requests.fetch_add(1, Ordering::SeqCst) {
                             0 => payment_required("session-0", "session"),
-                            _ => session_required_with_digest("next", other, accepted),
+                            _ => with_problem_detail(
+                                session_required_with_digest("next", other, accepted),
+                                "digest\nrefused",
+                            ),
                         }
                     }
                 }),
@@ -4789,15 +5243,12 @@ async fn session_open_answered_with_a_digest_mismatch_is_not_dropped() {
                 assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{via:?}");
                 assert_eq!(provider.committed.load(Ordering::SeqCst), 1, "{via:?}");
             } else {
-                assert!(
-                    matches!(
-                        result,
-                        Err(HttpError::Payment(
-                            MppError::SessionPaymentOutcomeUnknown { .. }
-                        ))
-                    ),
-                    "{via:?}: {result:?}"
-                );
+                let Err(HttpError::Payment(MppError::SessionPaymentOutcomeUnknown { context })) =
+                    result
+                else {
+                    panic!("{via:?}: {result:?}");
+                };
+                assert!(context.ends_with(": digest refused"), "{via:?}: {context}");
                 assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
             }
         }
