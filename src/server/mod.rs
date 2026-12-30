@@ -30,6 +30,7 @@
 //! let receipt = payment.verify(&credential, &request).await?;
 //! ```
 
+pub mod accept_payment;
 mod amount;
 mod compose;
 mod events;
