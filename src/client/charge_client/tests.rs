@@ -717,3 +717,184 @@ async fn noncloneable_body_is_sent_once_and_never_paid() {
     assert_eq!(provider.prepared.load(Ordering::SeqCst), 0);
     assert!(provider.paid.lock().unwrap().is_empty());
 }
+
+/// Serves two unpaid offers with a body, and the paid resource. Counts requests.
+async fn two_offer_server() -> (String, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let url = server(Router::new().route(
+        "/",
+        get(move |headers: HeaderMap| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if headers.contains_key("authorization") {
+                    return "paid".into_response();
+                }
+                let mut response = offer(&[
+                    challenge("first", "charge", "Authorization"),
+                    challenge("second", "charge", "Authorization"),
+                ]);
+                *response.body_mut() = "report costs 1".into();
+                response
+            }
+        }),
+    ))
+    .await;
+    (url, requests)
+}
+
+#[tokio::test]
+async fn on_challenge_allows_or_declines_the_selected_payment() {
+    for allow in [true, false] {
+        let (url, requests) = two_offer_server().await;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let client = client().with_on_challenge({
+            let asked = asked.clone();
+            move |challenge| {
+                asked.lock().unwrap().push(challenge.id);
+                async move {
+                    tokio::task::yield_now().await;
+                    Ok(if allow {
+                        ChallengeDecision::Allow
+                    } else {
+                        ChallengeDecision::Decline
+                    })
+                }
+            }
+        });
+        let provider = Provider::default();
+        let response = client
+            .send_with_payment(
+                client
+                    .request(Method::GET, url)
+                    .header(ACCEPT_PAYMENT_HEADER, "test/charge"),
+                &provider,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["first"]);
+        if allow {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(*provider.paid.lock().unwrap(), ["first"]);
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        } else {
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+            assert!(response.headers().contains_key("www-authenticate"));
+            assert_eq!(response.text().await.unwrap(), "report costs 1");
+            assert_eq!(provider.prepared.load(Ordering::SeqCst), 0);
+            assert!(provider.paid.lock().unwrap().is_empty());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn on_challenge_error_is_returned_without_paying() {
+    let (url, requests) = two_offer_server().await;
+    let client = client()
+        .with_on_challenge(|_| async { Err(std::io::Error::other("history unavailable").into()) });
+    let provider = Provider::default();
+    let error = client
+        .send_with_payment(
+            client
+                .request(Method::GET, url)
+                .header(ACCEPT_PAYMENT_HEADER, "test/charge"),
+            &provider,
+        )
+        .await
+        .unwrap_err();
+    let HttpError::Payment(MppError::OnChallengeFailed(source)) = error else {
+        panic!("unexpected error: {error}");
+    };
+    assert_eq!(
+        source.downcast_ref::<std::io::Error>().unwrap().to_string(),
+        "history unavailable"
+    );
+    assert_eq!(provider.prepared.load(Ordering::SeqCst), 0);
+    assert!(provider.paid.lock().unwrap().is_empty());
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn on_challenge_is_asked_again_when_preparation_changes_the_terms() {
+    let same_terms = challenge("same-terms", "charge", "Authorization");
+    let mut other_terms = challenge("other-terms", "charge", "Authorization");
+    other_terms.request = Base64UrlJson::from_value(&serde_json::json!({"amount": "9"})).unwrap();
+    for (replacement, asked_for, paid) in [
+        (same_terms, vec!["first"], vec!["same-terms"]),
+        (other_terms, vec!["first", "other-terms"], vec![]),
+    ] {
+        let (url, _) = two_offer_server().await;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let client = client().with_on_challenge({
+            let asked = asked.clone();
+            move |challenge| {
+                let decision = if challenge.id == "first" {
+                    ChallengeDecision::Allow
+                } else {
+                    ChallengeDecision::Decline
+                };
+                asked.lock().unwrap().push(challenge.id);
+                async move { Ok(decision) }
+            }
+        });
+        let provider = Provider {
+            replacement: Some(replacement),
+            ..Provider::default()
+        };
+        let response = client
+            .send_with_payment(
+                client
+                    .request(Method::GET, url)
+                    .header(ACCEPT_PAYMENT_HEADER, "test/charge"),
+                &provider,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status() == StatusCode::PAYMENT_REQUIRED,
+            paid.is_empty()
+        );
+        assert_eq!(*asked.lock().unwrap(), asked_for);
+        assert_eq!(*provider.paid.lock().unwrap(), paid);
+    }
+}
+
+#[tokio::test]
+async fn on_challenge_turns_off_prepaid_credentials_and_precedes_event_handlers() {
+    use crate::client::Fetch;
+
+    let (url, requests) = two_offer_server().await;
+    let received = Arc::new(AtomicUsize::new(0));
+    let events =
+        ClientEvents::default().with_on_challenge(|_| async { Ok(ChallengeDecision::Decline) });
+    let _subscription = events.on_challenge_received({
+        let received = received.clone();
+        move |context| {
+            received.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Some(PaymentCredential::new(
+                    context.challenge.to_echo(),
+                    PaymentPayload::hash("handler-proof"),
+                ))
+            }
+        }
+    });
+    let provider = Provider {
+        prepaid: Some(challenge("prepaid", "session", "Authorization")),
+        ..Provider::default()
+    };
+    let response = Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(url)
+        .send_with_payment_options(&provider, &AcceptPaymentPolicy::Always, events)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(response.text().await.unwrap(), "report costs 1");
+    assert_eq!(provider.prepaid_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(received.load(Ordering::SeqCst), 0);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}

@@ -25,6 +25,7 @@ use super::events::{
     ChallengeReceivedContext, ClientEvent, ClientEvents, CredentialCreatedContext,
     PaymentFailedContext, PaymentFailureReason, PaymentResponseContext,
 };
+use super::on_challenge;
 use super::payment_lifecycle::{
     transition, Event, PaymentLifecycle, ProblemKind, Reason, State, TransitionError,
 };
@@ -314,6 +315,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     && insecure.is_none()
                     && attached_broadcast.is_none()
                     && !attached_unreadable
+                    && self.events.on_challenge.is_none()
                     && exchange.allows_prepaid() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
@@ -904,9 +906,15 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     }
                 }
                 None => {
+                    match self.allows_payment(&mut lifecycle, &challenge).await {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(resp),
+                        Err(error) => return Err(self.fail(Some(challenge), error).await),
+                    }
+                    let selected = challenge;
                     let challenge = match self
                         .provider
-                        .prepare_http_payment_challenge(&challenge, payment_context.clone())
+                        .prepare_http_payment_challenge(&selected, payment_context.clone())
                         .await
                     {
                         Ok(Some(challenge)) => challenge,
@@ -931,9 +939,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                             continue;
                         }
                         Err(err) => {
-                            return Err(self.fail(Some(challenge), HttpError::Payment(err)).await);
+                            return Err(self.fail(Some(selected), HttpError::Payment(err)).await);
                         }
                     };
+                    // The callback allowed the selected Challenge, not other
+                    // terms preparation replaced it with.
+                    if !challenge.is_same_payment(&selected) {
+                        match self.allows_payment(&mut lifecycle, &challenge).await {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(resp),
+                            Err(error) => return Err(self.fail(Some(challenge), error).await),
+                        }
+                    }
                     if is_cross_realm_proof_with_trust(
                         &challenge,
                         &payment_context.url,
@@ -1434,6 +1451,18 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             reject(previous).await?;
         }
         Ok(resp)
+    }
+
+    /// Whether the caller's `on_challenge` callback, when one is set, lets the
+    /// flow pay `challenge`.
+    async fn allows_payment(
+        &self,
+        lifecycle: &mut PaymentLifecycle,
+        challenge: &PaymentChallenge,
+    ) -> Result<bool, HttpError> {
+        on_challenge::allows_payment(self.events.on_challenge.as_ref(), lifecycle, challenge)
+            .await
+            .map_err(HttpError::Payment)
     }
 
     /// Neither provider selection nor preparation can expand transport or

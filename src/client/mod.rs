@@ -45,6 +45,8 @@ mod fetch;
 pub(crate) mod flow;
 #[cfg(feature = "forward-proxy")]
 mod forward_proxy;
+#[cfg(feature = "client")]
+pub(crate) mod on_challenge;
 // The pure transition table behind every client payment flow. Public for the
 // WebSocket transport crate; not a stable API.
 #[cfg(feature = "client")]
@@ -86,6 +88,9 @@ pub use events::{
 
 #[cfg(feature = "client")]
 pub use fetch::PaymentExt as Fetch;
+
+#[cfg(feature = "client")]
+pub use on_challenge::ChallengeDecision;
 
 #[cfg(feature = "client")]
 pub use receipt::ReceiptExt;

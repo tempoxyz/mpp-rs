@@ -9,8 +9,10 @@ use reqwest_middleware::{Middleware, Next};
 use crate::client::accept_payment_policy::AcceptPaymentPolicy;
 use crate::client::events::{ChallengeReceivedContext, ClientEventSubscription, ClientEvents};
 use crate::client::flow::{same_resource, Exchange, FlowError, PaymentFlow};
+use crate::client::on_challenge::ChallengeDecision;
 use crate::client::provider::PaymentProvider;
 use crate::client::DEFAULT_MAX_PAYMENT_RETRIES;
+use crate::protocol::core::PaymentChallenge;
 
 /// Middleware that automatically handles 402 Payment Required responses.
 ///
@@ -108,9 +110,27 @@ impl<P> PaymentMiddleware<P> {
         self
     }
 
-    /// Use an existing event registry for payment callbacks.
+    /// Use an existing event registry for payment callbacks. Keeps the
+    /// [`on_challenge`](Self::with_on_challenge) callback set before unless
+    /// `events` has its own.
     pub fn with_events(mut self, events: ClientEvents) -> Self {
+        let on_challenge = self.events.on_challenge.take();
         self.events = events;
+        self.events.on_challenge = self.events.on_challenge.or(on_challenge);
+        self
+    }
+
+    /// Set the callback that decides whether to pay each selected Challenge,
+    /// as mppx's `onChallenge`. See [`ClientEvents::with_on_challenge`].
+    pub fn with_on_challenge<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(PaymentChallenge) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<
+                Output = Result<ChallengeDecision, Box<dyn std::error::Error + Send + Sync>>,
+            > + Send
+            + 'static,
+    {
+        self.events = self.events.with_on_challenge(callback);
         self
     }
 
