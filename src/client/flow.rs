@@ -161,6 +161,18 @@ enum Prepaid {
 /// The returned response is the last one `exchange` produced. Request
 /// failures are returned as [`FlowError::Send`] with the exchange's own error,
 /// so callers keep its retry and delivery classification.
+///
+/// A payment flow never pays inside the [`Exchange::send`] of another flow
+/// that could pay that send's request: for a request it could pay, it fails
+/// with [`MppError::InvalidConfig`] before anything is sent, whatever the
+/// request, since it would pay with its own provider and limits before the
+/// enclosing flow saw the `402`. A flow whose policy never pays its request
+/// leaves payment to flows below it. This covers a `PaymentMiddleware` later in the
+/// same chain, and any request a middleware or exchange below the flow pays
+/// while it waits on that send, such as a handler called in process that pays
+/// an upstream API. Pay such a request from a task spawned with
+/// `tokio::spawn`, which does not inherit the flow. Provider and event
+/// callbacks and identity provers run outside the mark and are not affected.
 pub async fn send_with_exchange<P: PaymentProvider, X: Exchange>(
     exchange: &mut X,
     request: Request,
@@ -215,6 +227,86 @@ pub(crate) struct PaymentFlow<'a, P> {
     pub(crate) require_https: bool,
 }
 
+tokio::task_local! {
+    /// Set while a payment flow's exchange sends a request. Everything that
+    /// runs there in the same task is part of that request, so no payment
+    /// flow there may pay: it would pay before the enclosing flow saw the `402`,
+    /// outside its provider's limits and callbacks.
+    pub(crate) static ENCLOSING_FLOW: bool;
+}
+
+/// Starts and runs a future outside any enclosing flow's mark: hooks the
+/// client owns, such as identity provers, run there, so a request they pay is
+/// their own.
+pub(crate) fn unenclosed<F: Future>(start: impl FnOnce() -> F) -> impl Future<Output = F::Output> {
+    let future = ENCLOSING_FLOW.sync_scope(false, start);
+    ENCLOSING_FLOW.scope(false, future)
+}
+
+/// Whether this runs inside the send of a flow that could pay its request.
+pub(crate) fn enclosed() -> bool {
+    ENCLOSING_FLOW.try_with(|marked| *marked).unwrap_or(false)
+}
+
+/// Error of a payment flow that runs inside another flow's send.
+fn nested_flow_error() -> HttpError {
+    HttpError::Payment(MppError::InvalidConfig(
+        "a payment flow cannot send through another payment flow".to_owned(),
+    ))
+}
+
+/// An exchange whose sends are marked as enclosed by a payment flow when the
+/// flow could pay the request (the `bool`). A flow that never pays it leaves
+/// payment to a flow below it.
+struct Enclosed<'a, X>(&'a mut X, bool);
+
+impl<X: Exchange> Exchange for Enclosed<'_, X> {
+    type Error = X::Error;
+
+    fn check_challenge(&self, challenge: &PaymentChallenge) -> Result<(), HttpError> {
+        self.0.check_challenge(challenge)
+    }
+
+    fn allows_prepaid(&self) -> bool {
+        self.0.allows_prepaid()
+    }
+
+    fn sends_body_unchanged(&self) -> bool {
+        self.0.sends_body_unchanged()
+    }
+
+    fn unsent(&self) -> bool {
+        self.0.unsent()
+    }
+
+    fn http_client(&self) -> Option<reqwest::Client> {
+        self.0.http_client()
+    }
+
+    fn redirected(&self, request_url: &reqwest::Url, response: &Response) -> bool {
+        self.0.redirected(request_url, response)
+    }
+
+    fn prepare_challenge(
+        &mut self,
+        response: &Response,
+        challenge: &PaymentChallenge,
+    ) -> impl Future<Output = Result<(), HttpError>> + Send {
+        self.0.prepare_challenge(response, challenge)
+    }
+
+    fn send(
+        &mut self,
+        request: Request,
+    ) -> impl Future<Output = Result<Response, Self::Error>> + Send {
+        // A flow that never pays keeps the mark of a flow around it.
+        let marked = self.1 || enclosed();
+        // Marked while the exchange builds its future too, not only while it runs.
+        let send = ENCLOSING_FLOW.sync_scope(marked, || self.0.send(request));
+        ENCLOSING_FLOW.scope(marked, send)
+    }
+}
+
 impl<P: PaymentProvider> PaymentFlow<'_, P> {
     /// Sends `request`, or continues from `initial_response` when the caller
     /// already sent it.
@@ -242,6 +334,22 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             } else {
                 self.policy.allows(request.url())
             };
+        // Whether this flow could answer a 402 for this request.
+        let pays_402 = payment_allowed && self.max_payment_retries > 0;
+        // A request this flow could pay, sent inside another flow's send. One
+        // it never pays, or a response the caller already has that asks for no
+        // payment, goes through as before; a flow with no retries sends it
+        // without a prepaid credential (below).
+        if pays_402
+            && enclosed()
+            && initial_response
+                .as_ref()
+                .is_none_or(|response| response.status() == StatusCode::PAYMENT_REQUIRED)
+        {
+            return Err(FlowError::Payment(nested_flow_error()));
+        }
+        let mut exchange = Enclosed(exchange, pays_402);
+        let exchange = &mut exchange;
         let provider_accept = self.provider.accept_payment_header();
 
         // Inject only if the caller didn't set their own header AND the
@@ -317,7 +425,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     && attached_broadcast.is_none()
                     && !attached_unreadable
                     && self.events.on_challenge.is_none()
-                    && exchange.allows_prepaid() =>
+                    && exchange.allows_prepaid()
+                    && !enclosed() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
             }
@@ -1561,7 +1670,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
     /// flow pays a freshly quoted challenge.
     async fn send_prepaid<X: Exchange>(
         &self,
-        exchange: &mut X,
+        exchange: &mut Enclosed<'_, X>,
         mut request: Request,
         retry: Option<&Request>,
         context: &PaymentContext,
@@ -1586,7 +1695,12 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                 credential: credential.clone(),
             }))
             .await;
-        let resp = match exchange.send(request).await {
+        // The flow pays this send with its prepaid credential, so it is marked
+        // even when the flow answers no 402; the unpaid fallback below is not.
+        let pays_402 = std::mem::replace(&mut exchange.1, true);
+        let sent = exchange.send(request).await;
+        exchange.1 = pays_402;
+        let resp = match sent {
             Ok(resp) => resp,
             Err(err) => {
                 let reason = outcome_unknown(None, &challenge, &credential);
