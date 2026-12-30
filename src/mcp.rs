@@ -305,10 +305,16 @@ pub enum PaymentAnswer {
     /// may have settled, so the answer is final, and the payment is neither
     /// rolled back nor made again.
     ServerError,
-    /// Any other refusal, such as HTTP 410 or another 4xx, or a
-    /// `verification-failed` problem whose `details.revertedTransaction`
-    /// reports the paid transaction reverted on chain, in an answer offering
-    /// a Challenge other than a session: the answer is final.
+    /// A `verification-failed` problem whose `details.revertedTransaction`
+    /// reports that the paid transaction reverted on chain, in an answer
+    /// offering a Challenge other than a session. Answering a Credential the
+    /// client sent, it is final: a fresh payment would most likely revert
+    /// too. Answering a call without one, such as a Credential the caller
+    /// attached, it is treated as [`CredentialFailed`](Self::CredentialFailed),
+    /// as the HTTP client pays a fresh Challenge for a Credential it did not
+    /// create.
+    Reverted,
+    /// Any other refusal, such as HTTP 410 or another 4xx: the answer is final.
     Rejected,
 }
 
@@ -318,8 +324,8 @@ pub enum PaymentAnswer {
 /// `payment-outcome-unknown` problem or an `httpStatus` of 500 or more is a
 /// server error. A `verification-failed` problem with
 /// `details.revertedTransaction`, as mppx's charge server reports a reverted
-/// transaction, is a rejection when the answer offers a Challenge other than
-/// a session: a fresh payment would most likely revert too. Otherwise
+/// transaction, is [`PaymentAnswer::Reverted`] when the answer offers a
+/// Challenge other than a session. Otherwise
 /// [`PAYMENT_REQUIRED_CODE`] is payment required, and so is
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] when its `data.httpStatus` is 402 or
 /// absent. Either is [`PaymentAnswer::InvalidChallenge`] when its problem is
@@ -335,7 +341,7 @@ pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
     if code == Some(INTERNAL_ERROR_CODE.into()) || data.is_some_and(is_server_failure) {
         PaymentAnswer::ServerError
     } else if data.is_some_and(reports_reverted_transaction) {
-        PaymentAnswer::Rejected
+        PaymentAnswer::Reverted
     } else if code == Some(PAYMENT_REQUIRED_CODE.into())
         || (code == Some(PAYMENT_VERIFICATION_FAILED_CODE.into())
             && data.is_none_or(asks_for_payment))
@@ -358,9 +364,10 @@ pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
 /// [`error_payment_answer`]: payment required (or
 /// [`PaymentAnswer::InvalidChallenge`] or [`PaymentAnswer::CredentialFailed`]) when its `httpStatus` is 402 or
 /// absent, a server error when it is 500 or more or the problem is
-/// `internal-payment-error` or `payment-outcome-unknown`, and a rejection
-/// when the problem reports a reverted transaction (offering a Challenge
-/// other than a session, as above) or otherwise.
+/// `internal-payment-error` or `payment-outcome-unknown`,
+/// [`PaymentAnswer::Reverted`] when the problem reports a reverted
+/// transaction (offering a Challenge other than a session, as above), and a
+/// rejection otherwise.
 ///
 /// Expects the result `_meta` object (not the complete tool result). Returns
 /// `None` when it carries no payment requirement.
@@ -369,7 +376,7 @@ pub fn result_payment_answer(meta: &serde_json::Value) -> Option<PaymentAnswer> 
     Some(if is_server_failure(data) {
         PaymentAnswer::ServerError
     } else if reports_reverted_transaction(data) {
-        PaymentAnswer::Rejected
+        PaymentAnswer::Reverted
     } else if asks_for_payment(data) {
         problem_answer(data).unwrap_or(PaymentAnswer::PaymentRequired)
     } else {
@@ -387,7 +394,8 @@ fn asks_for_payment(data: &serde_json::Value) -> bool {
 
 /// Whether a payment-required payload's problem reports that the paid
 /// Credential's transaction reverted on chain: a fresh payment would most
-/// likely revert too, so the answer is final.
+/// likely revert too, so an answer to a Credential the client paid is final
+/// ([`PaymentAnswer::Reverted`]).
 ///
 /// Only a charge ends the call this way: an answer offering session
 /// Challenges alone stays a payment requirement, so the client's session
@@ -1263,7 +1271,7 @@ mod tests {
             (
                 "verification-failed",
                 json!({"revertedTransaction": "0xab"}),
-                Rejected,
+                Reverted,
             ),
             (
                 "verification-failed",
@@ -1308,8 +1316,8 @@ mod tests {
         );
         for (offers, answer) in [
             (vec![session.clone()], CredentialFailed),
-            (vec![session.clone(), test_challenge()], Rejected),
-            (vec![test_challenge(), session], Rejected),
+            (vec![session.clone(), test_challenge()], Reverted),
+            (vec![test_challenge(), session], Reverted),
         ] {
             let mut data = payment_required_error_with_problem(
                 &offers[0],

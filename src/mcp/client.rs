@@ -90,8 +90,10 @@ pub trait ToolCaller: Send + Sync {
     ///
     /// Only [`PaymentAnswer::PaymentRequired`] and
     /// [`PaymentAnswer::CredentialFailed`] start a payment round, or
-    /// [`PaymentAnswer::InvalidChallenge`] before a Credential was sent. After
-    /// a paid call, `InvalidChallenge` and [`PaymentAnswer::ServerError`] end
+    /// [`PaymentAnswer::InvalidChallenge`] and [`PaymentAnswer::Reverted`]
+    /// before a Credential was sent. After a paid call, `Reverted` ends the
+    /// call and rolls the payment back, and `InvalidChallenge` and
+    /// [`PaymentAnswer::ServerError`] end
     /// the call without rolling the payment back, as the HTTP client treats a
     /// 5xx response, since the payment may have settled. Defaults to payment
     /// required whenever the error carries challenges, which cannot tell
@@ -643,7 +645,13 @@ where
     ) -> Result<C::Output, McpClientError<C::Error>> {
         let limits = limits.or(self.limits);
         let mut response = self.caller.call_tool(params.clone()).await;
-        let mut answer = self.payment_answer(&response);
+        // A reverted transaction answering a call this client paid nothing
+        // for, such as one carrying the caller's own Credential, fails like
+        // any Credential: as the HTTP client does, a fresh Challenge is paid.
+        let mut answer = self.payment_answer(&response).map(|answer| match answer {
+            PaymentAnswer::Reverted => PaymentAnswer::CredentialFailed,
+            answer => answer,
+        });
         // Only a payment requirement (HTTP 402) starts a payment round.
         if !matches!(
             answer,
@@ -853,7 +861,9 @@ where
                 Some(PaymentAnswer::ServerError) => {
                     return response.map_err(McpClientError::Transport)
                 }
-                Some(PaymentAnswer::Rejected) => {
+                // A reverted transaction is final too: a fresh payment would
+                // most likely revert as well.
+                Some(PaymentAnswer::Rejected | PaymentAnswer::Reverted) => {
                     pending.rollback().await?;
                     return response.map_err(McpClientError::Transport);
                 }
@@ -3142,6 +3152,28 @@ mod tests {
             assert_eq!(caller.calls.lock().unwrap().len(), 2);
             assert_eq!(provider.commits.load(Ordering::SeqCst), 0);
             assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+        }
+
+        /// The same answer to a call this client paid nothing for, such as one
+        /// carrying the caller's own Credential, gets a fresh Challenge paid,
+        /// as in the HTTP client.
+        #[tokio::test]
+        async fn reverted_transaction_before_payment_is_paid() {
+            let mut reverted = problem_result(
+                &[charge("charge-1", "10000")],
+                PaymentErrorDetails::core("verification-failed").with_status(402),
+            );
+            reverted["_meta"][PAYMENT_REQUIRED_META_KEY]["problem"]["details"] =
+                json!({"revertedTransaction": "0x11de"});
+            let (client, caller, provider) =
+                paying_client([Ok(reverted), Ok(json!({"content": "paid"}))]);
+
+            let result = client.call_tool(params()).await.unwrap();
+
+            assert_eq!(result["content"], "paid");
+            assert_eq!(provider.paid(), ["charge-1"]);
+            assert_eq!(caller.calls.lock().unwrap().len(), 2);
+            assert_eq!(provider.commits.load(Ordering::SeqCst), 1);
         }
 
         #[tokio::test]
