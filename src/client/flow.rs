@@ -324,10 +324,13 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
             } else {
                 self.policy.allows(request.url())
             };
+        // Whether this flow could answer a 402 for this request.
+        let pays_402 = payment_allowed && self.max_payment_retries > 0;
         // A request this flow could pay, sent inside another flow's send. One
         // it never pays, or a response the caller already has that asks for no
-        // payment, goes through as before.
-        if payment_allowed
+        // payment, goes through as before; a flow with no retries sends it
+        // without a prepaid credential (below).
+        if pays_402
             && enclosed()
             && initial_response
                 .as_ref()
@@ -335,7 +338,7 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
         {
             return Err(FlowError::Payment(nested_flow_error()));
         }
-        let mut exchange = Enclosed(exchange, payment_allowed && self.max_payment_retries > 0);
+        let mut exchange = Enclosed(exchange, pays_402);
         let exchange = &mut exchange;
         let provider_accept = self.provider.accept_payment_header();
 
@@ -412,7 +415,8 @@ impl<P: PaymentProvider> PaymentFlow<'_, P> {
                     && attached_broadcast.is_none()
                     && !attached_unreadable
                     && self.events.on_challenge.is_none()
-                    && exchange.allows_prepaid() =>
+                    && exchange.allows_prepaid()
+                    && !enclosed() =>
             {
                 self.provider.prepaid_credential(context.clone()).await
             }

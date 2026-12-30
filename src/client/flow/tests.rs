@@ -5507,3 +5507,24 @@ async fn flow_that_never_pays_leaves_payment_below_it() {
     assert!(outer.paid().is_empty());
     assert_eq!(inner.paid(), ["challenge-1"]);
 }
+
+/// A payment flow with no retries below another flow's send cannot pay a 402,
+/// so its request is sent, and a free response is returned.
+#[tokio::test]
+async fn nested_flow_without_retries_sends_its_request() {
+    let app = Router::new().route("/free", get(|| async { StatusCode::OK }));
+    let url = spawn_server(app).await;
+    let outer = TestProvider::default();
+    let inner = TestProvider::default();
+    let response = ClientBuilder::new(reqwest::Client::new())
+        .with(PaymentMiddleware::new(outer.clone()))
+        .with(PaymentMiddleware::new(inner.clone()).with_max_payment_retries(0))
+        .build()
+        .get(format!("{url}/free"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(outer.paid().is_empty());
+    assert!(inner.paid().is_empty());
+}
