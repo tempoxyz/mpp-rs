@@ -308,6 +308,12 @@ fn test_rejection_problem_challenges_only_when_paying_again_helps() {
             false,
             "bad-request",
         ),
+        (
+            MppError::access_denied("payer is not allowed"),
+            StatusCode::FORBIDDEN,
+            false,
+            "access-denied",
+        ),
         // The payment may still settle: a client may only send the same
         // Credential again, as in mppx.
         (

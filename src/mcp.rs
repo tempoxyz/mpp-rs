@@ -166,13 +166,15 @@ pub fn payment_required_error(challenge: &PaymentChallenge) -> McpPaymentError {
 /// `invalid-payload`, `-32603` for `internal-payment-error`, and
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] for every other problem. `httpStatus`
 /// is taken from `problem.status`. A `payment-outcome-unknown` problem
-/// offers no challenge, as in mppx: the payment may still settle.
+/// offers no challenge, as in mppx: the payment may still settle. Neither does
+/// one with status 403, such as [`MppError::AccessDenied`]: paying again would
+/// not help.
 pub fn payment_required_error_with_problem(
     challenge: &PaymentChallenge,
     mut problem: crate::error::PaymentErrorDetails,
 ) -> McpPaymentError {
     problem.challenge_id = Some(challenge.id.clone());
-    let challenges = if is_outcome_unknown_type(&problem.problem_type) {
+    let challenges = if problem.status == 403 || is_outcome_unknown_type(&problem.problem_type) {
         Vec::new()
     } else {
         vec![challenge.clone()]
@@ -735,6 +737,22 @@ mod tests {
                 "{problem_type}"
             );
         }
+    }
+
+    #[test]
+    fn test_access_denied_offers_no_challenge() {
+        use crate::error::PaymentError as _;
+
+        let problem = MppError::access_denied("payer is not allowed").to_problem_details(None);
+        let error = payment_required_error_with_problem(&test_challenge(), problem);
+        assert_eq!(error.code, PAYMENT_VERIFICATION_FAILED_CODE);
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data.http_status, 403);
+        assert!(data.challenges.is_empty());
+        assert_eq!(
+            error_payment_answer(&serde_json::to_value(&error).unwrap()),
+            PaymentAnswer::Rejected
+        );
     }
 
     /// As mppx's `challengeError`: an unknown payment outcome may still

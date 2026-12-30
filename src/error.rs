@@ -730,6 +730,15 @@ pub enum MppError {
     #[error("{}", format_bad_request(.0))]
     BadRequest(Option<String>),
 
+    /// The server's policy denies access, whether or not the payment is valid,
+    /// such as a payer who may not read the resource.
+    ///
+    /// Servers answer it with a 403 `access-denied` problem, the type identity
+    /// rejections use, and no challenge, so a client does not pay again. The
+    /// reason is sent to the client.
+    #[error("{}", format_access_denied(.0))]
+    AccessDenied(Option<String>),
+
     /// Payment requires additional action (e.g., 3D Secure confirmation).
     #[error("{}", format_payment_action_required(.0))]
     PaymentActionRequired(Option<String>),
@@ -879,6 +888,13 @@ fn format_bad_request(reason: &Option<String>) -> String {
     match reason {
         Some(r) => format!("Bad request: {}.", r),
         None => "Bad request.".to_string(),
+    }
+}
+
+fn format_access_denied(reason: &Option<String>) -> String {
+    match reason {
+        Some(r) => format!("Access denied: {}.", r.strip_suffix('.').unwrap_or(r)),
+        None => "Access denied.".to_string(),
     }
 }
 
@@ -1093,6 +1109,16 @@ impl MppError {
         Self::BadRequest(None)
     }
 
+    /// Create an access denied error, answered with a 403 and no challenge.
+    pub fn access_denied(reason: impl Into<String>) -> Self {
+        Self::AccessDenied(Some(reason.into()))
+    }
+
+    /// Create an access denied error without a reason.
+    pub fn access_denied_default() -> Self {
+        Self::AccessDenied(None)
+    }
+
     /// Create a payment action required error.
     pub fn payment_action_required(reason: impl Into<String>) -> Self {
         Self::PaymentActionRequired(Some(reason.into()))
@@ -1125,6 +1151,7 @@ impl MppError {
             Self::PaymentRequired { .. } => Some("payment-required"),
             Self::InvalidPayload(_) => Some("invalid-payload"),
             Self::BadRequest(_) => Some("bad-request"),
+            Self::AccessDenied(_) => Some("access-denied"),
             Self::UnsupportedPaymentMethod(_) => Some("method-unsupported"),
             Self::PaymentActionRequired(_) => Some("payment-action-required"),
             Self::PaymentInsufficient(_) => Some("payment-insufficient"),
@@ -1173,6 +1200,7 @@ impl MppError {
                 "multiple_credentials"
             }
             Self::BadRequest(_) => "bad_request",
+            Self::AccessDenied(_) => "access_denied",
             Self::UnsupportedPaymentMethod(_) => "method_unsupported",
             Self::PaymentActionRequired(_) => "payment_action_required",
             Self::PaymentInsufficient(_) => "payment_insufficient",
@@ -1288,6 +1316,9 @@ impl PaymentError for MppError {
             Self::BadRequest(_) => PaymentErrorDetails::core("bad-request")
                 .with_title("Bad Request")
                 .with_status(400),
+            Self::AccessDenied(_) => PaymentErrorDetails::core("access-denied")
+                .with_title("Access Denied")
+                .with_status(403),
             Self::UnsupportedPaymentMethod(_) => PaymentErrorDetails::core("method-unsupported")
                 .with_title("Method Unsupported")
                 .with_status(400)
