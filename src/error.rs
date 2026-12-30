@@ -537,6 +537,29 @@ pub enum PaymentLimitReason {
     Count,
 }
 
+/// A serialized Credential an error carries. Its `Debug` output hides it, so
+/// that logging the error does not log the Credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SentCredential(String);
+
+impl SentCredential {
+    #[cfg(feature = "client")]
+    pub(crate) fn new(credential: String) -> Self {
+        Self(credential)
+    }
+
+    /// The serialized Credential.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SentCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum MppError {
     /// Required amount exceeds user's maximum allowed
@@ -658,7 +681,7 @@ pub enum MppError {
         /// The serialized Credential the tool call sent last (an
         /// `Authorization: Payment` value), to reconcile its payment. `None`
         /// when it sent none.
-        credential: Option<String>,
+        credential: Option<SentCredential>,
         /// The Challenge the server's last answer asked to pay.
         challenge: Box<crate::protocol::core::PaymentChallenge>,
         /// Why the payment already sent may still settle, when it may.

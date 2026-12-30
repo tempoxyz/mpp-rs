@@ -21,7 +21,7 @@ use crate::{
         payment_lifecycle::{Event, PaymentLifecycle, ProblemKind, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
-    error::{PaymentLimit, PaymentLimitReason},
+    error::{PaymentLimit, PaymentLimitReason, SentCredential},
     protocol::core::challenge::{constant_time_eq, PaymentTerms},
     MppError, PaymentChallenge, PaymentCredential, Receipt,
 };
@@ -445,7 +445,8 @@ impl<C: ToolCaller> ManagementTransport for McpManagement<'_, C> {
 /// While either is set, a charge Challenge offered again with an answer saying
 /// that its Credential failed ([`PaymentAnswer::CredentialFailed`]) is paid
 /// anew instead of getting the same Credential again, unless the payment is
-/// already on chain.
+/// already on chain. A payment that a server calls failed while it still
+/// settles is therefore paid again: with `max_payments` 1 the call ends instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallLimits {
@@ -931,7 +932,8 @@ fn limit_exceeded(
         limit,
         reason: PaymentLimitReason::Count,
         credential: last_sent
-            .and_then(|credential| crate::protocol::core::format_authorization(credential).ok()),
+            .and_then(|credential| crate::protocol::core::format_authorization(credential).ok())
+            .map(SentCredential::new),
         challenge: Box::new(challenge),
         cause: cause.map(Box::new),
     }
@@ -2315,12 +2317,12 @@ mod tests {
         fn limit_error(
             result: Result<Value, McpClientError<TestError>>,
             expected: PaymentLimit,
-        ) -> (Option<String>, String, Option<MppError>) {
+        ) -> (Option<SentCredential>, String, Option<MppError>) {
             let Err(McpClientError::Payment(error)) = result else {
                 panic!("the call did not end over its limit");
             };
             assert_eq!(crate::error::code(&error), Some("payment_limit_exceeded"));
-            let message = error.to_string();
+            let logged = format!("{error} {error:?}");
             let MppError::PaymentLimitExceeded {
                 limit,
                 reason,
@@ -2332,9 +2334,9 @@ mod tests {
                 panic!("unexpected error: {error}");
             };
             assert_eq!((limit, reason), (expected, PaymentLimitReason::Count));
-            // The message can be logged; the Credential can't.
+            // The error can be logged; the Credential can't.
             if let Some(credential) = &credential {
-                assert!(!message.contains(credential.as_str()));
+                assert!(!logged.contains(credential.as_str()));
             }
             (credential, challenge.id, cause.map(|cause| *cause))
         }
@@ -2376,7 +2378,8 @@ mod tests {
                 let sent = sent_credentials(&caller);
                 assert_eq!(sent.len(), sends);
                 let credential =
-                    crate::protocol::core::parse_authorization(&credential.unwrap()).unwrap();
+                    crate::protocol::core::parse_authorization(credential.unwrap().as_str())
+                        .unwrap();
                 assert_eq!(credential.challenge.id, sent[0]["challenge"]["id"]);
                 assert_eq!(credential.payload, sent[0]["payload"]);
                 assert_eq!(challenge, "charge-1");

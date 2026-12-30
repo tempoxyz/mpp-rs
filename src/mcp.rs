@@ -305,8 +305,9 @@ pub enum PaymentAnswer {
 /// [`PAYMENT_VERIFICATION_FAILED_CODE`] when its `data.httpStatus` is 402 or
 /// absent. Either is [`PaymentAnswer::InvalidChallenge`] when its problem is
 /// `invalid-challenge`, and [`PaymentAnswer::CredentialFailed`] when it has any
-/// other problem but `payment-required` or `payment-expired`, which don't say
-/// that the payment failed, or is a verification failure without a problem.
+/// other problem but `payment-required`, `payment-expired` or
+/// `payment-action-required`, which don't say that the payment failed, or is a
+/// verification failure without a problem.
 /// Anything else is a rejection.
 pub fn error_payment_answer(error: &serde_json::Value) -> PaymentAnswer {
     let code = error.get("code").and_then(serde_json::Value::as_i64);
@@ -363,7 +364,11 @@ fn problem_answer(data: &serde_json::Value) -> Option<PaymentAnswer> {
     data.get("problem")?.get("type")?.as_str()?;
     Some(match core_problem(data) {
         Some("invalid-challenge") => PaymentAnswer::InvalidChallenge,
-        Some("payment-required" | "payment-expired") => PaymentAnswer::PaymentRequired,
+        // The payment may still go through: it may have settled before it
+        // expired, or await the payer (such as 3D Secure).
+        Some("payment-required" | "payment-expired" | "payment-action-required") => {
+            PaymentAnswer::PaymentRequired
+        }
         _ => PaymentAnswer::CredentialFailed,
     })
 }
@@ -1081,6 +1086,11 @@ mod tests {
             // It doesn't say whether the payment settled.
             (
                 PaymentErrorDetails::core("payment-expired"),
+                PaymentRequired,
+                PaymentRequired,
+            ),
+            (
+                PaymentErrorDetails::core("payment-action-required"),
                 PaymentRequired,
                 PaymentRequired,
             ),
