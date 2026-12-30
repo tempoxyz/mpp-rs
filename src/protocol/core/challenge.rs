@@ -627,7 +627,7 @@ impl PaymentChallenge {
 
     /// This Challenge's payment terms, without the fields that change on
     /// every issuance.
-    fn payment_terms(&self) -> PaymentTerms {
+    pub(crate) fn payment_terms(&self) -> PaymentTerms {
         PaymentTerms {
             realm: self.realm.clone(),
             method: self.method.as_str().to_string(),
@@ -782,7 +782,7 @@ where
 
 /// Payment terms [`PaymentChallenge::is_same_payment`] compares.
 #[derive(PartialEq)]
-struct PaymentTerms {
+pub(crate) struct PaymentTerms {
     realm: String,
     method: String,
     intent: String,

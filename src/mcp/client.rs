@@ -20,7 +20,7 @@ use crate::{
         payment_lifecycle::{Event, PaymentLifecycle, ProblemKind, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
-    protocol::core::challenge::constant_time_eq,
+    protocol::core::challenge::{constant_time_eq, PaymentTerms},
     MppError, PaymentChallenge, PaymentCredential, Receipt,
 };
 
@@ -543,9 +543,10 @@ where
             // the last round or beside other offers too: its Credential doesn't
             // pay them, and the payer never accepted them.
             if let Some(previous) = previous.take_if(|previous| {
+                let mut paid_terms = None;
                 challenges
                     .iter()
-                    .any(|offered| changes_terms(previous.challenge(), offered))
+                    .any(|offered| changes_terms(previous.challenge(), &mut paid_terms, offered))
             }) {
                 return Err(reject_changed_terms(previous, &challenges).await.into());
             }
@@ -688,14 +689,20 @@ where
 
 /// Whether `offered` is `paid` offered again, by its ID, for another payment than
 /// the one `paid`'s Credential makes. The description is for display, so servers
-/// may reword it.
-fn changes_terms(paid: &PaymentChallenge, offered: &PaymentChallenge) -> bool {
+/// may reword it. `paid_terms` caches `paid`'s terms, so they're read once
+/// however many offers repeat its ID.
+fn changes_terms(
+    paid: &PaymentChallenge,
+    paid_terms: &mut Option<PaymentTerms>,
+    offered: &PaymentChallenge,
+) -> bool {
     if !constant_time_eq(&paid.id, &offered.id) {
         return false;
     }
+    let paid_terms = paid_terms.get_or_insert_with(|| paid.payment_terms());
     let mut offered = offered.clone();
     offered.description = paid.description.clone();
-    !paid.is_same_payment(&offered)
+    *paid_terms != offered.payment_terms()
 }
 
 /// Settles a Credential whose Challenge the server offered again with other
