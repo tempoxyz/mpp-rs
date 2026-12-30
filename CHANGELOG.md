@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.31.0 (2026-12-30)
+
+### Minor Changes
+
+- Changed the client payment helpers (`send_with_payment`, `PaymentMiddleware` and the alloy transport) to send the provider's `Accept-Payment` preferences (such as `tempo/charge` for `TempoProvider`) when a request sets none, as mppx does outside a browser. `AcceptPaymentPolicy::Always` is now the default. A request's own `Accept-Payment` header still wins, but a client-wide default header set with `reqwest::ClientBuilder::default_headers` (including a `q=0` opt-out) is no longer seen and is overridden. Use `AcceptPaymentPolicy::Explicit` to keep the previous behavior of paying only when the request itself sets `Accept-Payment`. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Fixed `McpClient` paying a new Challenge after a server answered its Credential with `invalid-challenge`, which can mean the first payment settled: the call now ends with an error naming the payment to reconcile. Added `PaymentAnswer::InvalidChallenge`, which `error_payment_answer` and `result_payment_answer` return for that problem. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Added `ReplayLedger`, one server-side ledger of replay claims with an owner, an expiry, `commit`, `release` and an unknown-outcome state that keeps a claim for recovery, and routed Tempo transaction hash, Zone withdrawal, submission and proof claims and Stripe charge records through it, keeping their stored key formats. Breaking: the Tempo and Stripe charge methods, `TempoBuilder` and `StripeBuilder` no longer fall back to an in-memory replay store. Charges refuse to issue or verify until you call `store(...)`, `with_store(...)`, `memory_store()` or `with_memory_store()` (Tempo also accepts `without_store()`). Removed the separate default store for HMAC-authenticated proofs. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+
+### Patch Changes
+
+- Moved the comma splitting of credential and challenge lists in the client and forward proxy into the shared auth-param tokenizer module, with no change in behavior. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Fixed Tempo session Challenges to include `sessionProtocol: "v2"` in `methodDetails` when the escrow is the TIP-20 channel precompile, as mppx does, so clients that only accept v2 sessions can pay them. Challenges for a legacy escrow contract still omit the field, which means v1. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Fixed `McpClient` resending a Credential when a server offered its Challenge ID again with different payment terms, such as a higher amount. The call now stops with an error and pays nothing more, and `PaymentChallenge::is_same_payment` treats the two spellings of one body digest as the same. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Moved the HTTP, MCP and WebSocket payment flows onto one payment lifecycle state machine, as mppx does, with no change in behavior. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Added `ChargeRoute`, `Mpp::charge_route`, `Mpp::stripe_charge_route` and `Mpp::verify_route`, which compare a Credential with the route's own request in one place before the method runs, and the method now settles the route's request instead of the Credential's echo. Deprecated `verify_charge`, `verify_charge_with_options`, `stripe_verify_charge` and `stripe_verify_charge_with_options` in favor of them. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Fixed the crate enabling serde_json's `preserve_order` feature, which changed how every `serde_json::Value` in a downstream build serialized. JSON the SDK builds from a `Value`, such as Credential payloads, Receipt extension fields and proxy discovery documents, now lists object members sorted by name with Challenge IDs unchanged, and `MemoryStore` and `SqlStore` refuse a value they could not read back, as `FileStore` does. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+- Added `Amount`, an atomic-unit amount parsed once from the wire string into a 256-bit integer, with explicit floor conversion to other decimals, and used it for Tempo and Stripe charge amounts and client spending limits. Added `TempoProvider::with_max_charge` and `TempoSessionProvider::with_max_unit_amount`, which take an `Amount`; `with_max_amount`, `parse_units` and `parse_dollar_amount` are deprecated. (by @brendanjryan, [#938](https://github.com/tempoxyz/mpp-rs/pull/938))
+
 ## 0.30.1 (2026-12-28)
 
 ### Patch Changes
