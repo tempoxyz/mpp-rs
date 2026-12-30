@@ -21,6 +21,7 @@ use crate::{
         payment_lifecycle::{Event, PaymentLifecycle, ProblemKind, Reason},
         ManagementFuture, ManagementTransport, PaymentContext, PaymentProvider,
     },
+    error::{PaymentLimit, PaymentLimitReason, SentCredential},
     protocol::core::challenge::{constant_time_eq, PaymentTerms},
     MppError, PaymentChallenge, PaymentCredential, Receipt,
 };
@@ -87,13 +88,15 @@ pub trait ToolCaller: Send + Sync {
     /// [`error_payment_answer`](super::error_payment_answer) of its error
     /// object when it carries payment challenges.
     ///
-    /// Only [`PaymentAnswer::PaymentRequired`] starts a payment round, or
+    /// Only [`PaymentAnswer::PaymentRequired`] and
+    /// [`PaymentAnswer::CredentialFailed`] start a payment round, or
     /// [`PaymentAnswer::InvalidChallenge`] before a Credential was sent. After
     /// a paid call, `InvalidChallenge` and [`PaymentAnswer::ServerError`] end
     /// the call without rolling the payment back, as the HTTP client treats a
     /// 5xx response, since the payment may have settled. Defaults to payment
     /// required whenever the error carries challenges, which cannot tell
-    /// `InvalidChallenge` apart: override it to report the error's problem.
+    /// `InvalidChallenge` or `CredentialFailed` apart: override it to report
+    /// the error's problem.
     fn payment_answer_from_error(&self, error: &Self::Error) -> Option<PaymentAnswer> {
         self.payment_challenges_from_error(error)
             .map(|_| PaymentAnswer::PaymentRequired)
@@ -431,11 +434,64 @@ impl<C: ToolCaller> ManagementTransport for McpManagement<'_, C> {
     }
 }
 
+/// Limits on the payments of one tool call, as mppx's `maxPayments` and
+/// `maxResends`, counted afresh for each call.
+///
+/// A call that would go over one fails with [`MppError::PaymentLimitExceeded`],
+/// before the `on_challenge` callback runs or a Credential is created or sent.
+/// The cap of [`DEFAULT_MAX_PAYMENT_RETRIES`](crate::client::DEFAULT_MAX_PAYMENT_RETRIES)
+/// Credentials sent per call still applies. A limit left `None` is not checked.
+///
+/// While either is set, a charge Challenge offered again with an answer saying
+/// that its Credential failed ([`PaymentAnswer::CredentialFailed`]) is paid
+/// anew instead of getting the same Credential again, unless the payment is
+/// already on chain. Any other answer gets the same Credential again, as does a
+/// failure with a `retryAfter` delay, which servers of this SDK send for a payment
+/// still settling. One reported as failed without it is paid again: with
+/// `max_payments` 1 the call ends instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CallLimits {
+    /// The most new Credentials one tool call may create, whatever they pay: a
+    /// zero-amount proof counts. `0` pays nothing.
+    pub max_payments: Option<usize>,
+    /// The most times one tool call may send its last Credential again, for
+    /// the same Challenge. `0` sends each Credential once.
+    pub max_resends: Option<usize>,
+}
+
+impl CallLimits {
+    /// Sets [`max_payments`](Self::max_payments).
+    pub fn with_max_payments(mut self, max_payments: usize) -> Self {
+        self.max_payments = Some(max_payments);
+        self
+    }
+
+    /// Sets [`max_resends`](Self::max_resends).
+    pub fn with_max_resends(mut self, max_resends: usize) -> Self {
+        self.max_resends = Some(max_resends);
+        self
+    }
+
+    /// These limits, with those left unset taken from `defaults`.
+    fn or(self, defaults: Self) -> Self {
+        Self {
+            max_payments: self.max_payments.or(defaults.max_payments),
+            max_resends: self.max_resends.or(defaults.max_resends),
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.max_payments.is_some() || self.max_resends.is_some()
+    }
+}
+
 /// An MCP tool caller wrapped with automatic MPP payment handling.
 #[derive(Clone)]
 pub struct McpClient<C, P> {
     caller: C,
     payment: McpPayment<P>,
+    limits: CallLimits,
 }
 
 /// Wraps an MCP SDK adapter with automatic MPP payment handling.
@@ -449,7 +505,22 @@ impl<C, P> McpClient<C, P> {
         Self {
             caller,
             payment: McpPayment::new(provider, context),
+            limits: CallLimits::default(),
         }
+    }
+
+    /// Sets the most new Credentials one tool call may create, as mppx's
+    /// `maxPayments`. See [`CallLimits`].
+    pub fn with_max_payments(mut self, max_payments: usize) -> Self {
+        self.limits = self.limits.with_max_payments(max_payments);
+        self
+    }
+
+    /// Sets the most times one tool call may send a Credential again, as
+    /// mppx's `maxResends`. See [`CallLimits`].
+    pub fn with_max_resends(mut self, max_resends: usize) -> Self {
+        self.limits = self.limits.with_max_resends(max_resends);
+        self
     }
 
     /// Turns HTTPS-only mode on or off, as
@@ -524,7 +595,8 @@ where
     /// [`MppError::SessionPaymentOutcomeUnknown`] when it opens a channel and
     /// the answer does not acknowledge the open, which is then kept.
     /// A Challenge offered again gets the same Credential resent, never a new
-    /// payment. One offered again with other terms, such as another amount, is
+    /// payment, except after a failed Credential in a call with [`CallLimits`].
+    /// One offered again with other terms, such as another amount, is
     /// neither paid nor answered with the Credential, which pays the terms it
     /// was created for: the call fails with [`MppError::InvalidChallenge`]
     /// naming it, or with [`MppError::PaymentOutcomeUnknown`] when the
@@ -539,16 +611,47 @@ where
     /// the paid Challenge, or [`MppError::PaymentOutcomeUnknown`] when the
     /// Credential's payment was already on chain. A session Credential ends the
     /// call as for a new challenge.
+    ///
+    /// Limits set with [`with_max_payments`](Self::with_max_payments) and
+    /// [`with_max_resends`](Self::with_max_resends) apply; override them for
+    /// one call with [`call_tool_with_limits`](Self::call_tool_with_limits).
     pub async fn call_tool(
         &self,
         params: C::Params,
     ) -> Result<C::Output, McpClientError<C::Error>> {
+        self.call_tool_with_limits(params, CallLimits::default())
+            .await
+    }
+
+    /// Calls a tool like [`call_tool`](Self::call_tool), with `limits` for
+    /// this call. A limit it leaves unset is the client's.
+    ///
+    /// ```ignore
+    /// let client = McpClient::new(caller, provider, context)
+    ///     .with_max_payments(1)
+    ///     .with_max_resends(1);
+    /// client.call_tool(params.clone()).await?;
+    /// // This call may pay twice.
+    /// client
+    ///     .call_tool_with_limits(params, CallLimits::default().with_max_payments(2))
+    ///     .await?;
+    /// ```
+    pub async fn call_tool_with_limits(
+        &self,
+        params: C::Params,
+        limits: CallLimits,
+    ) -> Result<C::Output, McpClientError<C::Error>> {
+        let limits = limits.or(self.limits);
         let mut response = self.caller.call_tool(params.clone()).await;
         let mut answer = self.payment_answer(&response);
         // Only a payment requirement (HTTP 402) starts a payment round.
         if !matches!(
             answer,
-            Some(PaymentAnswer::PaymentRequired | PaymentAnswer::InvalidChallenge)
+            Some(
+                PaymentAnswer::PaymentRequired
+                    | PaymentAnswer::CredentialFailed
+                    | PaymentAnswer::InvalidChallenge
+            )
         ) {
             return response.map_err(McpClientError::Transport);
         }
@@ -558,6 +661,11 @@ where
             PaymentLifecycle::new(false, crate::client::DEFAULT_MAX_PAYMENT_RETRIES);
         // The last credential sent, answered by another payment requirement.
         let mut previous: Option<PendingPayment<P>> = None;
+        // What this call counts against its limits, and the Credential it sent
+        // last, for the error that ends it over one.
+        let mut payments = 0;
+        let mut resends = 0;
+        let mut last_sent: Option<PaymentCredential> = None;
         loop {
             let invalid = answer == Some(PaymentAnswer::InvalidChallenge);
             let ended = lifecycle
@@ -617,11 +725,41 @@ where
                 return Err(MppError::from(error).into());
             }
             let key = challenge.id.clone();
+            // As mppx does with limits, a failed Credential is replaced rather
+            // than sent again. A session Credential isn't, since paying again
+            // would authorize another increment, nor is a payment already made.
+            let replace = limits.is_set()
+                && answer == Some(PaymentAnswer::CredentialFailed)
+                && previous.as_ref().is_some_and(|previous| {
+                    previous.challenge().intent.as_str() != "session"
+                        && !crate::client::flow::already_settled(previous.credential())
+                });
 
             let (pending, resent) = match previous.take() {
                 // The same Challenge again: resend its Credential rather than
                 // paying it twice.
-                Some(previous) if constant_time_eq(&previous.challenge().id, &challenge.id) => {
+                Some(previous)
+                    if !replace && constant_time_eq(&previous.challenge().id, &challenge.id) =>
+                {
+                    if limits.max_resends.is_some_and(|max| resends >= max) {
+                        let failed = answer == Some(PaymentAnswer::CredentialFailed);
+                        let cause = if failed || previous.challenge().intent.as_str() == "session" {
+                            refuse_resend(previous, &challenges).await
+                        } else {
+                            // The server neither took the payment nor said that it
+                            // failed, so it may still settle: dropping it keeps
+                            // the provider's state, as for a lost response.
+                            Some(unknown_outcome(&previous))
+                        };
+                        return Err(limit_exceeded(
+                            PaymentLimit::MaxResends,
+                            challenge,
+                            last_sent.as_ref(),
+                            cause,
+                        )
+                        .into());
+                    }
+                    resends += 1;
                     (previous, true)
                 }
                 // A session Credential answered with a new Challenge is final,
@@ -631,24 +769,29 @@ where
                     end_session(previous, &challenges).await?;
                     return response.map_err(McpClientError::Transport);
                 }
-                Some(previous) => {
-                    // A refused hash or Zone credential's payment is already
-                    // on chain: paying a new challenge would pay twice, so, as
-                    // mppx does, hand back its transaction hash to reconcile.
-                    let settled = crate::client::flow::already_settled(previous.credential())
-                        .then(|| unknown_outcome(&previous));
-                    previous.rollback().await?;
-                    if let Some(error) = settled {
-                        return Err(error.into());
+                previous => {
+                    if let Some(previous) = previous {
+                        // A refused hash or Zone credential's payment is already
+                        // on chain: paying a new challenge would pay twice, so, as
+                        // mppx does, hand back its transaction hash to reconcile.
+                        let settled = crate::client::flow::already_settled(previous.credential())
+                            .then(|| unknown_outcome(&previous));
+                        previous.rollback().await?;
+                        if let Some(error) = settled {
+                            return Err(error.into());
+                        }
                     }
-                    let management = McpManagement::new(&self.caller, params.clone());
-                    let pending = self
-                        .payment
-                        .pay(&mut lifecycle, challenge, Some(&management))
-                        .await?;
-                    (pending, false)
-                }
-                None => {
+                    // Checked before the `on_challenge` callback runs.
+                    if limits.max_payments.is_some_and(|max| payments >= max) {
+                        return Err(limit_exceeded(
+                            PaymentLimit::MaxPayments,
+                            challenge,
+                            last_sent.as_ref(),
+                            None,
+                        )
+                        .into());
+                    }
+                    payments += 1;
                     let management = McpManagement::new(&self.caller, params.clone());
                     let pending = self
                         .payment
@@ -676,6 +819,9 @@ where
                 return Err(MppError::from(error).into());
             }
 
+            if limits.is_set() {
+                last_sent = Some(pending.credential().clone());
+            }
             response = self.caller.call_tool(paid).await;
             if let Err(error) = &response {
                 // The server may have accepted a credential whose answer was
@@ -711,9 +857,11 @@ where
                     pending.rollback().await?;
                     return response.map_err(McpClientError::Transport);
                 }
-                Some(PaymentAnswer::PaymentRequired | PaymentAnswer::InvalidChallenge) => {
-                    previous = Some(pending)
-                }
+                Some(
+                    PaymentAnswer::PaymentRequired
+                    | PaymentAnswer::CredentialFailed
+                    | PaymentAnswer::InvalidChallenge,
+                ) => previous = Some(pending),
             }
         }
         // The payment requirement answering the last round is final.
@@ -758,20 +906,47 @@ async fn reject_changed_terms<P: PaymentProvider>(
     previous: PendingPayment<P>,
     challenges: &[PaymentChallenge],
 ) -> MppError {
-    if crate::client::flow::already_settled(previous.credential()) {
-        // Reported even when rolling back fails, so its hash isn't lost.
-        let error = unknown_outcome(&previous);
-        let _ = previous.rollback().await;
-        return error;
-    }
     let error = MppError::invalid_challenge(
         &previous.challenge().id,
         "the server offered it again with different payment terms",
     );
-    end_session(previous, challenges)
-        .await
-        .err()
-        .unwrap_or(error)
+    refuse_resend(previous, challenges).await.unwrap_or(error)
+}
+
+/// Settles a Credential that is not sent again although the server offered its
+/// Challenge again, as one refused with a new Challenge. Returns the error to
+/// reconcile it with when its payment may still settle, or that settling it
+/// failed with.
+async fn refuse_resend<P: PaymentProvider>(
+    previous: PendingPayment<P>,
+    challenges: &[PaymentChallenge],
+) -> Option<MppError> {
+    if crate::client::flow::already_settled(previous.credential()) {
+        // Reported even when rolling back fails, so its hash isn't lost.
+        let error = unknown_outcome(&previous);
+        let _ = previous.rollback().await;
+        return Some(error);
+    }
+    end_session(previous, challenges).await.err()
+}
+
+/// The error of a call that would go over `limit` to pay `challenge`, having
+/// sent `last_sent` last.
+fn limit_exceeded(
+    limit: PaymentLimit,
+    challenge: PaymentChallenge,
+    last_sent: Option<&PaymentCredential>,
+    cause: Option<MppError>,
+) -> MppError {
+    MppError::PaymentLimitExceeded {
+        limit,
+        reason: PaymentLimitReason::Count,
+        credential: last_sent
+            .and_then(|credential| crate::protocol::core::format_authorization(credential).ok())
+            .map(SentCredential::new),
+        challenge: Box::new(challenge),
+        cause: cause.map(Box::new),
+    }
 }
 
 /// The selection of `challenge`, which expires as it says. A Credential kept from
@@ -2138,6 +2313,238 @@ mod tests {
             let provider = CreditProvider::new();
             let client = McpClient::new(caller.clone(), provider.clone(), context());
             (client, caller, provider)
+        }
+
+        fn failed(challenges: Vec<PaymentChallenge>) -> TestError {
+            TestError {
+                answer: Some(PaymentAnswer::CredentialFailed),
+                ..required(challenges)
+            }
+        }
+
+        /// Asserts that `result` ended over `limit`, and returns the
+        /// Credential, Challenge ID and cause it names.
+        fn limit_error(
+            result: Result<Value, McpClientError<TestError>>,
+            expected: PaymentLimit,
+        ) -> (Option<SentCredential>, String, Option<MppError>) {
+            let Err(McpClientError::Payment(error)) = result else {
+                panic!("the call did not end over its limit");
+            };
+            assert_eq!(crate::error::code(&error), Some("payment_limit_exceeded"));
+            let logged = format!("{error} {error:?}");
+            let MppError::PaymentLimitExceeded {
+                limit,
+                reason,
+                credential,
+                challenge,
+                cause,
+            } = error
+            else {
+                panic!("unexpected error: {error}");
+            };
+            assert_eq!((limit, reason), (expected, PaymentLimitReason::Count));
+            // The error can be logged; the Credential can't.
+            if let Some(credential) = &credential {
+                assert!(!logged.contains(credential.as_str()));
+            }
+            (credential, challenge.id, cause.map(|cause| *cause))
+        }
+
+        #[tokio::test]
+        async fn repeated_challenge_counts_as_a_resend_not_a_payment() {
+            let repeat = || required(vec![charge("charge-1", "10000")]);
+            for limits in [
+                CallLimits::default(),
+                CallLimits::default().with_max_payments(1),
+                CallLimits::default().with_max_resends(1),
+            ] {
+                let (client, caller, provider) =
+                    paying_client([Err(repeat()), Err(repeat()), Ok(receipt_result("paid"))]);
+
+                client
+                    .call_tool_with_limits(params(), limits)
+                    .await
+                    .unwrap();
+
+                assert_eq!(provider.paid(), ["charge-1"], "{limits:?}");
+                let sent = sent_credentials(&caller);
+                assert_eq!(sent.len(), 2);
+                assert_eq!(sent[0], sent[1]);
+                assert_eq!(provider.commits.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn max_resends_ends_the_call_without_sending_again() {
+            for (max_resends, sends) in [(0, 1), (1, 2)] {
+                let repeat = || Err(required(vec![charge("charge-1", "10000")]));
+                let (client, caller, provider) = paying_client([repeat(), repeat(), repeat()]);
+                let client = client.with_max_resends(max_resends);
+
+                let result = client.call_tool(params()).await;
+
+                let (credential, challenge, cause) = limit_error(result, PaymentLimit::MaxResends);
+                let sent = sent_credentials(&caller);
+                assert_eq!(sent.len(), sends);
+                let credential =
+                    crate::protocol::core::parse_authorization(credential.unwrap().as_str())
+                        .unwrap();
+                assert_eq!(credential.challenge.id, sent[0]["challenge"]["id"]);
+                assert_eq!(credential.payload, sent[0]["payload"]);
+                assert_eq!(challenge, "charge-1");
+                // The server never said that the payment failed.
+                assert!(matches!(
+                    cause,
+                    Some(MppError::UnknownPaymentOutcome { reference: Some(id) }) if id == "charge-1"
+                ));
+                assert_eq!(provider.paid(), ["charge-1"]);
+                assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(provider.abandons.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn max_resends_reports_a_push_payment_as_unknown() {
+            let caller = TestCaller::new([Err(payment_error(true)), Err(payment_error(true))]);
+            let provider = TestProvider::new();
+            let client = McpClient::new(caller, provider.clone(), context()).with_max_resends(0);
+
+            let result = client.call_tool(params()).await;
+
+            let (_, _, cause) = limit_error(result, PaymentLimit::MaxResends);
+            assert!(matches!(
+                cause,
+                Some(MppError::PaymentOutcomeUnknown { transaction_hash }) if transaction_hash == "test-proof"
+            ));
+            assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn max_payments_ends_the_call_before_the_callback_and_payment() {
+            // A zero-amount proof counts as a payment.
+            for (max_payments, asked_for) in [(0, vec![]), (1, vec!["proof-1"])] {
+                let asked = Arc::new(Mutex::new(Vec::new()));
+                let (client, caller, provider) = paying_client([
+                    Err(proof_then_charge()),
+                    Err(required(vec![charge("charge-1", "10000")])),
+                ]);
+                let client = client.with_max_payments(max_payments).with_on_challenge({
+                    let asked = asked.clone();
+                    move |challenge| {
+                        asked.lock().unwrap().push(challenge.id);
+                        async { Ok(ChallengeDecision::Allow) }
+                    }
+                });
+
+                let result = client.call_tool(params()).await;
+
+                let (credential, challenge, _) = limit_error(result, PaymentLimit::MaxPayments);
+                assert_eq!(credential.is_some(), max_payments > 0);
+                assert_eq!(challenge, ["proof-1", "charge-1"][max_payments]);
+                assert_eq!(*asked.lock().unwrap(), asked_for);
+                assert_eq!(provider.paid(), asked_for);
+                assert_eq!(sent_credentials(&caller).len(), max_payments);
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_credential_is_replaced_only_in_a_call_with_limits() {
+            let answers = || {
+                [
+                    Err(required(vec![charge("charge-1", "10000")])),
+                    Err(failed(vec![charge("charge-1", "10000")])),
+                    Ok(receipt_result("paid")),
+                ]
+            };
+            // Without limits it is sent again, as before.
+            let (client, _, provider) = paying_client(answers());
+            client.call_tool(params()).await.unwrap();
+            assert_eq!(provider.paid(), ["charge-1"]);
+
+            let (client, _, provider) = paying_client(answers());
+            let client = client.with_max_payments(2).with_max_resends(0);
+            client.call_tool(params()).await.unwrap();
+            assert_eq!(provider.paid(), ["charge-1", "charge-1"]);
+            assert_eq!(provider.rollbacks.load(Ordering::SeqCst), 1);
+            assert_eq!(provider.commits.load(Ordering::SeqCst), 1);
+
+            let (client, _, provider) = paying_client(answers());
+            let result = client.with_max_payments(1).call_tool(params()).await;
+            limit_error(result, PaymentLimit::MaxPayments);
+            assert_eq!(provider.paid(), ["charge-1"]);
+        }
+
+        #[tokio::test]
+        async fn failed_push_payment_is_sent_again_not_replaced() {
+            let failed = || TestError {
+                answer: Some(PaymentAnswer::CredentialFailed),
+                ..payment_error(true)
+            };
+            let caller = TestCaller::new([
+                Err(payment_error(true)),
+                Err(failed()),
+                Ok(json!({"content": "paid"})),
+            ]);
+            let provider = TestProvider::new();
+            let client =
+                McpClient::new(caller.clone(), provider.clone(), context()).with_max_payments(3);
+
+            client.call_tool(params()).await.unwrap();
+
+            assert_eq!(provider.lifecycle.pays.load(Ordering::SeqCst), 1);
+            assert_eq!(sent_credentials(&caller).len(), 2);
+        }
+
+        #[tokio::test]
+        async fn per_call_limits_override_the_client_and_count_afresh() {
+            let answers = || {
+                [
+                    Err(required(vec![charge("charge-1", "10000")])),
+                    Err(required(vec![charge("charge-2", "10000")])),
+                    Ok(receipt_result("paid")),
+                ]
+            };
+            let (client, caller, provider) =
+                paying_client(answers().into_iter().take(2).chain(answers()));
+            let client = client.with_max_payments(1);
+
+            limit_error(client.call_tool(params()).await, PaymentLimit::MaxPayments);
+            assert_eq!(provider.paid(), ["charge-1"]);
+
+            client
+                .call_tool_with_limits(params(), CallLimits::default().with_max_payments(2))
+                .await
+                .unwrap();
+            assert_eq!(provider.paid(), ["charge-1", "charge-1", "charge-2"]);
+            assert_eq!(sent_credentials(&caller).len(), 3);
+
+            // A limit the call leaves unset is the client's.
+            let merged = CallLimits::default()
+                .with_max_resends(0)
+                .or(CallLimits::default()
+                    .with_max_payments(1)
+                    .with_max_resends(5));
+            assert_eq!(
+                (merged.max_payments, merged.max_resends),
+                (Some(1), Some(0))
+            );
+        }
+
+        #[tokio::test]
+        async fn limits_keep_the_round_cap() {
+            let offer = |id| Err(required(vec![charge(id, "10000")]));
+            let (client, _, provider) = paying_client([
+                offer("charge-1"),
+                offer("charge-2"),
+                offer("charge-3"),
+                offer("charge-4"),
+            ]);
+
+            let result = client.with_max_payments(10).call_tool(params()).await;
+
+            assert!(matches!(result, Err(McpClientError::Transport(_))));
+            assert_eq!(provider.paid().len(), DEFAULT_MAX_PAYMENT_RETRIES);
         }
 
         #[tokio::test]
