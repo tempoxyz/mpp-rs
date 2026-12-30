@@ -39,6 +39,7 @@ use tempo_alloy::TempoNetwork;
 use crate::protocol::traits::VerificationError;
 
 use super::calls::{TRANSFER_SELECTOR, TRANSFER_WITH_MEMO_SELECTOR};
+use super::transaction_credential::RevertedTransactionError;
 use super::ChargeMethod;
 
 /// Which pre-broadcast simulation of a sponsored transaction failed, as
@@ -245,6 +246,13 @@ fn request_value(
     serde_json::to_value(request).map_err(|e| {
         VerificationError::internal(format!("Failed to encode simulation request: {e}"))
     })
+}
+
+/// A transaction found on chain after its simulation failed.
+struct LandedTransaction {
+    /// The receipt's transaction hash, when it carries a valid one.
+    transaction_hash: Option<B256>,
+    succeeded: bool,
 }
 
 impl<P> ChargeMethod<P>
@@ -488,7 +496,7 @@ where
         // this server sent for this Challenge, whose transfer a hash payment
         // counted, fails verification instead.
         let hash = keccak256(tx_bytes);
-        if self.transaction_used(hash).await {
+        if self.transaction_claimed(hash).await {
             if self.counted_by_hash_payment(hash, challenge_id).await
                 && matches!(
                     self.provider.get_transaction_receipt(hash).await,
@@ -503,6 +511,33 @@ where
                 "Transaction hash has already been used.",
             ));
         }
+        if let Some(landed) = self.landed_transaction(hash).await {
+            if landed.transaction_hash != Some(hash) {
+                return Err(VerificationError::new(
+                    "Receipt transaction hash does not match the signed transaction",
+                ));
+            }
+            // This server's own earlier broadcast for this Challenge, whose
+            // outcome was unknown, landed since: it can't simulate again now
+            // that its nonce is used. The broadcast settles it from its receipt,
+            // after the same receipt and record checks, as in mppx. A failed
+            // record read is an error, not a replay it can't be told apart from.
+            if !self.is_own_broadcast(hash, challenge_id).await? {
+                return Err(VerificationError::credential_replayed(
+                    "Transaction hash has already been used.",
+                ));
+            }
+            if landed.succeeded {
+                return Ok(());
+            }
+            return Err(
+                VerificationError::transaction_failed("transaction reverted").with_source(
+                    RevertedTransactionError {
+                        reverted_transaction: hash,
+                    },
+                ),
+            );
+        }
         // Any other failure, a revert or an unpayable fee included, is an
         // internal error, as mppx's `InternalPaymentError`: the client gets the
         // fixed internal problem, and the node's text stays in the message for
@@ -513,25 +548,38 @@ where
         )
     }
 
-    /// Whether the transaction with `hash` was already used: its hash claimed
-    /// in the store, or its receipt on chain. A failed lookup counts as unused.
-    async fn transaction_used(&self, hash: B256) -> bool {
-        if let Some(ledger) = self.ledger() {
-            if let Ok(true) = ledger
+    /// Whether a payment already claimed `hash` in the store. A failed read
+    /// counts as unclaimed: the simulation failure is reported instead.
+    async fn transaction_claimed(&self, hash: B256) -> bool {
+        let Some(ledger) = self.ledger() else {
+            return false;
+        };
+        matches!(
+            ledger
                 .is_claimed(
                     crate::store::Namespace::TEMPO_TRANSACTION,
                     &super::hash_credential::tx_hash_id(hash),
                 )
-                .await
-            {
-                return true;
-            }
-        }
-        let receipt: Result<Option<serde_json::Value>, _> = self
+                .await,
+            Ok(true)
+        )
+    }
+
+    /// The receipt of `hash` when it is already on chain. A failed lookup
+    /// counts as not on chain: the simulation failure is reported instead.
+    async fn landed_transaction(&self, hash: B256) -> Option<LandedTransaction> {
+        let receipt: Option<serde_json::Value> = self
             .provider
             .raw_request("eth_getTransactionReceipt".into(), (hash,))
-            .await;
-        matches!(receipt, Ok(Some(_)))
+            .await
+            .ok()?;
+        let receipt = receipt?;
+        Some(LandedTransaction {
+            transaction_hash: receipt["transactionHash"]
+                .as_str()
+                .and_then(|hash| hash.parse().ok()),
+            succeeded: receipt["status"].as_str() == Some("0x1"),
+        })
     }
 
     /// Simulate the co-signed transaction the sponsor will pay for, right
