@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.33.0 (2026-12-30)
+
+### Minor Changes
+
+- Fixed the HTTP client paying a new Challenge on the same method after the server reports that a charge it sent reverted on chain (`verification-failed` with `details.revertedTransaction`, as mppx's charge server sends it): offers on that method are no longer paid for the request, and it stops with that answer unless an offer on another method can be paid. The MCP client stops the same way: `mcp::error_payment_answer` and `mcp::result_payment_answer` classify that answer as the new `PaymentAnswer::Reverted` when it offers a Challenge other than a session, so exhaustive matches on `PaymentAnswer` need updating. (by @brendanjryan, [#947](https://github.com/tempoxyz/mpp-rs/pull/947))
+
+### Patch Changes
+
+- Fixed nested payment flows paying outside the outer flow's provider and limits: a payment flow now refuses a request it could pay while the send of another flow that could pay it is in progress, such as a second `PaymentMiddleware` in the same chain, before anything is sent. Pay a separate request from such code in a task spawned with `tokio::spawn`. (by @brendanjryan, [#947](https://github.com/tempoxyz/mpp-rs/pull/947))
+- Fixed a Tempo charge Credential sent again after an unknown broadcast outcome being refused as a replay when its transaction had landed since: validation now lets it through and the charge settles from its receipt, as mppx does. A landed transaction that reverted is answered with `verification-failed`. (by @brendanjryan, [#947](https://github.com/tempoxyz/mpp-rs/pull/947))
+- Added the server's problem `detail` to the `SessionPaymentOutcomeUnknown` error the HTTP client returns when a 402 does not acknowledge a channel open, so it may show why the server refused it. The client stripped the detail of escape sequences and control characters, kept it on one line and cut it to 200 characters. (by @brendanjryan, [#947](https://github.com/tempoxyz/mpp-rs/pull/947))
+
 ## 0.32.0 (2026-12-30)
 
 ### Minor Changes
