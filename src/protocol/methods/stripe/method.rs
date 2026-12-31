@@ -172,11 +172,14 @@ enum ChargeRecord {
         /// platform's.
         stripe_account: Option<String>,
     },
-    /// A pending record, or a reservation whose lease ran out, whose
-    /// `stripeAccount` is not a string: it can't name the account to recover
-    /// the charge on, so it is kept as stored.
+    /// A pending record or a reservation whose `stripeAccount` is not a
+    /// string: it can't name the account to recover the charge on, so it is
+    /// kept as stored.
     MalformedAccount {
         expires: u64,
+        /// When a reservation stops standing for its request; none for a
+        /// pending record.
+        lease: Option<u64>,
         value: serde_json::Value,
     },
 }
@@ -201,12 +204,13 @@ impl ChargeRecord {
         let malformed_account = value
             .get("stripeAccount")
             .is_some_and(|account| !account.is_null() && !account.is_string());
-        let malformed = || Self::MalformedAccount {
+        let malformed = |lease| Self::MalformedAccount {
             expires,
+            lease,
             value: value.clone(),
         };
         match value.get("type")?.as_str()? {
-            Self::PENDING if malformed_account => Some(malformed()),
+            Self::PENDING if malformed_account => Some(malformed(None)),
             Self::PENDING => Some(Self::Pending {
                 expires,
                 payment_intent: string("paymentIntent").filter(|id| !id.is_empty()),
@@ -220,8 +224,8 @@ impl ChargeRecord {
             Self::RESERVED => {
                 let lease = number("lease")? as u64;
                 let owner = string("owner")?;
-                if malformed_account && lease <= now_ms() {
-                    return Some(malformed());
+                if malformed_account {
+                    return Some(malformed(Some(lease)));
                 }
                 Some(Self::Reserved {
                     expires,
@@ -322,8 +326,12 @@ impl LedgerRecord for ChargeRecord {
 
     fn state(&self) -> ClaimState {
         match self {
-            Self::Reserved { .. } => ClaimState::Pending,
-            Self::Pending { .. } | Self::MalformedAccount { .. } => ClaimState::Unknown,
+            Self::Reserved { .. } | Self::MalformedAccount { lease: Some(_), .. } => {
+                ClaimState::Pending
+            }
+            Self::Pending { .. } | Self::MalformedAccount { lease: None, .. } => {
+                ClaimState::Unknown
+            }
             Self::Served { .. } => ClaimState::Committed,
         }
     }
@@ -919,6 +927,10 @@ impl ChargeMethod {
                 })),
                 Some(ChargeRecord::Served { .. }) => Change::noop(Outcome::Served),
                 Some(ChargeRecord::Reserved { .. }) => Change::noop(Outcome::InFlight),
+                // Another request is still sending the charge.
+                Some(ChargeRecord::MalformedAccount {
+                    lease: Some(lease), ..
+                }) if lease > now_ms() => Change::noop(Outcome::InFlight),
                 Some(ChargeRecord::MalformedAccount { .. }) => {
                     Change::noop(Outcome::MalformedAccount)
                 }
@@ -3662,6 +3674,33 @@ mod tests {
                 assert!(mock.seen().is_empty(), "{state}");
                 assert_eq!(record(&store, "spt_1").await, Some(stored), "{state}");
             }
+        }
+
+        #[tokio::test]
+        async fn refuses_a_copy_while_a_charge_with_a_malformed_account_is_in_flight() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let stored = serde_json::json!({
+                "expires": now_ms() + 60_000,
+                "lease": now_ms() + 30_000,
+                "owner": "sending",
+                "stripeAccount": ["acct_connected"],
+                "type": "mppx:stripe:reserved",
+            });
+            store
+                .put(&key, stored.clone(), PutOptions::default())
+                .await
+                .unwrap();
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("already being processed"), "{err}");
+            assert!(mock.seen().is_empty());
+            assert_eq!(record(&store, "spt_1").await, Some(stored));
         }
 
         #[tokio::test]
