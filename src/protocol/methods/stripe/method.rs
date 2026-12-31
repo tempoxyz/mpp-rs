@@ -1008,7 +1008,11 @@ impl ChargeMethod {
         let recorded = self
             .ledger
             .update(attempt.key, |current| {
-                if let Some(ChargeRecord::Served { .. }) = current {
+                // A record whose account can't be read is kept as stored: a
+                // rewrite would lose the account and the PaymentIntent on it.
+                if let Some(ChargeRecord::Served { .. } | ChargeRecord::MalformedAccount { .. }) =
+                    current
+                {
                     return Change::noop(None);
                 }
                 let record = pending(
@@ -3674,6 +3678,39 @@ mod tests {
                 assert!(mock.seen().is_empty(), "{state}");
                 assert_eq!(record(&store, "spt_1").await, Some(stored), "{state}");
             }
+        }
+
+        #[tokio::test]
+        async fn an_unknown_outcome_keeps_a_record_whose_account_is_not_a_string() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let stored = serde_json::json!({
+                "expires": now_ms() + 60_000,
+                "paymentIntent": "pi_legacy",
+                "stripeAccount": ["acct_connected"],
+                "type": "mppx:stripe:pending",
+            });
+            store
+                .put(&key, stored.clone(), PutOptions::default())
+                .await
+                .unwrap();
+            let err = method("http://127.0.0.1:1", &store)
+                .unsettled(
+                    StripeChargeError::new(
+                        StripeChargeCode::OutcomeUnknown,
+                        StripeErrorFields::default(),
+                    ),
+                    &Attempt {
+                        key: &key,
+                        expires: now_ms() + 60_000,
+                        challenge_expires: None,
+                        stripe_account: None,
+                        sent_sdk: None,
+                    },
+                )
+                .await;
+            assert_eq!(answer(&err), (500, None), "{err}");
+            assert_eq!(record(&store, "spt_1").await, Some(stored));
         }
 
         #[tokio::test]
