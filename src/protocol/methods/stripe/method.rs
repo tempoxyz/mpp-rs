@@ -1064,6 +1064,10 @@ impl ChargeMethod {
     /// served record is never moved back to pending: a caller that stops
     /// waiting after that write decided to serve it loses the Receipt as one
     /// that drops the response would.
+    ///
+    /// Neither path rewrites a record whose account can't be read, as in
+    /// `unsettled`: it is kept as stored, and the request gets an internal
+    /// error without `Retry-After`.
     async fn claim(
         &self,
         attempt: &Attempt<'_>,
@@ -1076,6 +1080,7 @@ impl ChargeMethod {
             Claimed,
             Served,
             Pending { expires: u64, was_pending: bool },
+            Unreadable,
         }
         let expires = attempt.expires;
         let served = ChargeRecord::Served {
@@ -1086,6 +1091,9 @@ impl ChargeMethod {
             .ledger
             .update(attempt.key, |current| match current {
                 Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
+                Some(ChargeRecord::MalformedAccount { .. }) if !waiting.load(Ordering::SeqCst) => {
+                    Change::noop(Found::Unreadable)
+                }
                 current if !waiting.load(Ordering::SeqCst) => {
                     let record = pending(current.as_ref(), attempt, Some(payment_intent));
                     let found = Found::Pending {
@@ -1108,6 +1116,9 @@ impl ChargeMethod {
                             } else {
                                 Found::Served
                             })
+                        }
+                        Some(ChargeRecord::MalformedAccount { .. }) => {
+                            Change::noop(Found::Unreadable)
                         }
                         _ => {
                             let record = pending(current.as_ref(), attempt, Some(payment_intent));
@@ -1163,6 +1174,9 @@ impl ChargeMethod {
                     attempt.challenge_expires,
                     Some(expires),
                 ))
+            }
+            Ok(Found::Unreadable) => {
+                Err(unknown(succeeded(), None, attempt.challenge_expires, None))
             }
             Err(_) => {
                 self.drop_expired(attempt.key, expires);
@@ -3711,6 +3725,50 @@ mod tests {
                 .await;
             assert_eq!(answer(&err), (500, None), "{err}");
             assert_eq!(record(&store, "spt_1").await, Some(stored));
+        }
+
+        #[tokio::test]
+        async fn a_claim_left_pending_keeps_a_record_whose_account_is_not_a_string() {
+            // The claim's write fails, or nobody waits for its Receipt.
+            for (store, waiting) in [
+                (TestStore::with_fault(1, Fault::Fail), true),
+                (TestStore::default(), false),
+            ] {
+                let store = Arc::new(store);
+                let key = charge_key("challenge-recover", "spt_1");
+                let stored = serde_json::json!({
+                    "expires": now_ms() + 60_000,
+                    "paymentIntent": "pi_legacy",
+                    "stripeAccount": ["acct_connected"],
+                    "type": "mppx:stripe:pending",
+                });
+                store
+                    .put(&key, stored.clone(), PutOptions::default())
+                    .await
+                    .unwrap();
+                let err = method("http://127.0.0.1:1", &store)
+                    .claim(
+                        &Attempt {
+                            key: &key,
+                            expires: now_ms() + 60_000,
+                            challenge_expires: None,
+                            stripe_account: None,
+                            sent_sdk: None,
+                        },
+                        "pi_1",
+                        None,
+                        "claimant",
+                        &AtomicBool::new(waiting),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(&err), (500, None), "waiting {waiting}: {err}");
+                assert_eq!(
+                    record(&store, "spt_1").await,
+                    Some(stored),
+                    "waiting {waiting}"
+                );
+            }
         }
 
         #[tokio::test]
