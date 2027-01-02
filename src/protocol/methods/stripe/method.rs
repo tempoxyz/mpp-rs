@@ -950,6 +950,16 @@ impl ChargeMethod {
             }
         };
         match outcome {
+            // The deadline passed while the store wrote the reservation: it no
+            // longer holds the charge, so nothing is sent to Stripe.
+            Outcome::Reserved(reserved)
+                if reserved.reservation.is_some() && reserved.expires <= now_ms() =>
+            {
+                self.drop_expired(key, reserved.expires);
+                Err(VerificationError::credential_replayed(
+                    "Payment is already being processed",
+                ))
+            }
             Outcome::Reserved(reserved) => Ok(reserved),
             Outcome::Lapsed(reserved) => {
                 self.drop_expired(key, reserved.expires);
@@ -1089,20 +1099,22 @@ impl ChargeMethod {
         };
         let claimed = self
             .ledger
-            .update(attempt.key, |current| match current {
-                Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
-                Some(ChargeRecord::MalformedAccount { .. }) if !waiting.load(Ordering::SeqCst) => {
-                    Change::noop(Found::Unreadable)
+            .update(attempt.key, |current| {
+                // Read once: the caller can stop waiting while this runs.
+                let waiting = waiting.load(Ordering::SeqCst);
+                match current {
+                    Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
+                    _ if waiting => Change::set(served.clone(), Found::Claimed),
+                    Some(ChargeRecord::MalformedAccount { .. }) => Change::noop(Found::Unreadable),
+                    current => {
+                        let record = pending(current.as_ref(), attempt, Some(payment_intent));
+                        let found = Found::Pending {
+                            expires: record.expires(),
+                            was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
+                        };
+                        Change::set(record, found)
+                    }
                 }
-                current if !waiting.load(Ordering::SeqCst) => {
-                    let record = pending(current.as_ref(), attempt, Some(payment_intent));
-                    let found = Found::Pending {
-                        expires: record.expires(),
-                        was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
-                    };
-                    Change::set(record, found)
-                }
-                _ => Change::set(served.clone(), Found::Claimed),
             })
             .await;
         let found = match claimed {
@@ -2919,6 +2931,8 @@ mod tests {
             LoseAck,
             /// Loses the key, then runs it.
             Lose,
+            /// Writes it, then answers this much later.
+            Slow(Duration),
         }
 
         /// A memory store that can be told to fail its updates, or one of
@@ -3002,6 +3016,11 @@ mod tests {
                         Some(Fault::Lose) => {
                             self.inner.delete(key).await?;
                             self.inner.update_raw(key, f).await
+                        }
+                        Some(Fault::Slow(delay)) => {
+                            self.inner.update_raw(key, f).await?;
+                            tokio::time::sleep(delay).await;
+                            Ok(())
                         }
                     }
                 })
@@ -3809,6 +3828,26 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("already being processed"), "{err}");
             assert_eq!(record(&store, "spt_1").await, None);
+        }
+
+        #[tokio::test]
+        async fn a_deadline_that_passes_during_the_write_reserves_nothing() {
+            let store = Arc::new(TestStore::with_fault(
+                1,
+                Fault::Slow(Duration::from_millis(600)),
+            ));
+            let err = method("http://127.0.0.1:1", &store)
+                .reserve(
+                    &charge_key("challenge-recover", "spt_1"),
+                    now_ms() + 500,
+                    None,
+                    None,
+                    None,
+                    "request",
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("already being processed"), "{err}");
         }
 
         #[tokio::test]
