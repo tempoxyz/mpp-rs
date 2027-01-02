@@ -172,6 +172,16 @@ enum ChargeRecord {
         /// platform's.
         stripe_account: Option<String>,
     },
+    /// A pending record or a reservation whose `stripeAccount` is not a
+    /// string: it can't name the account to recover the charge on, so it is
+    /// kept as stored.
+    MalformedAccount {
+        expires: u64,
+        /// When a reservation stops standing for its request; none for a
+        /// pending record.
+        lease: Option<u64>,
+        value: serde_json::Value,
+    },
 }
 
 impl ChargeRecord {
@@ -191,7 +201,16 @@ impl ChargeRecord {
             return None;
         }
         let expires = expires as u64;
+        let malformed_account = value
+            .get("stripeAccount")
+            .is_some_and(|account| !account.is_null() && !account.is_string());
+        let malformed = |lease| Self::MalformedAccount {
+            expires,
+            lease,
+            value: value.clone(),
+        };
         match value.get("type")?.as_str()? {
+            Self::PENDING if malformed_account => Some(malformed(None)),
             Self::PENDING => Some(Self::Pending {
                 expires,
                 payment_intent: string("paymentIntent").filter(|id| !id.is_empty()),
@@ -202,19 +221,29 @@ impl ChargeRecord {
                 expires,
                 owner: string("owner"),
             }),
-            Self::RESERVED => Some(Self::Reserved {
-                expires,
-                lease: number("lease")? as u64,
-                owner: string("owner")?,
-                sdk: string("sdk"),
-                stripe_account: string("stripeAccount").filter(|id| !id.is_empty()),
-            }),
+            Self::RESERVED => {
+                let lease = number("lease")? as u64;
+                let owner = string("owner")?;
+                if malformed_account {
+                    return Some(malformed(Some(lease)));
+                }
+                Some(Self::Reserved {
+                    expires,
+                    lease,
+                    owner,
+                    sdk: string("sdk"),
+                    stripe_account: string("stripeAccount").filter(|id| !id.is_empty()),
+                })
+            }
             _ => None,
         }
     }
 
     /// The record as mppx stores it.
     fn to_value(&self) -> serde_json::Value {
+        if let Self::MalformedAccount { value, .. } = self {
+            return value.clone();
+        }
         let mut value = serde_json::Map::new();
         let mut insert = |name: &str, field: Option<&str>| {
             if let Some(field) = field {
@@ -254,6 +283,8 @@ impl ChargeRecord {
                 value.insert("expires".into(), (*expires).into());
                 value.insert("lease".into(), (*lease).into());
             }
+            // Returned as stored above.
+            Self::MalformedAccount { .. } => {}
         }
         serde_json::Value::Object(value)
     }
@@ -262,14 +293,15 @@ impl ChargeRecord {
         match self {
             Self::Pending { expires, .. }
             | Self::Served { expires, .. }
-            | Self::Reserved { expires, .. } => *expires,
+            | Self::Reserved { expires, .. }
+            | Self::MalformedAccount { expires, .. } => *expires,
         }
     }
 
     fn sdk(&self) -> Option<&str> {
         match self {
             Self::Pending { sdk, .. } | Self::Reserved { sdk, .. } => sdk.as_deref(),
-            Self::Served { .. } => None,
+            Self::Served { .. } | Self::MalformedAccount { .. } => None,
         }
     }
 
@@ -278,7 +310,7 @@ impl ChargeRecord {
             Self::Pending { stripe_account, .. } | Self::Reserved { stripe_account, .. } => {
                 stripe_account.as_deref()
             }
-            Self::Served { .. } => None,
+            Self::Served { .. } | Self::MalformedAccount { .. } => None,
         }
     }
 }
@@ -294,8 +326,12 @@ impl LedgerRecord for ChargeRecord {
 
     fn state(&self) -> ClaimState {
         match self {
-            Self::Reserved { .. } => ClaimState::Pending,
-            Self::Pending { .. } => ClaimState::Unknown,
+            Self::Reserved { .. } | Self::MalformedAccount { lease: Some(_), .. } => {
+                ClaimState::Pending
+            }
+            Self::Pending { .. } | Self::MalformedAccount { lease: None, .. } => {
+                ClaimState::Unknown
+            }
             Self::Served { .. } => ClaimState::Committed,
         }
     }
@@ -811,6 +847,7 @@ impl ChargeMethod {
         &self,
         key: &str,
         expires: u64,
+        challenge_expires: Option<&str>,
         stripe_account: Option<&str>,
         sdk: Option<&str>,
         owner: &str,
@@ -821,6 +858,7 @@ impl ChargeMethod {
             Lapsed(Reserved),
             Served,
             InFlight,
+            MalformedAccount,
         }
         let reservation = Reservation {
             lease: now_ms().saturating_add(LEASE_MS),
@@ -829,6 +867,9 @@ impl ChargeMethod {
         let outcome = self
             .ledger
             .update(key, |current| match current {
+                // As with a marker claim, a deadline that passed before the
+                // write grants nothing.
+                None if expires <= now_ms() => Change::noop(Outcome::InFlight),
                 None => {
                     let record = ChargeRecord::Reserved {
                         expires,
@@ -886,6 +927,13 @@ impl ChargeMethod {
                 })),
                 Some(ChargeRecord::Served { .. }) => Change::noop(Outcome::Served),
                 Some(ChargeRecord::Reserved { .. }) => Change::noop(Outcome::InFlight),
+                // Another request is still sending the charge.
+                Some(ChargeRecord::MalformedAccount {
+                    lease: Some(lease), ..
+                }) if lease > now_ms() => Change::noop(Outcome::InFlight),
+                Some(ChargeRecord::MalformedAccount { .. }) => {
+                    Change::noop(Outcome::MalformedAccount)
+                }
             })
             .await;
         let outcome = match outcome {
@@ -902,6 +950,16 @@ impl ChargeMethod {
             }
         };
         match outcome {
+            // The deadline passed while the store wrote the reservation: it no
+            // longer holds the charge, so nothing is sent to Stripe.
+            Outcome::Reserved(reserved)
+                if reserved.reservation.is_some() && reserved.expires <= now_ms() =>
+            {
+                self.drop_expired(key, reserved.expires);
+                Err(VerificationError::credential_replayed(
+                    "Payment is already being processed",
+                ))
+            }
             Outcome::Reserved(reserved) => Ok(reserved),
             Outcome::Lapsed(reserved) => {
                 self.drop_expired(key, reserved.expires);
@@ -912,6 +970,18 @@ impl ChargeMethod {
             )),
             Outcome::InFlight => Err(VerificationError::credential_replayed(
                 "Payment is already being processed",
+            )),
+            // The platform isn't the account the charge was sent to: the
+            // charge stays pending, its record untouched, without asking
+            // Stripe.
+            Outcome::MalformedAccount => Err(unknown(
+                StripeChargeError::new(
+                    StripeChargeCode::OutcomeUnknown,
+                    StripeErrorFields::default(),
+                ),
+                None,
+                challenge_expires,
+                None,
             )),
         }
     }
@@ -948,7 +1018,11 @@ impl ChargeMethod {
         let recorded = self
             .ledger
             .update(attempt.key, |current| {
-                if let Some(ChargeRecord::Served { .. }) = current {
+                // A record whose account can't be read is kept as stored: a
+                // rewrite would lose the account and the PaymentIntent on it.
+                if let Some(ChargeRecord::Served { .. } | ChargeRecord::MalformedAccount { .. }) =
+                    current
+                {
                     return Change::noop(None);
                 }
                 let record = pending(
@@ -1000,6 +1074,10 @@ impl ChargeMethod {
     /// served record is never moved back to pending: a caller that stops
     /// waiting after that write decided to serve it loses the Receipt as one
     /// that drops the response would.
+    ///
+    /// Neither path rewrites a record whose account can't be read, as in
+    /// `unsettled`: it is kept as stored, and the request gets an internal
+    /// error without `Retry-After`.
     async fn claim(
         &self,
         attempt: &Attempt<'_>,
@@ -1012,6 +1090,7 @@ impl ChargeMethod {
             Claimed,
             Served,
             Pending { expires: u64, was_pending: bool },
+            Unreadable,
         }
         let expires = attempt.expires;
         let served = ChargeRecord::Served {
@@ -1020,17 +1099,22 @@ impl ChargeMethod {
         };
         let claimed = self
             .ledger
-            .update(attempt.key, |current| match current {
-                Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
-                current if !waiting.load(Ordering::SeqCst) => {
-                    let record = pending(current.as_ref(), attempt, Some(payment_intent));
-                    let found = Found::Pending {
-                        expires: record.expires(),
-                        was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
-                    };
-                    Change::set(record, found)
+            .update(attempt.key, |current| {
+                // Read once: the caller can stop waiting while this runs.
+                let waiting = waiting.load(Ordering::SeqCst);
+                match current {
+                    Some(ChargeRecord::Served { .. }) => Change::noop(Found::Served),
+                    _ if waiting => Change::set(served.clone(), Found::Claimed),
+                    Some(ChargeRecord::MalformedAccount { .. }) => Change::noop(Found::Unreadable),
+                    current => {
+                        let record = pending(current.as_ref(), attempt, Some(payment_intent));
+                        let found = Found::Pending {
+                            expires: record.expires(),
+                            was_pending: matches!(current, Some(ChargeRecord::Pending { .. })),
+                        };
+                        Change::set(record, found)
+                    }
                 }
-                _ => Change::set(served.clone(), Found::Claimed),
             })
             .await;
         let found = match claimed {
@@ -1044,6 +1128,9 @@ impl ChargeMethod {
                             } else {
                                 Found::Served
                             })
+                        }
+                        Some(ChargeRecord::MalformedAccount { .. }) => {
+                            Change::noop(Found::Unreadable)
                         }
                         _ => {
                             let record = pending(current.as_ref(), attempt, Some(payment_intent));
@@ -1099,6 +1186,9 @@ impl ChargeMethod {
                     attempt.challenge_expires,
                     Some(expires),
                 ))
+            }
+            Ok(Found::Unreadable) => {
+                Err(unknown(succeeded(), None, attempt.challenge_expires, None))
             }
             Err(_) => {
                 self.drop_expired(attempt.key, expires);
@@ -1490,6 +1580,7 @@ impl ChargeMethod {
                 .reserve(
                     &key,
                     record_expiry(challenge.expires.as_deref()),
+                    challenge.expires.as_deref(),
                     stripe_account.as_deref(),
                     sdk.as_deref(),
                     &claimant,
@@ -2840,6 +2931,8 @@ mod tests {
             LoseAck,
             /// Loses the key, then runs it.
             Lose,
+            /// Writes it, then answers this much later.
+            Slow(Duration),
         }
 
         /// A memory store that can be told to fail its updates, or one of
@@ -2923,6 +3016,11 @@ mod tests {
                         Some(Fault::Lose) => {
                             self.inner.delete(key).await?;
                             self.inner.update_raw(key, f).await
+                        }
+                        Some(Fault::Slow(delay)) => {
+                            self.inner.update_raw(key, f).await?;
+                            tokio::time::sleep(delay).await;
+                            Ok(())
                         }
                     }
                 })
@@ -3583,6 +3681,173 @@ mod tests {
                     .map(String::as_str),
                 Some("")
             );
+        }
+
+        #[tokio::test]
+        async fn keeps_a_charge_whose_recorded_account_is_not_a_string() {
+            for state in ["pending", "reserved"] {
+                let store = Arc::new(TestStore::default());
+                let key = charge_key("challenge-recover", "spt_1");
+                let stored = serde_json::json!({
+                    "expires": now_ms() + 60_000,
+                    "lease": now_ms().saturating_sub(1),
+                    "owner": "crashed",
+                    "paymentIntent": "pi_legacy",
+                    "stripeAccount": ["acct_connected"],
+                    "type": format!("mppx:stripe:{state}"),
+                });
+                store
+                    .put(&key, stored.clone(), PutOptions::default())
+                    .await
+                    .unwrap();
+                let mock = Mock::default()
+                    .creates([intent("succeeded", true)])
+                    .retrieves([intent("succeeded", false)]);
+                let method = method(&mock.start().await, &store);
+                let err = verify(&method, &credential("spt_1", None))
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(&err), (500, None), "{state}: {err}");
+                assert!(mock.seen().is_empty(), "{state}");
+                assert_eq!(record(&store, "spt_1").await, Some(stored), "{state}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unknown_outcome_keeps_a_record_whose_account_is_not_a_string() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let stored = serde_json::json!({
+                "expires": now_ms() + 60_000,
+                "paymentIntent": "pi_legacy",
+                "stripeAccount": ["acct_connected"],
+                "type": "mppx:stripe:pending",
+            });
+            store
+                .put(&key, stored.clone(), PutOptions::default())
+                .await
+                .unwrap();
+            let err = method("http://127.0.0.1:1", &store)
+                .unsettled(
+                    StripeChargeError::new(
+                        StripeChargeCode::OutcomeUnknown,
+                        StripeErrorFields::default(),
+                    ),
+                    &Attempt {
+                        key: &key,
+                        expires: now_ms() + 60_000,
+                        challenge_expires: None,
+                        stripe_account: None,
+                        sent_sdk: None,
+                    },
+                )
+                .await;
+            assert_eq!(answer(&err), (500, None), "{err}");
+            assert_eq!(record(&store, "spt_1").await, Some(stored));
+        }
+
+        #[tokio::test]
+        async fn a_claim_left_pending_keeps_a_record_whose_account_is_not_a_string() {
+            // The claim's write fails, or nobody waits for its Receipt.
+            for (store, waiting) in [
+                (TestStore::with_fault(1, Fault::Fail), true),
+                (TestStore::default(), false),
+            ] {
+                let store = Arc::new(store);
+                let key = charge_key("challenge-recover", "spt_1");
+                let stored = serde_json::json!({
+                    "expires": now_ms() + 60_000,
+                    "paymentIntent": "pi_legacy",
+                    "stripeAccount": ["acct_connected"],
+                    "type": "mppx:stripe:pending",
+                });
+                store
+                    .put(&key, stored.clone(), PutOptions::default())
+                    .await
+                    .unwrap();
+                let err = method("http://127.0.0.1:1", &store)
+                    .claim(
+                        &Attempt {
+                            key: &key,
+                            expires: now_ms() + 60_000,
+                            challenge_expires: None,
+                            stripe_account: None,
+                            sent_sdk: None,
+                        },
+                        "pi_1",
+                        None,
+                        "claimant",
+                        &AtomicBool::new(waiting),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(&err), (500, None), "waiting {waiting}: {err}");
+                assert_eq!(
+                    record(&store, "spt_1").await,
+                    Some(stored),
+                    "waiting {waiting}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn refuses_a_copy_while_a_charge_with_a_malformed_account_is_in_flight() {
+            let store = Arc::new(TestStore::default());
+            let key = charge_key("challenge-recover", "spt_1");
+            let stored = serde_json::json!({
+                "expires": now_ms() + 60_000,
+                "lease": now_ms() + 30_000,
+                "owner": "sending",
+                "stripeAccount": ["acct_connected"],
+                "type": "mppx:stripe:reserved",
+            });
+            store
+                .put(&key, stored.clone(), PutOptions::default())
+                .await
+                .unwrap();
+            let mock = Mock::default().creates([intent("succeeded", false)]);
+            let err = verify(
+                &method(&mock.start().await, &store),
+                &credential("spt_1", None),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("already being processed"), "{err}");
+            assert!(mock.seen().is_empty());
+            assert_eq!(record(&store, "spt_1").await, Some(stored));
+        }
+
+        #[tokio::test]
+        async fn a_deadline_that_passed_before_the_write_reserves_nothing() {
+            let store = Arc::new(TestStore::default());
+            let method = method("http://127.0.0.1:1", &store);
+            let key = charge_key("challenge-recover", "spt_1");
+            let err = method
+                .reserve(&key, now_ms(), None, None, None, "request")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("already being processed"), "{err}");
+            assert_eq!(record(&store, "spt_1").await, None);
+        }
+
+        #[tokio::test]
+        async fn a_deadline_that_passes_during_the_write_reserves_nothing() {
+            let store = Arc::new(TestStore::with_fault(
+                1,
+                Fault::Slow(Duration::from_millis(600)),
+            ));
+            let err = method("http://127.0.0.1:1", &store)
+                .reserve(
+                    &charge_key("challenge-recover", "spt_1"),
+                    now_ms() + 500,
+                    None,
+                    None,
+                    None,
+                    "request",
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("already being processed"), "{err}");
         }
 
         #[tokio::test]
