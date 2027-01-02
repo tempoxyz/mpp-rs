@@ -309,7 +309,7 @@ async fn test_unsponsored_simulation_answers_a_used_transaction_as_replayed() {
 /// Challenge, whose outcome was unknown, fails simulation once it lands.
 /// Validation then passes it on to be settled from its receipt, and answers
 /// one that reverted as such. Another Challenge's record is a replay, and a
-/// receipt for another transaction proves nothing.
+/// receipt for another transaction, or without a status, proves nothing.
 #[tokio::test]
 async fn test_validation_of_landed_own_broadcast() {
     use crate::protocol::traits::ErrorCode;
@@ -346,6 +346,13 @@ async fn test_validation_of_landed_own_broadcast() {
             B256::repeat_byte(0xaa),
             "0x0",
             Some(None),
+        ),
+        (
+            "no status",
+            "challenge-123",
+            tx_hash,
+            "",
+            Some(Some(ErrorCode::NetworkError)),
         ),
     ] {
         let store = Arc::new(crate::store::MemoryStore::new());
@@ -386,6 +393,58 @@ async fn test_validation_of_landed_own_broadcast() {
             "{label}: validation keeps the record"
         );
     }
+}
+
+/// A landed transaction whose claim can't be read may already have been
+/// counted, so validation fails instead of passing it on.
+#[tokio::test]
+async fn test_validation_of_landed_own_broadcast_needs_its_claim() {
+    use alloy::providers::mock::Asserter;
+
+    let tx_bytes = recovery_tx();
+    let tx_hash = keccak256(&tx_bytes);
+    let request = challenge_bound_request(
+        Address::repeat_byte(0x20),
+        Address::repeat_byte(0x33),
+        U256::from(100u64),
+    );
+    let store = Arc::new(FailReadStore {
+        inner: crate::store::MemoryStore::new(),
+        prefix: format!("mpp:charge:{tx_hash:#x}"),
+    });
+    store
+        .put(
+            &format!("mpp:charge:own-broadcast:{tx_hash:#x}"),
+            serde_json::json!({
+                "challengeId": "challenge-123",
+                // 2100-01-01, in milliseconds.
+                "expires": 4_102_444_800_000u64,
+            }),
+            crate::store::PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let asserter = Asserter::new();
+    asserter.push_failure_msg("nonce too low");
+    asserter.push_success(&serde_json::json!({
+        "transactionHash": tx_hash,
+        "status": "0x1",
+    }));
+    let provider =
+        alloy::providers::ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+            .connect_mocked_client(asserter);
+    let method = ChargeMethod::new(provider).with_store(store);
+    method.cached_chain_id.set(CHAIN_ID).unwrap();
+
+    let credential = transaction_credential(&request, &tx_bytes, None);
+    let error = ChargeMethodTrait::validate(&method, &credential, &request)
+        .await
+        .expect_err("the claim could not be read");
+    assert_eq!(
+        error.code,
+        Some(crate::protocol::traits::ErrorCode::Internal),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -1233,8 +1292,9 @@ async fn test_failed_receipt_lookup_before_broadcast_sends_nothing() {
 #[tokio::test]
 async fn test_broadcast_record_read_failure_for_mined_transaction_is_not_replayed() {
     let charge = SponsoredServerMemoCharge::new();
-    let store = Arc::new(FailBroadcastReadStore {
+    let store = Arc::new(FailReadStore {
         inner: crate::store::MemoryStore::new(),
+        prefix: "mpp:charge:own-broadcast:".into(),
     });
     let (_, result, sent) = charge
         .broadcast_after_lookups(&store, "challenge-123", already_known(), true, true)
@@ -2482,13 +2542,14 @@ async fn test_sponsored_unbound_refused_send_is_not_own() {
     assert!(store.get(&own_broadcast).await.unwrap().is_none());
 }
 
-/// A store whose reads of own-broadcast records fail, as a transient storage
-/// outage would.
-struct FailBroadcastReadStore {
+/// A store whose reads of keys that start with `prefix` fail, as a transient
+/// storage outage would.
+struct FailReadStore {
     inner: crate::store::MemoryStore,
+    prefix: String,
 }
 
-impl crate::store::Store for FailBroadcastReadStore {
+impl crate::store::Store for FailReadStore {
     fn get(
         &self,
         key: &str,
@@ -2500,7 +2561,7 @@ impl crate::store::Store for FailBroadcastReadStore {
                 + '_,
         >,
     > {
-        if key.starts_with("mpp:charge:own-broadcast:") {
+        if key.starts_with(&self.prefix) {
             return Box::pin(async {
                 Err(crate::store::StoreError::Internal("unavailable".into()))
             });
@@ -2529,7 +2590,7 @@ impl crate::store::Store for FailBroadcastReadStore {
     }
 }
 
-impl crate::store::AtomicStore for FailBroadcastReadStore {
+impl crate::store::AtomicStore for FailReadStore {
     fn update_raw<'a>(
         &'a self,
         key: &'a str,
@@ -2545,8 +2606,9 @@ impl crate::store::AtomicStore for FailBroadcastReadStore {
 #[tokio::test]
 async fn test_sponsored_unbound_broadcast_read_fault_is_retryable() {
     let charge = SponsoredServerMemoCharge::new();
-    let store = Arc::new(FailBroadcastReadStore {
+    let store = Arc::new(FailReadStore {
         inner: crate::store::MemoryStore::new(),
+        prefix: "mpp:charge:own-broadcast:".into(),
     });
     let (_, result, sent) = charge
         .broadcast_after_lookups(&store, "challenge-123", already_known(), false, true)

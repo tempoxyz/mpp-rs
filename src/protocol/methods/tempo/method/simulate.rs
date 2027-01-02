@@ -252,7 +252,8 @@ fn request_value(
 struct LandedTransaction {
     /// The receipt's transaction hash, when it carries a valid one.
     transaction_hash: Option<B256>,
-    succeeded: bool,
+    /// Whether it succeeded, when the receipt says so.
+    succeeded: Option<bool>,
 }
 
 impl<P> ChargeMethod<P>
@@ -496,7 +497,8 @@ where
         // this server sent for this Challenge, whose transfer a hash payment
         // counted, fails verification instead.
         let hash = keccak256(tx_bytes);
-        if self.transaction_claimed(hash).await {
+        let claimed = self.transaction_claimed(hash).await;
+        if matches!(claimed, Ok(true)) {
             if self.counted_by_hash_payment(hash, challenge_id).await
                 && matches!(
                     self.provider.get_transaction_receipt(hash).await,
@@ -521,22 +523,28 @@ where
             // outcome was unknown, landed since: it can't simulate again now
             // that its nonce is used. The broadcast settles it from its receipt,
             // after the same receipt and record checks, as in mppx. A failed
-            // record read is an error, not a replay it can't be told apart from.
+            // record read is an error, not a replay it can't be told apart from,
+            // and so is a failed claim read: a payment may have counted it.
             if !self.is_own_broadcast(hash, challenge_id).await? {
                 return Err(VerificationError::credential_replayed(
                     "Transaction hash has already been used.",
                 ));
             }
-            if landed.succeeded {
-                return Ok(());
-            }
-            return Err(
-                VerificationError::transaction_failed("transaction reverted").with_source(
-                    RevertedTransactionError {
-                        reverted_transaction: hash,
-                    },
+            return match landed.succeeded {
+                Some(true) => claimed.map(|_| ()).map_err(|e| {
+                    VerificationError::internal(format!("Failed to read transaction claim: {e}"))
+                }),
+                Some(false) => Err(
+                    VerificationError::transaction_failed("transaction reverted").with_source(
+                        RevertedTransactionError {
+                            reverted_transaction: hash,
+                        },
+                    ),
                 ),
-            );
+                None => Err(VerificationError::network_error(
+                    "Transaction receipt has no valid status",
+                )),
+            };
         }
         // Any other failure, a revert or an unpayable fee included, is an
         // internal error, as mppx's `InternalPaymentError`: the client gets the
@@ -548,21 +556,19 @@ where
         )
     }
 
-    /// Whether a payment already claimed `hash` in the store. A failed read
-    /// counts as unclaimed: the simulation failure is reported instead.
-    async fn transaction_claimed(&self, hash: B256) -> bool {
+    /// Whether a payment already claimed `hash` in the store. Unless the
+    /// transaction landed, a failed read is ignored: the simulation failure is
+    /// reported instead.
+    async fn transaction_claimed(&self, hash: B256) -> Result<bool, crate::store::StoreError> {
         let Some(ledger) = self.ledger() else {
-            return false;
+            return Ok(false);
         };
-        matches!(
-            ledger
-                .is_claimed(
-                    crate::store::Namespace::TEMPO_TRANSACTION,
-                    &super::hash_credential::tx_hash_id(hash),
-                )
-                .await,
-            Ok(true)
-        )
+        ledger
+            .is_claimed(
+                crate::store::Namespace::TEMPO_TRANSACTION,
+                &super::hash_credential::tx_hash_id(hash),
+            )
+            .await
     }
 
     /// The receipt of `hash` when it is already on chain. A failed lookup
@@ -578,7 +584,11 @@ where
             transaction_hash: receipt["transactionHash"]
                 .as_str()
                 .and_then(|hash| hash.parse().ok()),
-            succeeded: receipt["status"].as_str() == Some("0x1"),
+            succeeded: match receipt["status"].as_str() {
+                Some("0x1") => Some(true),
+                Some("0x0") => Some(false),
+                _ => None,
+            },
         })
     }
 
